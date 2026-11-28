@@ -39,10 +39,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         popover.animates = true
         popover.contentSize = NSSize(width: 380, height: 360)
         popVC.onHeight = { [weak self] h in
-            // Only the popover's own size changes. Animating the window frame
-            // by hand fought that resize and clipped the tab bar, so the
-            // content height constraint is the only thing that animates.
-            self?.popover.contentSize = NSSize(width: 380, height: h)
+            self?.resizePopover(to: h)
         }
 
         // Permissions are prompted from the popover's grant button, never on launch.
@@ -74,6 +71,44 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     // MARK: - session control
+
+    private var heightAnimation: Timer?
+
+    /// Animates the popover between two heights and nothing else.
+    ///
+    /// The content keeps its own measured size; the window frame is stepped by
+    /// hand from the old height to the new one with the top edge pinned, so the
+    /// arrow stays put and the panel appears to grow downward. AppKit's
+    /// animation proxies resize the popover and the content at once, which is
+    /// what made it clip and jitter.
+    private func resizePopover(to height: CGFloat) {
+        guard let win = popover.contentViewController?.view.window else { return }
+        let from = win.frame
+        let top = from.maxY
+        guard abs(from.height - height) > 0.5 else { return }
+
+        popover.contentSize = NSSize(width: 380, height: height)
+
+        heightAnimation?.invalidate()
+        var frame = win.frame
+        frame.size.height = from.height
+        frame.origin.y = top - from.height
+        win.setFrame(frame, display: true)
+
+        let steps = 8
+        var step = 0
+        heightAnimation = Timer.scheduledTimer(withTimeInterval: 0.016, repeats: true) { timer in
+            step += 1
+            let t = min(1.0, Double(step) / Double(steps))
+            let eased = 1 - pow(1 - t, 3)
+            let current = from.height + (height - from.height) * CGFloat(eased)
+            var next = win.frame
+            next.size.height = current
+            next.origin.y = top - current
+            win.setFrame(next, display: true)
+            if step >= steps { timer.invalidate() }
+        }
+    }
 
     private func showSessionMenu() {
         let menu = NSMenu()

@@ -87,6 +87,8 @@
   .stat .k{color:var(--muted)}
   .stat .v{text-align:right;font-variant-numeric:tabular-nums}
   .card{padding:8px 10px;border-radius:8px;background:var(--field);margin-bottom:6px}
+  .card.live{display:flex;align-items:center;gap:10px}
+  .card.live .copy{flex:1;min-width:0}
 
   .perm{display:flex;align-items:center;justify-content:center;gap:10px;padding:6px 0}
   .perm img{width:38px;height:38px;border-radius:9px}
@@ -331,9 +333,17 @@ function renderRemote(s){
          ['Packet loss', lossPercent(sess)],
          ['Encode rate', Math.round(sess.fps||0) + ' fps'],
          ['Target', (sess.targetFps || 0) + ' fps']];
-    const card = el('div','card');
-    card.append(el('div','title', sess.status || ''))
-    if (sess.hostState && sess.hostState.hostName) card.append(el('div','sub', sess.hostState.hostName));
+    // Alias in full weight, the machine's own name dimmer beside it, and the
+    // way out on the right. No status sentence.
+    const card = el('div','card live');
+    const identity = el('div','copy');
+    const alias = sess.role === 'host'
+      ? 'This Mac'
+      : (sess.profileName || 'Connected');
+    identity.append(el('div','title', alias));
+    const machine = sess.hostState && sess.hostState.hostName ? sess.hostState.hostName : '';
+    if (machine) identity.append(el('div','sub', machine));
+    card.append(identity, button('Stop','small destructive',()=>postJSON('/api/session',{action:'stop'}).then(refresh)));
     P.append(card);
     for (const [k,v] of stats) {
       const line = el('div','stat');
@@ -342,7 +352,6 @@ function renderRemote(s){
       line.append(el('div','k', k), value);
       P.append(line);
     }
-    P.append(button('Stop Session','destructive',()=>postJSON('/api/session',{action:'stop'}).then(refresh)));
   }
 }
 
