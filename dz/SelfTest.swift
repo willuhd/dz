@@ -380,24 +380,45 @@ enum SelfTest {
         window.makeKeyAndOrderFront(nil)
         view.setStatus("check")
 
+        // The real path: an encoded frame, decoded, converted for display, and
+        // only then handed to the view. A hand-made buffer skips the two stages
+        // that can fail in a session, which is why a window could be black with
+        // frames decoding perfectly.
         var source: CVPixelBuffer?
-        let attributes: [String: Any] = [kCVPixelBufferIOSurfacePropertiesKey as String: [:],
-                                         kCVPixelBufferMetalCompatibilityKey as String: true]
-        CVPixelBufferCreate(kCFAllocatorDefault, 640, 360, kCVPixelFormatType_32BGRA,
-                            attributes as CFDictionary, &source)
-        if let source {
-            CVPixelBufferLockBaseAddress(source, [])
-            let stride = CVPixelBufferGetBytesPerRow(source)
-            let base = CVPixelBufferGetBaseAddress(source)!.assumingMemoryBound(to: UInt8.self)
-            for y in 0..<360 {
-                for x in 0..<640 {
-                    let p = y * stride + x * 4
-                    base[p] = 0; base[p + 1] = 0; base[p + 2] = 255; base[p + 3] = 255
+        do {
+            var settings = StreamSettings()
+            settings.width = 640
+            settings.height = 360
+            settings.frameRate = 30
+            settings.bitrate = 2_000_000
+            settings = try settings.validated()
+            let encoder = try AV1Encoder(settings: settings)
+            let decoder = try AV1Decoder()
+            let converter = try DisplayConverter()
+            let w = settings.width, h = settings.height
+            let luma = w * h, chroma = (w / 2) * (h / 2)
+            var frame = [UInt8](repeating: 80, count: luma + chroma * 2)
+            for i in 0..<luma { frame[i] = UInt8((i &* 5) & 0xFF) }
+            for plane in 0..<2 {
+                for i in 0..<chroma { frame[luma + plane * chroma + i] = plane == 0 ? 90 : 200 }
+            }
+            var packets: [Data] = []
+            for _ in 0..<4 {
+                packets += try frame.withUnsafeMutableBytes { try encoder.encode(i420: $0.baseAddress!) }
+            }
+            packets += try encoder.finish()
+            for packet in packets {
+                if let decoded = try decoder.decode(packet) {
+                    source = try converter.convert(decoded)
                 }
             }
-            CVPixelBufferUnlockBaseAddress(source, [])
-            view.display(source)
+            say("  pipeline: " + String(packets.count) + " packets, converted "
+                + (source == nil ? "nothing" : "a frame"))
+        } catch {
+            say("  FAIL: display pipeline: " + String(describing: error))
+            return 1
         }
+        if let source { view.display(source) }
 
         let until = Date().addingTimeInterval(1.5)
         while Date() < until { RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.02)) }

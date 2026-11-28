@@ -340,6 +340,7 @@ final class ClientSession {
     private let loopFinished = DispatchSemaphore(value: 0)
     private var loopRunning = false
     private var lastKeyframeRequest = Date.distantPast
+    private(set) var conversionFailures = 0
 
     let view: StreamView
     private var running = false
@@ -508,6 +509,11 @@ final class ClientSession {
                 if let bgra = try display?.convert(frame) {
                     let view = self.view
                     DispatchQueue.main.async { view.display(bgra) }
+                } else {
+                    stateLock.lock(); conversionFailures += 1; stateLock.unlock()
+                    if conversionFailures == 1 {
+                        NSLog("dz: could not convert a decoded frame for display")
+                    }
                 }
                 stateLock.lock(); framesShown += 1; stateLock.unlock()
             } catch {

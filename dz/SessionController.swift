@@ -277,16 +277,21 @@ final class SessionController: NSObject {
             }
             let stalled = self.stalledTicks >= 3
             let packets = client.packetsReceived
-            let frames = shown
+            let decoded = shown
+            let converted = client.conversionFailures
+            let displayed = self.streamView?.displayCount ?? 0
+            let presented = self.streamView?.presentCount ?? 0
+            let textures = self.streamView?.textureFailures ?? 0
             DispatchQueue.main.async {
-                // The title is visible whatever the video is doing, so it
-                // reports the two numbers that separate "nothing arrived" from
-                // "arrived and did not decode".
-                if stalled {
-                    self.window?.title = "dz — retrying · " + String(packets) + " pkt, " + String(frames) + " frames"
-                } else {
-                    self.window?.title = "dz · " + String(packets) + " pkt, " + String(frames) + " frames"
-                }
+                // Each number is a stage: packets arrived, decoded, converted
+                // for display, handed to the view, and presented to a drawable.
+                // Where the last one stops is where the fault is.
+                var parts = [String(packets) + "p", String(decoded) + "d",
+                             String(converted) + "c", String(displayed) + "v",
+                             String(presented) + "s"]
+                if textures > 0 { parts.append(String(textures) + "tf") }
+                let prefix = stalled ? "dz — retrying" : "dz"
+                self.window?.title = prefix + " · " + parts.joined(separator: " ")
             }
         }
         timer.resume()

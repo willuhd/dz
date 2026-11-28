@@ -33,6 +33,9 @@ final class StreamView: NSView {
     /// asked us to render.
     private(set) var drawCount = 0
     private(set) var presentCount = 0
+    /// Frames handed to the view, and how many reached a drawable.
+    private(set) var displayCount = 0
+    private(set) var textureFailures = 0
     private let stateLock = NSLock()
 
     override init(frame: NSRect) {
@@ -166,6 +169,7 @@ final class StreamView: NSView {
     /// Hands a decoded frame to the display. Safe to call from the decode queue.
     func display(_ buffer: CVPixelBuffer) {
         guard !tornDown else { return }
+        displayCount += 1
         stateLock.lock()
         currentFrame = buffer
         let w = CVPixelBufferGetWidth(buffer), h = CVPixelBufferGetHeight(buffer)
@@ -238,6 +242,12 @@ final class StreamView: NSView {
             let height = CVPixelBufferGetHeight(frame)
             CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, textureCache, frame, nil,
                                                       .bgra8Unorm, width, height, 0, &textureRef)
+            if textureRef == nil {
+                if textureFailures == 0 {
+                    NSLog("dz: could not wrap the decoded buffer as a texture")
+                }
+                textureFailures += 1
+            }
             if let textureRef, let texture = CVMetalTextureGetTexture(textureRef) {
                 encoder.setRenderPipelineState(pipeline)
                 encoder.setFragmentTexture(texture, index: 0)
