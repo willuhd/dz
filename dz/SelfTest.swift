@@ -30,6 +30,7 @@ enum SelfTest {
         if !configurationTest() { failures += 1 }
         if !rateControlTest() { failures += 1 }
         if !largeFrameTest() { failures += 1 }
+        if !clipboardTest() { failures += 1 }
         if !renderTest() { failures += 1 }
 
         say(failures == 0 ? "PASS" : "FAIL: " + String(failures) + " check(s) failed")
@@ -432,6 +433,39 @@ enum SelfTest {
         say("  closed without crashing")
 
         return view.drawCount > 0 && view.presentCount > 0 ? 0 : 1
+    }
+
+    // MARK: - clipboard
+
+    private static func clipboardTest() -> Bool {
+        let text = ClipboardPayload(text: String(repeating: "clipboard ", count: 200),
+                                    imagePNG: nil, stamp: 42)
+        guard let encoded = ControlFraming.encode(.clipboard(text)) else {
+            say("  FAIL: clipboard framing")
+            return false
+        }
+        var buffer = encoded
+        var corrupt = false
+        let messages = ControlFraming.drain(&buffer, corrupted: &corrupt)
+        guard !corrupt, messages.count == 1,
+              case .clipboard(let decoded) = messages[0],
+              decoded == text, decoded.text?.count == text.text?.count else {
+            say("  FAIL: clipboard did not round trip")
+            return false
+        }
+
+        let image = ClipboardPayload(text: nil, imagePNG: Data(repeating: 0xAB, count: 4096), stamp: 43)
+        var imageBuffer = ControlFraming.encode(.clipboard(image)) ?? Data()
+        var imageCorrupt = false
+        let imageMessages = ControlFraming.drain(&imageBuffer, corrupted: &imageCorrupt)
+        guard !imageCorrupt, imageMessages.count == 1,
+              case .clipboard(let returned) = imageMessages[0],
+              returned.imagePNG?.count == 4096 else {
+            say("  FAIL: clipboard image did not round trip")
+            return false
+        }
+        say("  clipboard: text and image round trip")
+        return true
     }
 
     // MARK: - capture
