@@ -419,8 +419,13 @@ final class StreamView: NSView {
     override func magnify(with event: NSEvent) {
         var out = InputEvent(kind: .magnify)
         out.magnification = Double(event.magnification)
+        // Without a phase the host posts an unphased zoom, which every
+        // application ignores: NSEvent and CGSGesturePhase number their phases
+        // differently, so this has to be translated rather than copied.
+        out.phase = scrollPhase(event.phase)
         out.flags = cgFlags(event.modifierFlags)
         out.timestampMicros = DispatchTime.now().uptimeNanoseconds / 1000
+        InputLog.capture(out)
         onInput?(out)
     }
 

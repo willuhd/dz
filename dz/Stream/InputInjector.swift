@@ -43,6 +43,7 @@ final class InputInjector {
     // MARK: - dispatch
 
     func inject(_ event: InputEvent) {
+        InputLog.post(event)
         switch event.kind {
         case .mouseMove:
             noteMotionInjected()
@@ -128,6 +129,19 @@ final class InputInjector {
         cg.flags = flags
         tag(cg)
         cg.post(tap: .cghidEventTap)
+
+        // Fn exists only as a flag, and the window server is selective about
+        // honouring it on a synthetic flags event. Posting the key code itself
+        // as a press gives applications that watch the key something to see,
+        // while the flags event above covers those that watch the modifier.
+        if event.code == 63 {
+            let down = (flags.rawValue & CGEventFlags.maskSecondaryFn.rawValue) != 0
+            if let key = CGEvent(keyboardEventSource: source, virtualKey: 63, keyDown: down) {
+                key.flags = flags
+                tag(key)
+                key.post(tap: .cghidEventTap)
+            }
+        }
     }
 
     // MARK: - trackpad
