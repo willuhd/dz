@@ -276,7 +276,11 @@ final class HostSession {
 
         let nowMicros = DispatchTime.now().uptimeNanoseconds / 1000
         let interval = UInt64(1_000_000 / max(1, currentSettings.frameRate))
-        if lastEncodeMicros != 0, nowMicros &- lastEncodeMicros < interval {
+        // Two milliseconds of slack. Without it, a frame delivered a hair early
+        // was dropped and the next one arrived a hair late, which removes
+        // frames from otherwise steady motion and reads as judder.
+        let slack = interval > 2000 ? interval - 2000 : interval / 2
+        if lastEncodeMicros != 0, nowMicros &- lastEncodeMicros < slack {
             stateLock.lock(); framesSkipped += 1; stateLock.unlock()
             return
         }
@@ -340,6 +344,10 @@ final class ClientSession {
     private let loopFinished = DispatchSemaphore(value: 0)
     private var loopRunning = false
     private var lastKeyframeRequest = Date.distantPast
+    private var latencySum: Double = 0
+    private var latencyCount = 0
+    private(set) var latencyPeak: Double = 0
+    private(set) var lastLatencyMs: Double = 0
 
     let view: StreamView
     private var running = false
@@ -486,7 +494,21 @@ final class ClientSession {
                 decodeInOrder(assembler.pull())
                 continue
             }
-            stateLock.lock(); packetsReceived += 1; stateLock.unlock()
+            let nowMicros = DispatchTime.now().uptimeNanoseconds / 1000
+            let age = nowMicros > packet.timestampMicros ? Double(nowMicros - packet.timestampMicros) / 1000 : 0
+            stateLock.lock()
+            packetsReceived += 1
+            if age > 0 && age < 5000 {
+                latencySum += age
+                latencyCount += 1
+                if age > latencyPeak { latencyPeak = age }
+                if latencyCount >= 30 {
+                    lastLatencyMs = latencySum / Double(latencyCount)
+                    latencySum = 0
+                    latencyCount = 0
+                }
+            }
+            stateLock.unlock()
             decodeInOrder(assembler.ingest(packet))
             while let ready = assembler.pull() { decodeInOrder(ready) }
         }

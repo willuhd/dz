@@ -146,9 +146,17 @@ function isTyping(){
   const a = document.activeElement;
   return !!a && (a.tagName === 'INPUT' || a.tagName === 'SELECT' || a.tagName === 'TEXTAREA');
 }
+// Measured from the parts rather than from the whole document. Measuring the
+// document made the size depend on the size of the view it was measured in,
+// which is a loop: resize, measure, resize.
 function contentHeight(){
-  const app = document.querySelector('.app');
-  return Math.ceil(app ? app.getBoundingClientRect().height : 0);
+  const head = document.querySelector('.head');
+  const perms = $('perms');
+  const panel = $('panel-' + tab);
+  const headHeight = head ? head.offsetHeight : 34;
+  const permsHeight = perms ? perms.offsetHeight : 0;
+  const panelHeight = panel ? panel.scrollHeight : 0;
+  return 10 + headHeight + permsHeight + panelHeight + 20;
 }
 function postHeight(){
   if (!window.webkit || !window.webkit.messageHandlers || !window.webkit.messageHandlers.dzHeight) return;
@@ -331,6 +339,7 @@ function renderRemote(s){
          ['Sent', ((sess.bytes||0)/1048576).toFixed(1) + ' MB']]
       : [['Bitrate', (sess.mbps||0).toFixed(1) + ' Mbps'],
          ['Packet loss', lossPercent(sess)],
+         ['Latency', Math.round(sess.latencyMs||0) + ' ms (peak ' + Math.round(sess.latencyPeakMs||0) + ')'],
          ['Encode rate', Math.round(sess.fps||0) + ' fps'],
          ['Target', (sess.targetFps || 0) + ' fps']];
     // Alias in full weight, the machine's own name dimmer beside it, and the
@@ -512,6 +521,7 @@ function updateStats(s){
   put('stat-bitrate', (sess.mbps || 0).toFixed(1) + ' Mbps');
   put('stat-packetloss', lossPercent(sess));
   put('stat-encoderate', Math.round(sess.fps || 0) + ' fps');
+  put('stat-latency', Math.round(sess.latencyMs||0) + ' ms (peak ' + Math.round(sess.latencyPeakMs||0) + ')');
   if (sess.role === 'host') put('stat-sent', ((sess.bytes || 0) / 1048576).toFixed(1) + ' MB');
 }
 
@@ -558,7 +568,6 @@ for (const b of document.querySelectorAll('.tabs [data-tab]')) b.onclick = () =>
 $('quit').onclick = () => postJSON('/api/quit', {});
 window.addEventListener('focus', () => refresh(true));
 document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(true); });
-if (window.ResizeObserver) new ResizeObserver(() => requestAnimationFrame(postHeight)).observe(document.querySelector('.app'));
 switchTab('agents');
 refresh(true);
 </script></body></html>

@@ -29,6 +29,8 @@ final class AV1Encoder {
     /// SVT holds on to the header and pixel buffer it is given until the packet
     /// comes back, so both are allocated per frame and freed on teardown.
     private var inFlight: [UnsafeMutableRawPointer] = []
+    private var inputBuffer: UnsafeMutableRawPointer?
+    private var inputBufferSize = 0
     private let settings: StreamSettings
 
     init(settings: StreamSettings) throws {
@@ -60,9 +62,15 @@ final class AV1Encoder {
         cfg.pred_structure = UInt8(lowDelay
                                    ? SVT_AV1_PRED_LOW_DELAY_B.rawValue
                                    : SVT_AV1_PRED_RANDOM_ACCESS.rawValue)
-        // A keyframe every two seconds, so a client that joins late or drops
-        // does not wait long to recover.
-        cfg.intra_period_length = Int32(self.settings.frameRate * 2)
+        // No periodic keyframes. A keyframe is many times the size of a delta
+        // frame, and forcing one every couple of seconds spends the whole
+        // bitrate budget on that frame and starves the ones after it, which is
+        // visible as a hitch and as lower quality everywhere else. The client
+        // asks for one when it actually needs it, which is what a lost frame
+        // is. Sunshine configures libsvtav1 the same way, with keyint=-1.
+        // -1 disables intra updates entirely but the library rejects it with
+        // CBR, so this is a count far beyond any session length instead.
+        cfg.intra_period_length = 1_000_000
 
         let set = svt_av1_enc_set_parameter(handle, &cfg)
         guard set == EB_ErrorNone else { throw EncodeError.setup("set_parameter(\(set.rawValue))") }
@@ -88,10 +96,17 @@ final class AV1Encoder {
         hdr.initialize(to: EbBufferHeaderType())
         let planes = UnsafeMutablePointer<EbSvtIOFormat>.allocate(capacity: 1)
         planes.initialize(to: EbSvtIOFormat())
-        let packed = UnsafeMutableRawPointer.allocate(byteCount: total, alignment: 64)
+        // A fresh 4 MB allocation per frame is a lot of allocator traffic at
+        // 60 fps. One buffer is reused; it is only handed to the encoder inside
+        // this call and freed before the next one.
+        if inputBuffer == nil || inputBufferSize < total {
+            inputBuffer?.deallocate()
+            inputBuffer = UnsafeMutableRawPointer.allocate(byteCount: total, alignment: 64)
+            inputBufferSize = total
+        }
+        guard let packed = inputBuffer else { throw EncodeError.setup("no input buffer") }
         inFlight.append(UnsafeMutableRawPointer(hdr))
         inFlight.append(UnsafeMutableRawPointer(planes))
-        inFlight.append(packed)
 
         let base = packed.assumingMemoryBound(to: UInt8.self)
         base.update(from: luma.assumingMemoryBound(to: UInt8.self), count: yStride * h)
@@ -195,6 +210,8 @@ final class AV1Encoder {
     }
 
     deinit {
+        inputBuffer?.deallocate()
+        inputBuffer = nil
         if let component {
             svt_av1_enc_deinit(component)
             svt_av1_enc_deinit_handle(component)

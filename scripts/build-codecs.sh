@@ -22,6 +22,7 @@ MIRROR="$DZ_MIRROR"
 
 DAV1D_VER="1.5.1"
 SVT_VER="3.1.2"
+OPUS_VER="1.5.2"
 
 FORCE=0
 UNIVERSAL=1
@@ -129,7 +130,24 @@ if [ "$FORCE" = 1 ] || [ ! -f "SVT-AV1-$SVT_VER/Bin/Release/libSvtAv1Enc.3.dylib
     ninja -C build >/dev/null )
 fi
 
+if [ "$FORCE" = 1 ] || [ ! -f "opus-$OPUS_VER/build/libopus.dylib" ]; then
+  note "building opus $OPUS_VER"
+  if [ ! -d "opus-$OPUS_VER" ]; then
+    curl -sSL -o opus.tar.gz "$MIRROR""https://github.com/xiph/opus/releases/download/v$OPUS_VER/opus-$OPUS_VER.tar.gz"
+    tar xzf opus.tar.gz && rm opus.tar.gz
+  fi
+  archs="arm64"
+  [ "$UNIVERSAL" = 1 ] && archs="arm64;x86_64"
+  ( cd "opus-$OPUS_VER"
+    rm -rf build
+    cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+      -DCMAKE_OSX_ARCHITECTURES="$archs" -DBUILD_SHARED_LIBS=ON \
+      -DOPUS_BUILD_PROGRAMS=OFF -DOPUS_BUILD_TESTING=OFF >/dev/null
+    ninja -C build >/dev/null )
+fi
+
 echo
 echo "codecs ready in $T"
 note "dav1d:   $(lipo -archs "dav1d-$DAV1D_VER/build/src/libdav1d.7.dylib")"
 note "SVT-AV1: $(lipo -archs "SVT-AV1-$SVT_VER/Bin/Release/libSvtAv1Enc.3.dylib")"
+note "opus:    $(lipo -archs "opus-$OPUS_VER/build/libopus.dylib")"
