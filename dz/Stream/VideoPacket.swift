@@ -149,6 +149,17 @@ final class FrameAssembler {
     private var pending: [UInt32: Entry] = [:]
     private var recentlyCompleted: [UInt32] = []
 
+    /// Frames are released strictly in order.
+    ///
+    /// A completed frame is held until every frame before it has been released
+    /// or given up on. Without this, a jittery link delivers frame N+1 before N,
+    /// the decoder is handed them out of order, every frame after a gap fails to
+    /// decode, and the stream never recovers because each failure asks for
+    /// another keyframe.
+    private var nextExpected: UInt32 = 0
+    private var ready: [UInt32: Data] = [:]
+    private var readySince: [UInt32: UInt64] = [:]
+
     private(set) var received = 0
     private(set) var duplicates = 0
     private(set) var dropped = 0
@@ -162,10 +173,11 @@ final class FrameAssembler {
     func ingest(_ packet: VideoPacket, now: UInt64 = DispatchTime.now().uptimeNanoseconds) -> Data? {
         received += 1
         if recentlyCompleted.contains(packet.frameIndex) { stale += 1; return nil }
+        if packet.frameIndex < nextExpected { stale += 1; return nil }
 
         var entry = pending[packet.frameIndex] ?? Entry(data: [:], parity: [:],
-                                                        count: packet.fragmentCount,
-                                                        totalBytes: packet.totalBytes, first: now)
+                                                       count: packet.fragmentCount,
+                                                       totalBytes: packet.totalBytes, first: now)
 
         if packet.isParity {
             entry.parity[Int(packet.fragmentIndex) - Int(entry.count)] = packet.payload
@@ -176,13 +188,34 @@ final class FrameAssembler {
         pending[packet.frameIndex] = entry
 
         if entry.data.count == Int(entry.count) {
-            return complete(packet.frameIndex, entry, neededRecovery: false)
+            if let frame = complete(packet.frameIndex, entry, neededRecovery: false) {
+                hold(packet.frameIndex, frame, now: now)
+            }
+        } else {
+            let missing = Int(entry.count) - entry.data.count
+            if missing > 0, entry.parity.count >= missing,
+               let frame = recover(packet.frameIndex, entry, missing: missing) {
+                hold(packet.frameIndex, frame, now: now)
+            }
         }
+        return take()
+    }
 
-        // Not all here, but parity may be enough to fill the gaps.
-        let missing = Int(entry.count) - entry.data.count
-        guard missing > 0, entry.parity.count >= missing else { return nil }
-        return recover(packet.frameIndex, entry, missing: missing)
+    /// The next frame that is allowed out, if one is waiting.
+    func pull() -> Data? { take() }
+
+    private func hold(_ index: UInt32, _ frame: Data, now: UInt64) {
+        guard ready[index] == nil else { return }
+        ready[index] = frame
+        readySince[index] = now
+    }
+
+    private func take() -> Data? {
+        guard let frame = ready[nextExpected] else { return nil }
+        ready.removeValue(forKey: nextExpected)
+        readySince.removeValue(forKey: nextExpected)
+        nextExpected &+= 1
+        return frame
     }
 
     private func complete(_ index: UInt32, _ entry: Entry, neededRecovery: Bool) -> Data? {
@@ -219,6 +252,9 @@ final class FrameAssembler {
         if recentlyCompleted.count > 64 { recentlyCompleted.removeFirst() }
     }
 
+    /// Gives up on frames that will never complete, and on frames that are
+    /// complete but stuck behind a gap, so the stream moves on instead of
+    /// waiting forever for a frame that is never coming.
     @discardableResult
     func expireStale(now: UInt64 = DispatchTime.now().uptimeNanoseconds) -> [UInt32] {
         var expired: [UInt32] = []
@@ -226,6 +262,24 @@ final class FrameAssembler {
             pending.removeValue(forKey: index)
             expired.append(index)
             dropped += 1
+        }
+        for (index, since) in readySince where now &- since > maxAgeNanos {
+            if index == nextExpected {
+                ready.removeValue(forKey: index)
+                readySince.removeValue(forKey: index)
+                expired.append(index)
+                dropped += 1
+                nextExpected &+= 1
+            }
+        }
+        // A gap in the sequence is skipped once its own frame has expired.
+        while pending[nextExpected] == nil, ready[nextExpected] == nil,
+              expired.contains(nextExpected) == false,
+              let oldest = pending.keys.min(), oldest > nextExpected,
+              let entry = pending[oldest], now &- entry.first > maxAgeNanos {
+            pending.removeValue(forKey: oldest)
+            dropped += 1
+            nextExpected = oldest &+ 1
         }
         return expired.sorted()
     }

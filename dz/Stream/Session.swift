@@ -483,30 +483,37 @@ final class ClientSession {
             guard alive else { break }
             guard let packet = receiver.receive(timeout: 0.2) else {
                 assembler.expireStale()
+                decodeInOrder(assembler.pull())
                 continue
             }
             stateLock.lock(); packetsReceived += 1; stateLock.unlock()
-            guard let whole = assembler.ingest(packet) else { continue }
-            do {
-                guard let frame = try decoder.decode(whole) else { continue }
-                if let bgra = try display?.convert(frame) {
-                    let view = self.view
-                    DispatchQueue.main.async { view.display(bgra) }
-                } else {
-                    NSLog("dz: could not convert a decoded frame for display")
-                }
-                stateLock.lock(); framesShown += 1; stateLock.unlock()
-            } catch {
-                stateLock.lock(); framesDropped += 1
-                let now = Date()
-                let shouldAsk = now.timeIntervalSince(self.lastKeyframeRequest) > 1
-                if shouldAsk { self.lastKeyframeRequest = now }
-                stateLock.unlock()
-                // A frame the decoder refuses means the reference chain is
-                // broken; ask for a new starting point rather than waiting for
-                // the next periodic one.
-                if shouldAsk { _ = control.sendRequestKeyframe() }
+            decodeInOrder(assembler.ingest(packet))
+            while let ready = assembler.pull() { decodeInOrder(ready) }
+        }
+    }
+
+    /// One frame, in the order the assembler released it.
+    private func decodeInOrder(_ whole: Data?) {
+        guard let whole else { return }
+        do {
+            guard let frame = try decoder.decode(whole) else { return }
+            if let bgra = try display?.convert(frame) {
+                let view = self.view
+                DispatchQueue.main.async { view.display(bgra) }
+            } else {
+                NSLog("dz: could not convert a decoded frame for display")
             }
+            stateLock.lock(); framesShown += 1; stateLock.unlock()
+        } catch {
+            stateLock.lock(); framesDropped += 1
+            let now = Date()
+            let shouldAsk = now.timeIntervalSince(self.lastKeyframeRequest) > 1
+            if shouldAsk { self.lastKeyframeRequest = now }
+            stateLock.unlock()
+            // A frame the decoder refuses means the reference chain is broken;
+            // ask for a new starting point rather than waiting for the periodic
+            // one.
+            if shouldAsk { _ = control.sendRequestKeyframe() }
         }
     }
 

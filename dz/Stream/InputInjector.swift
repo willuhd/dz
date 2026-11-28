@@ -15,6 +15,7 @@
 
 import Foundation
 import CoreGraphics
+import AppKit
 
 final class InputInjector {
     /// Events posted from a null source are not treated as hardware by the
@@ -54,13 +55,22 @@ final class InputInjector {
         case .mouseDown, .mouseUp:
             let button = CGMouseButton(rawValue: UInt32(event.code)) ?? .left
             let down = event.kind == .mouseDown
+            let location = point(event.x, event.y)
+            if down {
+                let now = Date()
+                let close = now.timeIntervalSince(lastClickTime) < NSEvent.doubleClickInterval
+                let still = hypot(location.x - lastClickPoint.x, location.y - lastClickPoint.y) < 4
+                clickCount = (close && still) ? min(clickCount + 1, 3) : 1
+                lastClickTime = now
+                lastClickPoint = location
+            }
             let type: CGEventType
             switch button {
             case .right: type = down ? .rightMouseDown : .rightMouseUp
             case .center: type = down ? .otherMouseDown : .otherMouseUp
             default: type = down ? .leftMouseDown : .leftMouseUp
             }
-            post(type: type, at: point(event.x, event.y), button: button, event: event)
+            post(type: type, at: location, button: button, event: event, clickState: clickCount)
         case .scroll:
             injectScroll(event)
         case .magnify:
@@ -86,10 +96,12 @@ final class InputInjector {
         return next
     }
 
-    private func post(type: CGEventType, at location: CGPoint, button: CGMouseButton, event: InputEvent) {
+    private func post(type: CGEventType, at location: CGPoint, button: CGMouseButton,
+                      event: InputEvent, clickState: Int = 1) {
         guard let cg = CGEvent(mouseEventSource: source, mouseType: type,
                                mouseCursorPosition: location, mouseButton: button) else { return }
         cg.flags = CGEventFlags(rawValue: event.flags)
+        if clickState > 1 { cg.setIntegerValueField(.mouseEventClickState, value: Int64(clickState)) }
         if event.dx != 0 || event.dy != 0 {
             cg.setIntegerValueField(.mouseEventDeltaX, value: Int64(event.dx))
             cg.setIntegerValueField(.mouseEventDeltaY, value: Int64(event.dy))
@@ -192,6 +204,12 @@ final class InputInjector {
 
     /// Detects an application taking the pointer: we asked for motion and the
     /// system cursor did not move, so something is consuming the deltas.
+    /// Click state has to be carried on the event or every click is a
+    /// single click: a double click is the same down and up with a count of 2.
+    private var clickCount = 1
+    private var lastClickTime = Date.distantPast
+    private var lastClickPoint = CGPoint.zero
+
     private var lastCursorSample = CGPoint.zero
     private var movedSinceSample = 0
     private(set) var pointerConfined = false
