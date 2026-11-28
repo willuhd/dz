@@ -126,14 +126,6 @@ final class InputTap {
         out.code = UInt16(truncatingIfNeeded: event.getIntegerValueField(.keyboardEventKeycode))
         out.flags = UInt64(event.flags.rawValue)
         out.isRepeat = event.getIntegerValueField(.keyboardEventAutorepeat) != 0
-        if kind != .flagsChanged {
-            // The character is what carries the layout and any input method the
-            // client is running, and it comes from AppKit rather than the tap.
-            if let ns = NSEvent(cgEvent: event) {
-                out.characters = ns.characters
-                out.charactersIgnoringModifiers = ns.charactersIgnoringModifiers
-            }
-        }
         out.timestampMicros = DispatchTime.now().uptimeNanoseconds / 1000
         return out
     }

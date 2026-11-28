@@ -243,7 +243,11 @@ final class SessionController: NSObject {
         // The view takes focus for input; the window must not eat key events.
         window.makeFirstResponder(view)
         window.center()
+        // A menubar app is not frontmost, so a window created in code opens
+        // behind whatever the user was doing. Take focus explicitly.
+        NSApp.activate(ignoringOtherApps: true)
         window.makeKeyAndOrderFront(nil)
+        window.orderFrontRegardless()
         window.delegate = self
         self.window = window
     }
@@ -280,22 +284,8 @@ final class SessionController: NSObject {
                 self.lastFrameCount = shown
             }
             let stalled = self.stalledTicks >= 3
-            let packets = client.packetsReceived
-            let decoded = shown
-            let converted = client.conversionFailures
-            let displayed = self.streamView?.displayCount ?? 0
-            let presented = self.streamView?.presentCount ?? 0
-            let textures = self.streamView?.textureFailures ?? 0
             DispatchQueue.main.async {
-                // Each number is a stage: packets arrived, decoded, converted
-                // for display, handed to the view, and presented to a drawable.
-                // Where the last one stops is where the fault is.
-                var parts = [String(packets) + "p", String(decoded) + "d",
-                             String(converted) + "c", String(displayed) + "v",
-                             String(presented) + "s"]
-                if textures > 0 { parts.append(String(textures) + "tf") }
-                let prefix = stalled ? "dz — retrying" : "dz"
-                self.window?.title = prefix + " · " + parts.joined(separator: " ")
+                self.window?.title = stalled ? "dz — retrying…" : "dz"
             }
         }
         timer.resume()

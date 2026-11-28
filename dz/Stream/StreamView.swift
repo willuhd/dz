@@ -34,9 +34,6 @@ final class StreamView: NSView {
     /// asked us to render.
     private(set) var drawCount = 0
     private(set) var presentCount = 0
-    /// Frames handed to the view, and how many reached a drawable.
-    private(set) var displayCount = 0
-    private(set) var textureFailures = 0
     private let stateLock = NSLock()
 
     override init(frame: NSRect) {
@@ -96,6 +93,9 @@ final class StreamView: NSView {
         tornDown = true
         removeInputTap()
         removeKeyFallback()
+        // Never leave the pointer hidden behind us.
+        CGAssociateMouseAndMouseCursorPosition(1)
+        NSCursor.unhide()
         onInput = nil
         onLocalShortcut = nil
         stateLock.lock()
@@ -173,7 +173,6 @@ final class StreamView: NSView {
     /// Hands a decoded frame to the display. Safe to call from the decode queue.
     func display(_ buffer: CVPixelBuffer) {
         guard !tornDown else { return }
-        displayCount += 1
         stateLock.lock()
         currentFrame = buffer
         let w = CVPixelBufferGetWidth(buffer), h = CVPixelBufferGetHeight(buffer)
@@ -247,10 +246,7 @@ final class StreamView: NSView {
             CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, textureCache, frame, nil,
                                                       .bgra8Unorm, width, height, 0, &textureRef)
             if textureRef == nil {
-                if textureFailures == 0 {
-                    NSLog("dz: could not wrap the decoded buffer as a texture")
-                }
-                textureFailures += 1
+                NSLog("dz: could not wrap the decoded buffer as a texture")
             }
             if let textureRef, let texture = CVMetalTextureGetTexture(textureRef) {
                 encoder.setRenderPipelineState(pipeline)
@@ -354,7 +350,6 @@ final class StreamView: NSView {
             out.code = event.keyCode
             out.flags = self.cgFlags(event.modifierFlags)
             out.isRepeat = event.isARepeat
-            out.characters = kind == .flagsChanged ? nil : event.characters
             out.timestampMicros = DispatchTime.now().uptimeNanoseconds / 1000
             InputLog.capture(out)
             self.onInput?(out)
@@ -400,7 +395,10 @@ final class StreamView: NSView {
             NSCursor.hide()
         case .free:
             CGAssociateMouseAndMouseCursorPosition(1)
+            // Unhide is counted; a hide left over from an earlier state would
+            // otherwise keep the pointer invisible after unlocking.
             NSCursor.unhide()
+            NSCursor.setHiddenUntilMouseMoves(false)
         }
     }
 
@@ -429,8 +427,6 @@ final class StreamView: NSView {
         out.flags = cgFlags(event.modifierFlags)
         out.isRepeat = event.isARepeat
         if kind != .flagsChanged {
-            out.characters = event.characters
-            out.charactersIgnoringModifiers = event.charactersIgnoringModifiers
         }
         out.timestampMicros = DispatchTime.now().uptimeNanoseconds / 1000
         return out

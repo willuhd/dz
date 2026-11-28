@@ -40,14 +40,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         popover.contentSize = NSSize(width: 380, height: 360)
         popVC.onHeight = { [weak self] h in
             guard let self else { return }
-            // The popover window follows contentSize immediately, so a height
-            // change reads as a jump even when the view animates. Resizing the
-            // window in an animation group is what makes the whole popover
-            // grow rather than snap.
+            // 380 wide is authoritative; only the height grows. A popover
+            // window resizes immediately through contentSize, so the frame is
+            // animated by hand while the top edge stays where the arrow is.
+            self.popover.contentSize = NSSize(width: 380, height: h)
+            guard let win = self.popover.contentViewController?.view.window else { return }
+            var frame = win.frame
+            let top = frame.origin.y + frame.height
+            if abs(frame.height - h) < 0.5 { return }
+            frame.size.height = h
+            frame.origin.y = top - h
             NSAnimationContext.runAnimationGroup { context in
                 context.duration = 0.16
                 context.timingFunction = CAMediaTimingFunction(name: .easeOut)
-                self.popover.contentSize = NSSize(width: 380, height: h)
+                win.animator().setFrame(frame, display: true)
             }
         }
 

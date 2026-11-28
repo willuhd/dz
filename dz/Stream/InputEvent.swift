@@ -31,8 +31,6 @@ struct InputEvent: Codable, Equatable {
     var code: UInt16 = 0
     /// CGEventFlags raw value for modifiers and, notably, the Fn bit.
     var flags: UInt64 = 0
-    /// The character this keystroke produced, when there is one.
-    var characters: String?
     /// Cursor position in the session's coordinate space.
     var x: Double = 0
     var y: Double = 0
@@ -53,8 +51,6 @@ struct InputEvent: Codable, Equatable {
     var pointerConfined: Bool = false
     /// Held-down repeats, so the host can repeat at its own rate.
     var isRepeat: Bool = false
-    /// The key without modifiers applied, needed to resolve shortcuts.
-    var charactersIgnoringModifiers: String?
     /// Monotonic send time, for latency measurement.
     var timestampMicros: UInt64 = 0
 

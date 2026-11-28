@@ -340,7 +340,6 @@ final class ClientSession {
     private let loopFinished = DispatchSemaphore(value: 0)
     private var loopRunning = false
     private var lastKeyframeRequest = Date.distantPast
-    private(set) var conversionFailures = 0
 
     let view: StreamView
     private var running = false
@@ -380,7 +379,6 @@ final class ClientSession {
             switch message {
             case .stats(let stats):
                 self.stateLock.lock(); self.hostStats = stats; self.stateLock.unlock()
-                self.followPointerMode(stats.pointerConfined)
                 self.notifyChanged()
             case .hostState(let state):
                 self.acceptHostState(state)
@@ -446,24 +444,9 @@ final class ClientSession {
         }
     }
 
-    /// When the host reports that an application has taken the pointer, the
-    /// client locks its own so the cursor stops leaving the window. It is only
-    /// followed while the profile asks for automatic behaviour.
-    private var userPinnedPointer = false
-
-    private func followPointerMode(_ confined: Bool) {
-        guard !userPinnedPointer else { return }
-        let wanted: PointerCapture = confined ? .locked : .free
-        DispatchQueue.main.async { [weak self] in
-            guard let self, self.view.pointerCapture != wanted else { return }
-            self.view.pointerCapture = wanted
-        }
-    }
-
     /// Leaves locked pointer mode without waiting for the host, so a user who
     /// is stuck inside a grab always has a way out.
     func releasePointer() {
-        userPinnedPointer = true
         view.pointerCapture = .free
         var unlock = requestedSettings
         unlock.pointer = .free
@@ -510,10 +493,7 @@ final class ClientSession {
                     let view = self.view
                     DispatchQueue.main.async { view.display(bgra) }
                 } else {
-                    stateLock.lock(); conversionFailures += 1; stateLock.unlock()
-                    if conversionFailures == 1 {
-                        NSLog("dz: could not convert a decoded frame for display")
-                    }
+                    NSLog("dz: could not convert a decoded frame for display")
                 }
                 stateLock.lock(); framesShown += 1; stateLock.unlock()
             } catch {
