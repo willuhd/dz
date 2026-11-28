@@ -9,12 +9,14 @@
 /* Begin PBXBuildFile section */
 		DEADBEEF00000000000000D1 /* libdav1d.7.dylib in Embed codec libraries */ = {isa = PBXBuildFile; fileRef = DEADBEEF00000000000000C1 /* libdav1d.7.dylib */; settings = {ATTRIBUTES = (CodeSignOnCopy, ); }; };
 		DEADBEEF00000000000000D2 /* libSvtAv1Enc.3.dylib in Embed codec libraries */ = {isa = PBXBuildFile; fileRef = DEADBEEF00000000000000C2 /* libSvtAv1Enc.3.dylib */; settings = {ATTRIBUTES = (CodeSignOnCopy, ); }; };
+		DEADBEEF00000000000000D3 /* libopus.0.dylib in Embed codec libraries */ = {isa = PBXBuildFile; fileRef = DEADBEEF00000000000000C3 /* libopus.0.dylib */; settings = {ATTRIBUTES = (CodeSignOnCopy, ); }; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
 		BEBFEABF30A95F6A0076E67D /* dz.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = dz.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		DEADBEEF00000000000000C1 /* libdav1d.7.dylib */ = {isa = PBXFileReference; lastKnownFileType = "compiled.mach-o.dylib"; name = "libdav1d.7.dylib"; path = ".agents/tools/dav1d-1.5.1/build/src/libdav1d.7.dylib"; sourceTree = SOURCE_ROOT; };
 		DEADBEEF00000000000000C2 /* libSvtAv1Enc.3.dylib */ = {isa = PBXFileReference; lastKnownFileType = "compiled.mach-o.dylib"; name = "libSvtAv1Enc.3.dylib"; path = ".agents/tools/SVT-AV1-3.1.2/Bin/Release/libSvtAv1Enc.3.dylib"; sourceTree = SOURCE_ROOT; };
+		DEADBEEF00000000000000C3 /* libopus.0.dylib */ = {isa = PBXFileReference; lastKnownFileType = "compiled.mach-o.dylib"; name = "libopus.0.dylib"; path = ".agents/tools/opus-1.5.2/build/libopus.0.dylib"; sourceTree = SOURCE_ROOT; };
 /* End PBXFileReference section */
 
 /* Begin PBXCopyFilesBuildPhase section */
@@ -26,6 +28,7 @@
 			files = (
 				DEADBEEF00000000000000D1 /* libdav1d.7.dylib in Embed codec libraries */,
 				DEADBEEF00000000000000D2 /* libSvtAv1Enc.3.dylib in Embed codec libraries */,
+				DEADBEEF00000000000000D3 /* libopus.0.dylib in Embed codec libraries */,
 			);
 			name = "Embed codec libraries";
 			runOnlyForDeploymentPostprocessing = 0;
@@ -290,14 +293,17 @@
 				HEADER_SEARCH_PATHS = (
 					"$(SRCROOT)/.agents/tools/dav1d-1.5.1/include",
 					"$(SRCROOT)/.agents/tools/SVT-AV1-3.1.2/Source/API",
+					"$(SRCROOT)/.agents/tools/opus-1.5.2/include",
 				);
 				LIBRARY_SEARCH_PATHS = (
 					"$(SRCROOT)/.agents/tools/dav1d-1.5.1/build/src",
 					"$(SRCROOT)/.agents/tools/SVT-AV1-3.1.2/Bin/Release",
+					"$(SRCROOT)/.agents/tools/opus-1.5.2/build",
 				);
 				OTHER_LDFLAGS = (
 					"-ldav1d",
 					"-lSvtAv1Enc",
+					"-lopus",
 				);
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
@@ -336,14 +342,17 @@
 				HEADER_SEARCH_PATHS = (
 					"$(SRCROOT)/.agents/tools/dav1d-1.5.1/include",
 					"$(SRCROOT)/.agents/tools/SVT-AV1-3.1.2/Source/API",
+					"$(SRCROOT)/.agents/tools/opus-1.5.2/include",
 				);
 				LIBRARY_SEARCH_PATHS = (
 					"$(SRCROOT)/.agents/tools/dav1d-1.5.1/build/src",
 					"$(SRCROOT)/.agents/tools/SVT-AV1-3.1.2/Bin/Release",
+					"$(SRCROOT)/.agents/tools/opus-1.5.2/build",
 				);
 				OTHER_LDFLAGS = (
 					"-ldav1d",
 					"-lSvtAv1Enc",
+					"-lopus",
 				);
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
