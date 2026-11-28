@@ -208,6 +208,10 @@ final class SessionController: NSObject {
                               styleMask: [.titled, .closable, .resizable, .miniaturizable],
                               backing: .buffered, defer: false)
         window.title = "dz"
+        // A window created in code is released when closed by default, which
+        // is a release on top of the one ARC owns. Releasing it again while the
+        // close is being handled is what faulted inside objc_release.
+        window.isReleasedWhenClosed = false
         // Resizing keeps the stream's shape; the renderer letterboxes if the
         // window is ever made a different shape, such as in fullscreen.
         window.contentAspectRatio = size

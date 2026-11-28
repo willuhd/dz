@@ -18,6 +18,7 @@ import CoreVideo
 final class StreamView: NSView {
     private let device: MTLDevice?
     private let queue: MTLCommandQueue?
+    private var metalLayer: CAMetalLayer?
     private var pipeline: MTLRenderPipelineState?
     private var textureCache: CVMetalTextureCache?
 
@@ -50,8 +51,17 @@ final class StreamView: NSView {
     /// A view outside a window has no backing layer yet, so configuring in
     /// init silently did nothing: no pipeline, no texture cache, no drawable,
     /// and a window that stayed blank while input on the same view worked.
+    /// The view's backing layer is the Metal layer. This is the arrangement
+    /// that drew correctly, so it is kept rather than replaced with a sublayer.
+    override func makeBackingLayer() -> CALayer {
+        let layer = CAMetalLayer()
+        layer.isOpaque = true
+        return layer
+    }
+
     private func setupIfNeeded() {
         guard pipeline == nil, let device, let metalLayer = layer as? CAMetalLayer else { return }
+        self.metalLayer = metalLayer
         metalLayer.device = device
         metalLayer.pixelFormat = .bgra8Unorm
         metalLayer.framebufferOnly = true
@@ -100,6 +110,7 @@ final class StreamView: NSView {
         pipeline = nil
         statusLayer?.removeFromSuperlayer()
         statusLayer = nil
+        metalLayer = nil
     }
 
     /// What to show before the first frame, so a viewer knows what stage it is
@@ -114,7 +125,7 @@ final class StreamView: NSView {
     }
 
     private func updateStatusLayer() {
-        guard let statusLayer, let metalLayer = layer as? CAMetalLayer else { return }
+        guard let statusLayer else { return }
         let show = framesSeen == 0
         statusLayer.isHidden = !show
         guard show else { return }
@@ -123,20 +134,13 @@ final class StreamView: NSView {
         statusLayer.string = statusText
         statusLayer.frame = CGRect(x: 0, y: (bounds.height - 20) / 2,
                                    width: bounds.width, height: 20)
-        _ = metalLayer
     }
 
     /// A CAMetalLayer renders into whatever its drawable size says. Left at
     /// zero, which is the default, every nextDrawable returns nil and the view
     /// stays blank however many frames arrive.
-    override func makeBackingLayer() -> CALayer {
-        let metalLayer = CAMetalLayer()
-        metalLayer.isOpaque = true
-        return metalLayer
-    }
-
     private func updateDrawableSize() {
-        guard let metalLayer = layer as? CAMetalLayer else { return }
+        guard let metalLayer else { return }
         let scale = window?.backingScaleFactor ?? 2
         metalLayer.contentsScale = scale
         let size = bounds.size
@@ -219,7 +223,7 @@ final class StreamView: NSView {
         setupIfNeeded()
         updateDrawableSize()
         guard let device, let queue, let pipeline, let textureCache,
-              let metalLayer = layer as? CAMetalLayer,
+              let metalLayer,
               metalLayer.drawableSize.width > 0, metalLayer.drawableSize.height > 0,
               let drawable = metalLayer.nextDrawable(),
               let commandBuffer = queue.makeCommandBuffer() else { return }
