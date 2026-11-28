@@ -519,5 +519,8 @@ final class ClientSession {
         stateLock.unlock()
         control.close()
         if wasRunning { _ = loopFinished.wait(timeout: .now() + 2) }
+        // The receive socket holds the video port. Without this a second
+        // session in the same launch cannot bind it.
+        receiver.close()
     }
 }

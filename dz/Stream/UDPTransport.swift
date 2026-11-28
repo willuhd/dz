@@ -43,11 +43,11 @@ final class VideoSender {
         to.sin_family = sa_family_t(AF_INET)
         to.sin_port = port.bigEndian
         guard let resolved = NetworkAddress.ipv4(host) else {
-            close(fd); fd = -1
+            Darwin.close(fd); fd = -1
             throw TransportError.address(host)
         }
         guard inet_pton(AF_INET, resolved, &to.sin_addr) == 1 else {
-            close(fd); fd = -1
+            Darwin.close(fd); fd = -1
             throw TransportError.address(host)
         }
     }
@@ -68,7 +68,11 @@ final class VideoSender {
 
     func send(_ packets: [VideoPacket]) { for packet in packets { send(packet) } }
 
-    deinit { if fd >= 0 { close(fd) } }
+    func close() {
+        if fd >= 0 { Darwin.close(fd); fd = -1 }
+    }
+
+    deinit { close() }
 }
 
 /// One-way video receiver.
@@ -96,7 +100,7 @@ final class VideoReceiver {
             }
         }
         guard ok == 0 else {
-            let e = errno; close(fd); fd = -1
+            let e = errno; Darwin.close(fd); fd = -1
             throw TransportError.bind(e)
         }
     }
@@ -114,5 +118,9 @@ final class VideoReceiver {
         return VideoPacket.decode(Data(buffer[0..<n]))
     }
 
-    deinit { if fd >= 0 { close(fd) } }
+    func close() {
+        if fd >= 0 { Darwin.close(fd); fd = -1 }
+    }
+
+    deinit { close() }
 }
