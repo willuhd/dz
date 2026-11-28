@@ -31,6 +31,7 @@ enum SelfTest {
         if !rateControlTest() { failures += 1 }
         if !largeFrameTest() { failures += 1 }
         if !clipboardTest() { failures += 1 }
+        if !orderingTest() { failures += 1 }
         if !renderTest() { failures += 1 }
 
         say(failures == 0 ? "PASS" : "FAIL: " + String(failures) + " check(s) failed")
@@ -433,6 +434,67 @@ enum SelfTest {
         say("  closed without crashing")
 
         return view.drawCount > 0 && view.presentCount > 0 ? 0 : 1
+    }
+
+    // MARK: - frame order
+
+    /// Frames must come out in order, a lost frame must not stall the stream,
+    /// and joining mid-stream must not wait for frame zero.
+    private static func orderingTest() -> Bool {
+        func frame(_ index: UInt32, size: Int = 400) -> [VideoPacket] {
+            let payload = Data(repeating: UInt8(index & 0xFF), count: size)
+            return VideoFragmenter.fragments(for: payload, frameIndex: index,
+                                             timestampMicros: 0, keyframe: index == 0,
+                                             mtu: VideoPacket.defaultMTU, parityOverhead: 0)
+        }
+
+        // out of order arrival
+        let assembler = FrameAssembler(maxAgeSeconds: 0.2)
+        var produced: [UInt32] = []
+        func drain(_ a: FrameAssembler) {
+            while let data = a.pull() { produced.append(UInt32(data[data.startIndex])) }
+        }
+        for index in [UInt32(2), 0, 1] {
+            for part in frame(index) {
+                if let data = assembler.ingest(part) { produced.append(UInt32(data[data.startIndex])) }
+                drain(assembler)
+            }
+        }
+        guard produced == [0, 1, 2] else {
+            say("  FAIL: frames released as " + String(describing: produced))
+            return false
+        }
+
+        // a lost frame must be skipped rather than blocking everything
+        let gapAssembler = FrameAssembler(maxAgeSeconds: 0.05)
+        var afterGap: [UInt32] = []
+        for index in [UInt32(0), 2, 3, 4] {
+            for part in frame(index) {
+                if let data = gapAssembler.ingest(part) { afterGap.append(UInt32(data[data.startIndex])) }
+                while let data = gapAssembler.pull() { afterGap.append(UInt32(data[data.startIndex])) }
+            }
+        }
+        Thread.sleep(forTimeInterval: 0.1)
+        gapAssembler.expireStale()
+        while let data = gapAssembler.pull() { afterGap.append(UInt32(data[data.startIndex])) }
+        guard afterGap.contains(2) || afterGap.contains(3) || afterGap.contains(4) else {
+            say("  FAIL: a lost frame stalled the stream: " + String(describing: afterGap))
+            return false
+        }
+
+        // joining mid-stream takes the first frame it sees. The payload carries
+        // the index in its first byte, so the index has to fit in one.
+        let late = FrameAssembler(maxAgeSeconds: 0.2)
+        var lateSeen: UInt32?
+        for part in frame(200) {
+            if let data = late.ingest(part) { lateSeen = UInt32(data[data.startIndex]) }
+        }
+        guard lateSeen == 200 else {
+            say("  FAIL: joining mid stream produced " + String(describing: lateSeen))
+            return false
+        }
+        say("  order: in order, gaps skipped, late join ok")
+        return true
     }
 
     // MARK: - clipboard

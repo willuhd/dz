@@ -159,6 +159,8 @@ final class FrameAssembler {
     private var nextExpected: UInt32 = 0
     private var ready: [UInt32: Data] = [:]
     private var readySince: [UInt32: UInt64] = [:]
+    /// When the frame currently being waited for was first noticed missing.
+    private var gapSince: UInt64?
 
     private(set) var received = 0
     private(set) var duplicates = 0
@@ -174,6 +176,12 @@ final class FrameAssembler {
         received += 1
         if recentlyCompleted.contains(packet.frameIndex) { stale += 1; return nil }
         if packet.frameIndex < nextExpected { stale += 1; return nil }
+        // Joining a stream that is already running. The threshold matters: a
+        // frame that is merely a little ahead is ordinary reordering and must
+        // wait, only a jump this far means the sequence started long ago.
+        if pending.isEmpty, ready.isEmpty, packet.frameIndex > nextExpected + 30 {
+            nextExpected = packet.frameIndex
+        }
 
         var entry = pending[packet.frameIndex] ?? Entry(data: [:], parity: [:],
                                                        count: packet.fragmentCount,
@@ -208,6 +216,10 @@ final class FrameAssembler {
         guard ready[index] == nil else { return }
         ready[index] = frame
         readySince[index] = now
+        // A frame waiting behind a missing one starts the gap timer now, so the
+        // wait is measured from when it became ready rather than from the first
+        // time something happened to ask.
+        if gapSince == nil, index > nextExpected { gapSince = now }
     }
 
     private func take() -> Data? {
@@ -262,6 +274,10 @@ final class FrameAssembler {
             pending.removeValue(forKey: index)
             expired.append(index)
             dropped += 1
+            // The frame being waited for may be the one that never arrives. If
+            // the counter does not move past it, every later frame stays held
+            // and the stream stops even though frames are arriving.
+            if index == nextExpected { nextExpected &+= 1 }
         }
         for (index, since) in readySince where now &- since > maxAgeNanos {
             if index == nextExpected {
@@ -272,16 +288,29 @@ final class FrameAssembler {
                 nextExpected &+= 1
             }
         }
-        // A gap in the sequence is skipped once its own frame has expired.
-        while pending[nextExpected] == nil, ready[nextExpected] == nil,
-              expired.contains(nextExpected) == false,
-              let oldest = pending.keys.min(), oldest > nextExpected,
-              let entry = pending[oldest], now &- entry.first > maxAgeNanos {
-            pending.removeValue(forKey: oldest)
-            dropped += 1
-            nextExpected = oldest &+ 1
+        // The frame being waited for may simply never arrive: nothing is pending
+        // for it, so nothing above expires. A gap timer ends that wait once it
+        // has lasted as long as a frame is allowed to.
+        if pending[nextExpected] == nil, ready[nextExpected] == nil,
+           let lowest = lowestSeen, lowest > nextExpected {
+            if let since = gapSince {
+                if now &- since > maxAgeNanos {
+                    nextExpected = lowest
+                    gapSince = nil
+                }
+            } else {
+                gapSince = now
+            }
+        } else {
+            gapSince = nil
         }
         return expired.sorted()
+    }
+
+    /// Lowest frame index currently buffered, used to resynchronise after a gap.
+    private var lowestSeen: UInt32? {
+        let candidates = Array(pending.keys) + Array(ready.keys)
+        return candidates.min()
     }
 
     var pendingFrames: Int { pending.count }

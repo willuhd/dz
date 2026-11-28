@@ -20,7 +20,7 @@
   }
   html,body{min-height:0;height:auto;margin:0;padding:0;background:transparent;overflow-x:hidden}
   body{font:13px -apple-system,BlinkMacSystemFont,"SF Pro Text",sans-serif;color:CanvasText;user-select:none;-webkit-user-select:none;cursor:default}
-  .app{width:100%;padding:10px 14px 24px;box-sizing:border-box}
+  .app{width:100%;padding:10px 14px 20px;box-sizing:border-box}
 
   .head{display:flex;align-items:center;gap:6px;min-height:34px}
   h1{font-size:23px;font-weight:350;letter-spacing:.2px;margin:0 auto 0 0}
@@ -148,7 +148,7 @@ function isTyping(){
 }
 function contentHeight(){
   const app = document.querySelector('.app');
-  return Math.ceil((app ? app.getBoundingClientRect().height : 0) + 2);
+  return Math.ceil(app ? app.getBoundingClientRect().height : 0);
 }
 function postHeight(){
   if (!window.webkit || !window.webkit.messageHandlers || !window.webkit.messageHandlers.dzHeight) return;
