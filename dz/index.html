@@ -67,12 +67,12 @@
   .editor-inputs{display:flex;flex-direction:column;gap:6px}
   .editor-buttons{display:flex;flex-direction:column;gap:6px;justify-content:center}
 
-  .field{display:grid;grid-template-columns:88px 1fr 60px;align-items:center;gap:8px;padding:4px 0}
+  .field{display:grid;grid-template-columns:78px 1fr 78px;align-items:center;gap:8px;padding:4px 0}
   .field .label{font-size:12px;color:var(--muted)}
   .field input[type=range]{width:100%}
   .field input[type=number],.field select{width:60px}
-  .field.inline{grid-template-columns:88px auto 1fr}
-  .value{font-size:11.5px;color:var(--muted);text-align:right;font-variant-numeric:tabular-nums}
+  .field.inline{grid-template-columns:78px auto 1fr}
+  .value{font-size:11px;color:var(--muted);text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
 
   .segmented{display:flex;gap:1px;padding:2px;border-radius:6px;background:var(--fill)}
   .segmented button{height:20px;padding:0 9px;font-size:11.5px;border-radius:4px;background:transparent;color:var(--muted)}
@@ -149,14 +149,11 @@ function isTyping(){
 // Measured from the parts rather than from the whole document. Measuring the
 // document made the size depend on the size of the view it was measured in,
 // which is a loop: resize, measure, resize.
+// The page is laid out at its own height now, independent of the window, so
+// measuring it does not depend on what it was measured in.
 function contentHeight(){
-  const head = document.querySelector('.head');
-  const perms = $('perms');
-  const panel = $('panel-' + tab);
-  const headHeight = head ? head.offsetHeight : 34;
-  const permsHeight = perms ? perms.offsetHeight : 0;
-  const panelHeight = panel ? panel.scrollHeight : 0;
-  return 10 + headHeight + permsHeight + panelHeight + 20;
+  const app = document.querySelector('.app');
+  return Math.ceil(app ? app.getBoundingClientRect().height : 0) + 2;
 }
 function postHeight(){
   if (!window.webkit || !window.webkit.messageHandlers || !window.webkit.messageHandlers.dzHeight) return;
@@ -441,7 +438,6 @@ function renderSettings(s){
 
   let presetValue = stream.preset ?? 10;
   let rcValue = stream.rateControl || 'cbr';
-  let pointerValue = stream.pointer || 'free';
   let fecValue = Math.round((stream.fecOverhead ?? 0.2) * 100);
   let jitterValue = stream.jitterFrames ?? 3;
   const extra = {};
@@ -484,11 +480,6 @@ function renderSettings(s){
     jitterRow.append(el('div','label','Jitter buffer'), jitter);
     box.append(jitterRow);
 
-    const pointerRow = el('div','field inline');
-    pointerRow.append(el('div','label','Pointer'),
-                      segmented([{label:'Free',value:'free'},{label:'Locked',value:'locked'}], pointerValue, v => { pointerValue = v; }));
-    box.append(pointerRow);
-
     extra.preset = () => Number(draft.settings.preset !== undefined ? draft.settings.preset : preset.value);
     extra.parity = () => Number(draft.settings.fec !== undefined ? draft.settings.fec : parity.value);
     extra.jitter = () => Number(draft.settings.jitter !== undefined ? draft.settings.jitter : jitter.value);
@@ -505,8 +496,7 @@ function renderSettings(s){
       preset: extra.preset ? extra.preset() : presetValue,
       rateControl: rcValue,
       fecOverhead: (extra.parity ? extra.parity() : fecValue) / 100,
-      jitterFrames: extra.jitter ? extra.jitter() : jitterValue,
-      pointer: pointerValue
+      jitterFrames: extra.jitter ? extra.jitter() : jitterValue
     };
     const r = await postJSON('/api/settings', patch);
     if (r.ok) { draft.settings = {}; await refresh(true); }

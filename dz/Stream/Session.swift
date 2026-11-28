@@ -165,7 +165,6 @@ final class HostSession {
             let fps = Double(self.windowFrames)
             self.windowFrames = 0
             self.measuredFps = fps
-            self.injector.samplePointerConfinement()
             // Throughput over the same one second window the timer runs on.
             let byteDelta = max(0, self.bytesSent - self.lastBytesSent)
             self.lastBytesSent = self.bytesSent
@@ -177,7 +176,6 @@ final class HostSession {
                                      packetsSent: self.packetsSent,
                                      bytesSent: self.bytesSent,
                                      framesSkipped: self.framesSkipped,
-                                     pointerConfined: self.injector.pointerConfined,
                                      targetFps: self.settings.frameRate,
                                      timestampMicros: DispatchTime.now().uptimeNanoseconds / 1000)
             self.stateLock.unlock()
@@ -378,7 +376,6 @@ final class ClientSession {
         self.view = StreamView(frame: NSRect(x: 0, y: 0, width: self.requestedSettings.width,
                                              height: self.requestedSettings.height))
 
-        view.pointerCapture = self.requestedSettings.pointer == .locked ? .locked : .free
         view.onInput = { [weak control] event in
             _ = control?.send(event)
         }
@@ -423,10 +420,6 @@ final class ClientSession {
                 self?.assembler = FrameAssembler(maxAgeSeconds: Self.age(for: state.settings))
             }
         }
-        let pointer = state.settings.pointer
-        DispatchQueue.main.async { [weak view] in
-            view?.pointerCapture = pointer == .locked ? .locked : .free
-        }
         if let error = state.error {
             DispatchQueue.main.async { [weak view] in view?.setStatus(error) }
         }
@@ -439,11 +432,7 @@ final class ClientSession {
         do {
             let clean = try settings.validated()
             stateLock.lock(); requestedSettings = clean; stateLock.unlock()
-            let pointer = clean.pointer
-            DispatchQueue.main.async { [weak view] in
-                view?.pointerCapture = pointer == .locked ? .locked : .free
-            }
-            receiveQueue.async { [weak self] in
+                receiveQueue.async { [weak self] in
                 self?.assembler = FrameAssembler(maxAgeSeconds: Self.age(for: clean))
             }
             _ = control.send(configure: clean)
@@ -452,14 +441,9 @@ final class ClientSession {
         }
     }
 
-    /// Leaves locked pointer mode without waiting for the host, so a user who
-    /// is stuck inside a grab always has a way out.
+    /// Releases the pointer, for a user who needs out of a fullscreen session.
     func releasePointer() {
         view.pointerCapture = .free
-        var unlock = requestedSettings
-        unlock.pointer = .free
-        requestedSettings = unlock
-        _ = control.send(configure: unlock)
     }
 
     func start() {

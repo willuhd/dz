@@ -32,6 +32,7 @@ enum SelfTest {
         if !largeFrameTest() { failures += 1 }
         if !clipboardTest() { failures += 1 }
         if !orderingTest() { failures += 1 }
+        if !audioTest() { failures += 1 }
         if !renderTest() { failures += 1 }
 
         say(failures == 0 ? "PASS" : "FAIL: " + String(failures) + " check(s) failed")
@@ -434,6 +435,42 @@ enum SelfTest {
         say("  closed without crashing")
 
         return view.drawCount > 0 && view.presentCount > 0 ? 0 : 1
+    }
+
+    // MARK: - audio
+
+    /// A tone has to survive Opus encode and decode, and the frames have to be
+    /// the size the transport expects.
+    private static func audioTest() -> Bool {
+        do {
+            let encoder = try OpusEncoder()
+            let decoder = try OpusDecoder()
+            let frames = AudioSettings.frameSamples
+            let channels = Int(AudioSettings.channels)
+            var pcm = [Int16](repeating: 0, count: Int(frames) * channels)
+            var decodedTotal = 0
+            var bytes = 0
+            for step in 0..<10 {
+                for i in 0..<Int(frames) {
+                    let phase = Double(i + step * Int(frames)) / 48_000.0 * 440.0 * 2 * .pi
+                    let value = Int16(sin(phase) * 12_000)
+                    for channel in 0..<channels { pcm[i * channels + channel] = value }
+                }
+                let packet = try pcm.withUnsafeBufferPointer { try encoder.encode($0.baseAddress!) }
+                bytes += packet.count
+                let out = try decoder.decode(packet)
+                decodedTotal += out.count / channels
+            }
+            say("  audio: " + String(bytes) + " bytes, " + String(decodedTotal) + " samples decoded")
+            guard bytes > 0, decodedTotal >= Int(frames) * 5 else {
+                say("  FAIL: audio did not round trip")
+                return false
+            }
+            return true
+        } catch {
+            say("  FAIL: audio: " + String(describing: error))
+            return false
+        }
     }
 
     // MARK: - frame order

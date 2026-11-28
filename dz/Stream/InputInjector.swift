@@ -24,6 +24,12 @@ final class InputInjector {
     /// event indistinguishable from the keyboard's own.
     private let source = CGEventSource(stateID: .hidSystemState)
 
+    /// Click state has to be carried on the event, or every click is a single
+    /// click: a double click is the same down and up with a count of two.
+    private var clickCount = 1
+    private var lastClickTime = Date.distantPast
+    private var lastClickPoint = CGPoint.zero
+
     /// Coordinates arrive normalised to the session area, 0...1.
     private var screenBounds: CGRect
 
@@ -47,10 +53,8 @@ final class InputInjector {
         InputLog.post(event)
         switch event.kind {
         case .mouseMove:
-            noteMotionInjected()
             post(type: .mouseMoved, at: destination(for: event), button: .left, event: event)
         case .mouseDrag:
-            noteMotionInjected()
             post(type: .leftMouseDragged, at: destination(for: event), button: .left, event: event)
         case .mouseDown, .mouseUp:
             let button = CGMouseButton(rawValue: UInt32(event.code)) ?? .left
@@ -198,32 +202,6 @@ final class InputInjector {
                                                    tag: tag) else { return }
         if phase == .began { openZoomPhase = .began }
         event.post(tap: .cghidEventTap)
-    }
-
-    // MARK: - pointer confinement
-
-    /// Detects an application taking the pointer: we asked for motion and the
-    /// system cursor did not move, so something is consuming the deltas.
-    /// Click state has to be carried on the event or every click is a
-    /// single click: a double click is the same down and up with a count of 2.
-    private var clickCount = 1
-    private var lastClickTime = Date.distantPast
-    private var lastClickPoint = CGPoint.zero
-
-    private var lastCursorSample = CGPoint.zero
-    private var movedSinceSample = 0
-    private(set) var pointerConfined = false
-
-    func noteMotionInjected() { movedSinceSample += 1 }
-
-    func samplePointerConfinement() {
-        let current = CGEvent(source: source)?.location ?? .zero
-        if movedSinceSample >= 5 {
-            let moved = hypot(current.x - lastCursorSample.x, current.y - lastCursorSample.y)
-            pointerConfined = moved < 2
-        }
-        lastCursorSample = current
-        movedSinceSample = 0
     }
 
     private func tag(_ event: CGEvent) {

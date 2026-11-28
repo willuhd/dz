@@ -42,7 +42,6 @@ enum StreamProfile {
         s.rateControl = .cbr
         s.fecOverhead = 0.2
         s.jitterFrames = 3
-        s.pointer = .free
         return s
     }
 
@@ -57,7 +56,6 @@ enum StreamProfile {
             "rateControl": settings.rateControl.rawValue,
             "fecOverhead": settings.fecOverhead,
             "jitterFrames": settings.jitterFrames,
-            "pointer": settings.pointer.rawValue,
         ]
     }
 
@@ -77,7 +75,6 @@ enum StreamProfile {
         if let v = int("preset") { s.preset = v }
         if let v = int("jitterFrames") { s.jitterFrames = v }
         if let v = body["rateControl"] as? String, let rc = RateControl(rawValue: v) { s.rateControl = rc }
-        if let v = body["pointer"] as? String, let p = PointerMode(rawValue: v) { s.pointer = p }
         if let v = body["fecOverhead"] as? Double { s.fecOverhead = v }
         if let v = body["fecOverhead"] as? String, let d = Double(v) { s.fecOverhead = d }
         return s

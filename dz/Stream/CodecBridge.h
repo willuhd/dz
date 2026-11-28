@@ -20,3 +20,12 @@
 #include <dav1d/dav1d.h>
 #include <EbSvtAv1.h>
 #include <EbSvtAv1Enc.h>
+
+// opus_encoder_ctl is variadic, which Swift cannot call, so the few settings
+// this app needs are applied here.
+static inline void dz_opus_tune(OpusEncoder *enc) {
+    opus_encoder_ctl(enc, OPUS_SET_BITRATE(96000));
+    opus_encoder_ctl(enc, OPUS_SET_INBAND_FEC(1));
+    opus_encoder_ctl(enc, OPUS_SET_PACKET_LOSS_PERC(10));
+    opus_encoder_ctl(enc, OPUS_SET_SIGNAL(OPUS_SIGNAL_MUSIC));
+}

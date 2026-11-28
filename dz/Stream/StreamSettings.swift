@@ -9,14 +9,6 @@
 
 import Foundation
 
-/// How the host places the pointer for this session.
-enum PointerMode: String, Codable, CaseIterable {
-    /// Captured inside the session window, for games and drag-heavy work.
-    case locked
-    /// Follows the real pointer and may leave the window.
-    case free
-}
-
 /// What the encoder is told to do with its bitrate.
 enum RateControl: String, Codable, CaseIterable {
     /// Constant bitrate. Needs low delay prediction; the encoder refuses it
@@ -45,8 +37,6 @@ struct StreamSettings: Codable, Equatable {
     /// Frames the client may buffer before it starts dropping. Higher absorbs
     /// jitter at the cost of input latency.
     var jitterFrames: Int = 3
-
-    var pointer: PointerMode = .free
 
     /// Encoder needs low delay prediction for CBR; random access is refused.
     var lowDelay: Bool { true }

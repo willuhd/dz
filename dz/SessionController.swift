@@ -76,7 +76,6 @@ final class SessionController: NSObject {
                 out["fps"] = stats.fps
                 out["skipped"] = stats.framesSkipped
                 out["targetFps"] = stats.targetFps
-                out["pointerConfined"] = stats.pointerConfined
             }
         case .none:
             break
