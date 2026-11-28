@@ -25,6 +25,7 @@ final class StreamView: NSView {
     private var statusText = "Waiting for frames..."
     private var statusLayer: CATextLayer?
     private var framesSeen = 0
+    private var frameAspect: Double = 16.0 / 9.0
     /// Counts draw calls, so a headless check can tell whether AppKit ever
     /// asked us to render.
     private(set) var drawCount = 0
@@ -76,6 +77,7 @@ final class StreamView: NSView {
             DispatchQueue.main.async { [weak self] in self?.prepareForTeardown() }
             return
         }
+        removeInputTap()
         stateLock.lock()
         currentFrame = nil
         framesSeen = 0
@@ -158,6 +160,8 @@ final class StreamView: NSView {
     func display(_ buffer: CVPixelBuffer) {
         stateLock.lock()
         currentFrame = buffer
+        let w = CVPixelBufferGetWidth(buffer), h = CVPixelBufferGetHeight(buffer)
+        if w > 0, h > 0 { frameAspect = Double(w) / Double(h) }
         framesSeen += 1
         let first = framesSeen == 1
         stateLock.unlock()
@@ -266,6 +270,30 @@ final class StreamView: NSView {
     }
 
     private var swipeMonitor: Any?
+    private var inputTap: InputTap?
+    /// Control-Option chords handled on this Mac instead of the host.
+    var onLocalShortcut: ((UInt16) -> Bool)?
+
+    /// Captures every key and gesture before the local system can act on it.
+    /// Without this the client's own Spotlight opens on Command-Space and the
+    /// client's own desktop changes on Control-arrow.
+    private func installInputTap() {
+        guard inputTap == nil else { return }
+        let tap = InputTap()
+        tap.shouldCapture = { [weak self] in
+            guard let self else { return false }
+            return self.window?.isKeyWindow == true
+        }
+        tap.onEvent = { [weak self] event in self?.onInput?(event) }
+        tap.onLocalShortcut = { [weak self] code in self?.onLocalShortcut?(code) ?? false }
+        if tap.start() { inputTap = tap }
+        else { NSLog("dz: could not install the input tap; system shortcuts stay local") }
+    }
+
+    private func removeInputTap() {
+        inputTap?.stop()
+        inputTap = nil
+    }
 
     /// Trackpad swipes, forwarded as the effect rather than as the gesture:
     /// a three finger swipe is a WindowServer gesture and there is no way to

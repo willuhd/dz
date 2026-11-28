@@ -23,6 +23,8 @@ struct SessionStats: Codable, Equatable {
     var bytesSent: Int
     /// Frames the capture delivered that the cadence gate threw away.
     var framesSkipped: Int
+    /// True when the host reports that an application has taken the pointer.
+    var pointerConfined: Bool = false
     /// The ceiling the user pinned, echoed back so the client can show both.
     var targetFps: Int
     var timestampMicros: UInt64

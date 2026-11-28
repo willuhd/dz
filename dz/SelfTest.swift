@@ -573,6 +573,8 @@ enum SelfTest {
             }
             encoder.setRenderPipelineState(pipeline)
             encoder.setFragmentTexture(sourceTexture, index: 0)
+            var scale = SIMD2<Float>(1, 1)
+            encoder.setVertexBytes(&scale, length: MemoryLayout<SIMD2<Float>>.size, index: 0)
             encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
             encoder.endEncoding()
             if let blit = buffer.makeBlitCommandEncoder() {

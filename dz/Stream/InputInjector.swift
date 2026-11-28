@@ -38,6 +38,7 @@ final class InputInjector {
     func inject(_ event: InputEvent) {
         switch event.kind {
         case .mouseMove:
+            noteMotionInjected()
             post(type: .mouseMoved, at: destination(for: event), button: .left, event: event)
         case .mouseDrag:
             post(type: .leftMouseDragged, at: destination(for: event), button: .left, event: event)
@@ -174,6 +175,29 @@ final class InputInjector {
         for posted in GestureInjection.swipe(direction, source: source, tag: tag) {
             posted.post(tap: .cghidEventTap)
         }
+    }
+
+    /// Detects an application taking the pointer.
+    ///
+    /// A game or a browser in pointer lock consumes the mouse deltas and keeps
+    /// the system cursor where it is, so the tell is simple: we asked for
+    /// motion and the cursor did not move. Sampling compares the cursor
+    /// position across the injected deltas rather than trying to read the
+    /// application's intent, which is not exposed.
+    private var lastCursorSample = CGPoint.zero
+    private var movedSinceSample = 0
+    private(set) var pointerConfined = false
+
+    func noteMotionInjected() { movedSinceSample += 1 }
+
+    func samplePointerConfinement() {
+        let current = CGEvent(source: source)?.location ?? .zero
+        if movedSinceSample >= 5 {
+            let moved = hypot(current.x - lastCursorSample.x, current.y - lastCursorSample.y)
+            pointerConfined = moved < 2
+        }
+        lastCursorSample = current
+        movedSinceSample = 0
     }
 
     private func post(type: CGEventType, at location: CGPoint, button: CGMouseButton, event: InputEvent) {

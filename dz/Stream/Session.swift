@@ -162,12 +162,14 @@ final class HostSession {
             let fps = Double(self.windowFrames)
             self.windowFrames = 0
             self.measuredFps = fps
+            self.injector.samplePointerConfinement()
             let stats = SessionStats(role: "host",
                                      fps: fps,
                                      framesSent: self.framesSent,
                                      packetsSent: self.packetsSent,
                                      bytesSent: self.bytesSent,
                                      framesSkipped: self.framesSkipped,
+                                     pointerConfined: self.injector.pointerConfined,
                                      targetFps: self.settings.frameRate,
                                      timestampMicros: DispatchTime.now().uptimeNanoseconds / 1000)
             self.stateLock.unlock()
@@ -368,6 +370,7 @@ final class ClientSession {
             switch message {
             case .stats(let stats):
                 self.stateLock.lock(); self.hostStats = stats; self.stateLock.unlock()
+                self.followPointerMode(stats.pointerConfined)
                 self.notifyChanged()
             case .hostState(let state):
                 self.acceptHostState(state)
@@ -431,6 +434,31 @@ final class ClientSession {
         } catch {
             DispatchQueue.main.async { [weak view] in view?.setStatus(String(describing: error)) }
         }
+    }
+
+    /// When the host reports that an application has taken the pointer, the
+    /// client locks its own so the cursor stops leaving the window. It is only
+    /// followed while the profile asks for automatic behaviour.
+    private var userPinnedPointer = false
+
+    private func followPointerMode(_ confined: Bool) {
+        guard !userPinnedPointer else { return }
+        let wanted: PointerCapture = confined ? .locked : .free
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.view.pointerCapture != wanted else { return }
+            self.view.pointerCapture = wanted
+        }
+    }
+
+    /// Leaves locked pointer mode without waiting for the host, so a user who
+    /// is stuck inside a grab always has a way out.
+    func releasePointer() {
+        userPinnedPointer = true
+        view.pointerCapture = .free
+        var unlock = requestedSettings
+        unlock.pointer = .free
+        requestedSettings = unlock
+        _ = control.send(configure: unlock)
     }
 
     func start() {

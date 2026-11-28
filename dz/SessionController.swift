@@ -168,6 +168,21 @@ final class SessionController: NSObject {
         onChange?()
     }
 
+    /// Real fullscreen, which is a window state rather than a zoomed window.
+    var isFullScreen: Bool { window?.styleMask.contains(.fullScreen) ?? false }
+
+    func toggleFullScreen() {
+        window?.toggleFullScreen(nil)
+    }
+
+    /// Releases whatever the pointer is doing and leaves fullscreen, for the
+    /// case where the session has captured the pointer and the user needs out.
+    func escapeSessionWindow() {
+        guard let client else { return }
+        if isFullScreen { window?.toggleFullScreen(nil) }
+        client.releasePointer()
+    }
+
     func setProfileName(_ name: String) {
         let clean = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty else { return }
@@ -184,11 +199,31 @@ final class SessionController: NSObject {
                               styleMask: [.titled, .closable, .resizable, .miniaturizable],
                               backing: .buffered, defer: false)
         window.title = "dz"
+        // Resizing keeps the stream's shape; the renderer letterboxes if the
+        // window is ever made a different shape, such as in fullscreen.
+        window.contentAspectRatio = size
+        window.collectionBehavior.insert(.fullScreenPrimary)
         // AppKit animates a close with a transform animation whose teardown is
         // what crashed: the window was freed while that animation was still
         // being released. There is nothing to animate here anyway.
         window.animationBehavior = .none
         window.contentView = view
+        // Control-Option-F toggles a real fullscreen space, Control-Option-Esc
+        // releases the pointer. Both are handled here, so the host never sees
+        // them and the user always has a way out of a captured session.
+        view.onLocalShortcut = { [weak self] code in
+            guard let self else { return false }
+            switch code {
+            case 3:  // F
+                self.toggleFullScreen()
+                return true
+            case 53:  // Escape
+                self.escapeSessionWindow()
+                return true
+            default:
+                return false
+            }
+        }
         // The view takes focus for input; the window must not eat key events.
         window.makeFirstResponder(view)
         window.center()
