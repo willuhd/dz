@@ -211,13 +211,15 @@ final class SessionController: NSObject {
         // Control-Option-F toggles a real fullscreen space, Control-Option-Esc
         // releases the pointer. Both are handled here, so the host never sees
         // them and the user always has a way out of a captured session.
+        // Escape is deliberately not one of these: Command-Option-Escape is
+        // force quit and Escape itself belongs to whatever is running.
         view.onLocalShortcut = { [weak self] code in
             guard let self else { return false }
             switch code {
-            case 3:  // F
+            case 3:  // F: toggle a real fullscreen space
                 self.toggleFullScreen()
                 return true
-            case 53:  // Escape
+            case 15:  // R: release the pointer and leave fullscreen
                 self.escapeSessionWindow()
                 return true
             default:

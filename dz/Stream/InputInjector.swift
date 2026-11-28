@@ -2,11 +2,15 @@
 //  InputInjector.swift
 //  dz
 //
-//  Host side: turns a received InputEvent into a real event on this Mac.
+//  Replays the client's keyboard, pointer and trackpad on this Mac.
 //
-//  Events are tagged so dz's own human-input monitor can tell them apart from
-//  the user's, which is what stops the grant from invalidating its own
-//  observation every time the agent moves the mouse.
+//  Nothing here interprets intent. A key arrives as a keycode with its
+//  modifier flags and is pressed as that keycode, so the host's own layout and
+//  the host's own applications react exactly as they would to the keyboard
+//  plugged into it. There is no translation to text and no per-application
+//  behaviour: an application that reads keycodes gets keycodes, and one that
+//  reads characters gets characters, because that is what a real keyboard
+//  produces.
 //
 
 import Foundation
@@ -18,6 +22,7 @@ final class InputInjector {
     /// nothing on the host. A HID system source is what makes a synthetic
     /// event indistinguishable from the keyboard's own.
     private let source = CGEventSource(stateID: .hidSystemState)
+
     /// Coordinates arrive normalised to the session area, 0...1.
     private var screenBounds: CGRect
 
@@ -35,12 +40,15 @@ final class InputInjector {
                 y: screenBounds.minY + y * screenBounds.height)
     }
 
+    // MARK: - dispatch
+
     func inject(_ event: InputEvent) {
         switch event.kind {
         case .mouseMove:
             noteMotionInjected()
             post(type: .mouseMoved, at: destination(for: event), button: .left, event: event)
         case .mouseDrag:
+            noteMotionInjected()
             post(type: .leftMouseDragged, at: destination(for: event), button: .left, event: event)
         case .mouseDown, .mouseUp:
             let button = CGMouseButton(rawValue: UInt32(event.code)) ?? .left
@@ -77,57 +85,57 @@ final class InputInjector {
         return next
     }
 
-    /// True for the private use range AppKit uses to describe keys that have
-    /// no character: arrows, function keys, and the navigation cluster.
-    private func isFunctionKey(_ text: String) -> Bool {
-        guard let scalar = text.unicodeScalars.first else { return false }
-        return (0xF700...0xF8FF).contains(scalar.value)
+    private func post(type: CGEventType, at location: CGPoint, button: CGMouseButton, event: InputEvent) {
+        guard let cg = CGEvent(mouseEventSource: source, mouseType: type,
+                               mouseCursorPosition: location, mouseButton: button) else { return }
+        cg.flags = CGEventFlags(rawValue: event.flags)
+        if event.dx != 0 || event.dy != 0 {
+            cg.setIntegerValueField(.mouseEventDeltaX, value: Int64(event.dx))
+            cg.setIntegerValueField(.mouseEventDeltaY, value: Int64(event.dy))
+        }
+        tag(cg)
+        cg.post(tap: .cghidEventTap)
     }
 
-    /// Text goes by character and everything else by keycode.
-    ///
-    /// The character path is what makes the layout and any input method on the
-    /// client behave correctly. It is also exactly wrong for a shortcut: a
-    /// command key chord needs the physical key, so anything with a command,
-    /// control or option modifier is posted by keycode instead. Getting this
-    /// backwards types the letter instead of firing the menu item.
+    // MARK: - keyboard
+
+    /// The physical key, exactly as pressed. The character the client's layout
+    /// produced is not sent: the host's keyboard layout decides what this key
+    /// types, which is what "the remote Mac is using this Mac's keyboard"
+    /// means.
     private func injectKey(_ event: InputEvent) {
         let flags = CGEventFlags(rawValue: event.flags)
-
-        // A modifier transition is a flagsChanged event carrying the new
-        // state. Posting it as a key press of the modifier's keycode tells the
-        // host nothing, which is why no modifier reached it before, Fn least
-        // of all: Fn exists only as a flag bit and has no other expression.
         if event.kind == .flagsChanged {
             postFlagsChanged(event, flags: flags)
             return
         }
-        let shortcut = flags.contains(.maskCommand) || flags.contains(.maskControl)
-            || flags.contains(.maskAlternate)
-        // Arrow keys, function keys, Home, End, Page Up and Down and Escape
-        // all report a character, but it is in the private use range
-        // U+F700...U+F8FF rather than text. Sending those down the character
-        // path posts a nonsense keycode and the host reacts to the wrong key,
-        // which is why arrows were moving the Dock selection instead.
-        let text = event.characters ?? ""
-        let hasText = !text.isEmpty && !isFunctionKey(text)
-        if hasText, !shortcut, event.kind != .flagsChanged {
-            postUnicode(text, keyDown: event.kind == .keyDown, event: event)
-            return
-        }
-        guard let cg = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(event.code),
-                               keyDown: event.kind != .keyUp) else { return }
+        guard let cg = CGEvent(keyboardEventSource: source,
+                               virtualKey: CGKeyCode(event.code),
+                               keyDown: event.kind == .keyDown) else { return }
         cg.flags = flags
         if event.isRepeat { cg.setIntegerValueField(.keyboardEventAutorepeat, value: 1) }
         tag(cg)
         cg.post(tap: .cghidEventTap)
     }
 
+    /// A modifier transition is a flagsChanged event carrying the new state.
+    /// Posting it as a key press of the modifier's keycode tells the host
+    /// nothing, and Fn exists only as a flag bit.
+    private func postFlagsChanged(_ event: InputEvent, flags: CGEventFlags) {
+        guard let cg = CGEvent(source: source) else { return }
+        cg.type = .flagsChanged
+        cg.setIntegerValueField(.keyboardEventKeycode, value: Int64(event.code))
+        cg.flags = flags
+        tag(cg)
+        cg.post(tap: .cghidEventTap)
+    }
+
+    // MARK: - trackpad
+
     /// A trackpad scroll carries a phase and, after the fingers lift, a
-    /// momentum phase that the system continues on its own. Posting without
-    /// them gives the host a mouse wheel: no momentum, no rubber banding.
+    /// momentum phase that the system continues on its own.
     private func injectScroll(_ event: InputEvent) {
-        guard let cg = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2,
+        guard let cg = CGEvent(scrollWheelEvent2Source: source, units: .pixel, wheelCount: 2,
                                wheel1: Int32(event.dy), wheel2: Int32(event.dx), wheel3: 0) else { return }
         cg.location = point(event.x, event.y)
         cg.flags = CGEventFlags(rawValue: event.flags)
@@ -145,8 +153,6 @@ final class InputInjector {
     }
 
     /// A pinch is posted as a pinch: a zoom gesture with a phase and a value.
-    /// The window server turns it into a magnify event for whatever is under
-    /// the cursor, which is the same event a real trackpad produces.
     private var openZoomPhase: GestureInjection.Phase = .none
 
     private func injectMagnify(_ event: InputEvent) {
@@ -169,7 +175,7 @@ final class InputInjector {
     }
 
     /// A trackpad swipe becomes a navigation swipe, the gesture the system uses
-    /// for Spaces and history, rather than the shortcut that imitates it.
+    /// for Spaces and history.
     private func injectGesture(_ event: InputEvent) {
         guard let direction = GestureInjection.direction(dx: event.dx, dy: event.dy) else { return }
         for posted in GestureInjection.swipe(direction, source: source, tag: tag) {
@@ -177,13 +183,10 @@ final class InputInjector {
         }
     }
 
-    /// Detects an application taking the pointer.
-    ///
-    /// A game or a browser in pointer lock consumes the mouse deltas and keeps
-    /// the system cursor where it is, so the tell is simple: we asked for
-    /// motion and the cursor did not move. Sampling compares the cursor
-    /// position across the injected deltas rather than trying to read the
-    /// application's intent, which is not exposed.
+    // MARK: - pointer confinement
+
+    /// Detects an application taking the pointer: we asked for motion and the
+    /// system cursor did not move, so something is consuming the deltas.
     private var lastCursorSample = CGPoint.zero
     private var movedSinceSample = 0
     private(set) var pointerConfined = false
@@ -198,40 +201,6 @@ final class InputInjector {
         }
         lastCursorSample = current
         movedSinceSample = 0
-    }
-
-    private func post(type: CGEventType, at location: CGPoint, button: CGMouseButton, event: InputEvent) {
-        guard let cg = CGEvent(mouseEventSource: nil, mouseType: type,
-                               mouseCursorPosition: location, mouseButton: button) else { return }
-        cg.flags = CGEventFlags(rawValue: event.flags)
-        if event.dx != 0 || event.dy != 0 {
-            cg.setIntegerValueField(.mouseEventDeltaX, value: Int64(event.dx))
-            cg.setIntegerValueField(.mouseEventDeltaY, value: Int64(event.dy))
-        }
-        tag(cg)
-        cg.post(tap: .cghidEventTap)
-    }
-
-    private func postFlagsChanged(_ event: InputEvent, flags: CGEventFlags) {
-        guard let cg = CGEvent(source: source) else { return }
-        cg.type = .flagsChanged
-        cg.setIntegerValueField(.keyboardEventKeycode, value: Int64(event.code))
-        cg.flags = flags
-        tag(cg)
-        cg.post(tap: .cghidEventTap)
-    }
-
-    private func postUnicode(_ text: String, keyDown: Bool, event: InputEvent) {
-        guard let cg = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: keyDown) else { return }
-        cg.flags = CGEventFlags(rawValue: event.flags)
-        if event.isRepeat { cg.setIntegerValueField(.keyboardEventAutorepeat, value: 1) }
-        let units = Array(text.utf16)
-        units.withUnsafeBufferPointer { buffer in
-            guard let base = buffer.baseAddress else { return }
-            cg.keyboardSetUnicodeString(stringLength: buffer.count, unicodeString: base)
-        }
-        tag(cg)
-        cg.post(tap: .cghidEventTap)
     }
 
     private func tag(_ event: CGEvent) {
