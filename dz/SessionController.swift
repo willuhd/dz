@@ -24,6 +24,9 @@ final class SessionController: NSObject {
     private var client: ClientSession?
     private var window: NSWindow?
     private var windowIsClosing = false
+    /// Held separately so closing never has to message a window that AppKit
+    /// has already taken apart.
+    private var streamView: StreamView?
     private var stallTimer: DispatchSourceTimer?
     private var lastFrameCount = -1
     private var stalledTicks = 0
@@ -214,6 +217,7 @@ final class SessionController: NSObject {
         // being released. There is nothing to animate here anyway.
         window.animationBehavior = .none
         window.contentView = view
+        streamView = view
         // Control-Option-F toggles a real fullscreen space, Control-Option-Esc
         // releases the pointer. Both are handled here, so the host never sees
         // them and the user always has a way out of a captured session.
@@ -300,10 +304,10 @@ final class SessionController: NSObject {
         activeHostID = nil
         activeProfileName = nil
         hostState = nil
-        // orderOut on a window that is already closing starts a second
-        // transition, so it is skipped in that case.
         if !windowIsClosing { window?.orderOut(nil) }
         windowIsClosing = false
+        streamView?.prepareForTeardown()
+        streamView = nil
         window = nil
         onChange?()
     }
@@ -328,15 +332,14 @@ extension SessionController: NSWindowDelegate {
         windowIsClosing = true
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
-            // The view belongs to the window until it is detached. Releasing it
-            // from both sides while AppKit unwinds the close is what crashed:
-            // the deinit ran on a queue block and touched a freed layer.
-            let view = self.window?.contentView as? StreamView
+            // Nothing here messages the window. It is already being taken
+            // apart by AppKit, and asking it for its content view after the
+            // close began is what faulted on the freed window.
+            let view = self.streamView
+            self.streamView = nil
             view?.prepareForTeardown()
-            self.window?.contentView = nil
             if self.role == .client { self.stop() }
             self.window = nil
-            _ = view
         }
     }
 }

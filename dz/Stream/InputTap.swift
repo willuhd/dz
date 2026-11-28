@@ -85,6 +85,14 @@ final class InputTap {
     }
 
     fileprivate func handle(_ event: CGEvent) -> Unmanaged<CGEvent>? {
+        // The system disables a tap whose callback is slow, and a disabled tap
+        // silently stops capturing: capture works in one session and never
+        // again. It has to be asked to resume.
+        if event.type == .tapDisabledByTimeout || event.type == .tapDisabledByUserInput {
+            if let port { CGEvent.tapEnable(tap: port, enable: true) }
+            return Unmanaged.passUnretained(event)
+        }
+
         guard shouldCapture?() == true else { return Unmanaged.passUnretained(event) }
 
         if event.type == Self.gestureType {
