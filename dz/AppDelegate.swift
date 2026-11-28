@@ -39,10 +39,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         popover.animates = true
         popover.contentSize = NSSize(width: 380, height: 360)
         popVC.onHeight = { [weak self] h in
-            // Only the popover's own size changes. Stepping the window frame by
-            // hand fought that resize and pushed the content out of its own
-            // window, so nothing on this side touches the frame.
-            self?.popover.contentSize = NSSize(width: 380, height: h)
+            self?.resizePopover(to: h)
         }
 
         // Permissions are prompted from the popover's grant button, never on launch.
@@ -74,6 +71,43 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     // MARK: - session control
+
+    private var heightAnimation: Timer?
+
+    /// Animates the popover between two heights.
+    ///
+    /// The page has already been laid out at the new height by the time this
+    /// runs and keeps that height throughout, so the animation is the window
+    /// revealing content that is not moving. That is what makes it smooth
+    /// rather than a reflow per frame.
+    private func resizePopover(to height: CGFloat) {
+        guard let win = popover.contentViewController?.view.window else { return }
+        let from = win.frame
+        let top = from.maxY
+        guard abs(from.height - height) > 0.5 else { return }
+
+        popover.contentSize = NSSize(width: 380, height: height)
+
+        heightAnimation?.invalidate()
+        var start = win.frame
+        start.size.height = from.height
+        start.origin.y = top - from.height
+        win.setFrame(start, display: true)
+
+        let steps = 10
+        var step = 0
+        heightAnimation = Timer.scheduledTimer(withTimeInterval: 0.014, repeats: true) { timer in
+            step += 1
+            let t = min(1.0, Double(step) / Double(steps))
+            let eased = 1 - pow(1 - t, 3)
+            let current = from.height + (height - from.height) * CGFloat(eased)
+            var next = win.frame
+            next.size.height = current
+            next.origin.y = top - current
+            win.setFrame(next, display: true)
+            if step >= steps { timer.invalidate() }
+        }
+    }
 
     private func showSessionMenu() {
         let menu = NSMenu()

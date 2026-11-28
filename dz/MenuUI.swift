@@ -50,6 +50,9 @@ final class AppDragView: NSView, NSDraggingSource {
 final class PopoverVC: NSViewController, WKNavigationDelegate, WKScriptMessageHandler {
     var webView: WKWebView!
     var heightConstraint: NSLayoutConstraint!
+    /// The web view keeps its final height; the popover window reveals it, so
+    /// nothing reflows while the height animates.
+    private var webHeight: NSLayoutConstraint!
     var onHeight: ((CGFloat) -> Void)?
     private var permDrag: AppDragView?
 
@@ -64,6 +67,9 @@ final class PopoverVC: NSViewController, WKNavigationDelegate, WKScriptMessageHa
         fx.layer?.isOpaque = false
         fx.layer?.backgroundColor = NSColor.clear.cgColor
         fx.translatesAutoresizingMaskIntoConstraints = false
+        // Clipping is the whole trick: the window can be shorter than the page
+        // while it animates open.
+        fx.layer?.masksToBounds = true
         view = fx
 
         let wm = WKWebViewConfiguration()
@@ -86,15 +92,19 @@ final class PopoverVC: NSViewController, WKNavigationDelegate, WKScriptMessageHa
         webView.translatesAutoresizingMaskIntoConstraints = false
         fx.addSubview(webView)
         heightConstraint = fx.heightAnchor.constraint(equalToConstant: 360)
+        webHeight = webView.heightAnchor.constraint(equalToConstant: 360)
         NSLayoutConstraint.activate([
-            fx.widthAnchor.constraint(equalToConstant: 360),
+            fx.widthAnchor.constraint(equalToConstant: 380),
             heightConstraint,
+            // Pinned to the top and given its own height rather than stretched
+            // to the container, so a shorter container clips it instead of
+            // reflowing it.
             webView.topAnchor.constraint(equalTo: fx.topAnchor),
-            webView.bottomAnchor.constraint(equalTo: fx.bottomAnchor),
+            webHeight,
             webView.leadingAnchor.constraint(equalTo: fx.leadingAnchor),
             webView.trailingAnchor.constraint(equalTo: fx.trailingAnchor),
         ])
-        preferredContentSize = NSSize(width: 360, height: 360)
+        preferredContentSize = NSSize(width: 380, height: 360)
         webView.navigationDelegate = self
         webView.load(URLRequest(url: url()))
     }
@@ -108,6 +118,9 @@ final class PopoverVC: NSViewController, WKNavigationDelegate, WKScriptMessageHa
             // The web side owns the height; this only keeps it sane.
             let h = max(150, min(720, raw))
             guard abs(h - heightConstraint.constant) > 0.5 else { return }
+            // Lay the page out at its final height first, then let the window
+            // catch up. Nothing in the page moves while the window animates.
+            webHeight.constant = h
             heightConstraint.constant = h
             preferredContentSize = NSSize(width: 380, height: h)
             onHeight?(h)
