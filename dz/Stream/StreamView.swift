@@ -279,7 +279,7 @@ final class StreamView: NSView {
     /// client's own desktop changes on Control-arrow.
     private func installInputTap() {
         guard inputTap == nil else { return }
-        let tap = InputTap()
+        let tap = InputTap.shared
         tap.shouldCapture = { [weak self] in
             guard let self else { return false }
             return self.window?.isKeyWindow == true

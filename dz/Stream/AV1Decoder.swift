@@ -8,9 +8,10 @@
 //  to be decoded as fast as it arrives, and any read-ahead is latency handed
 //  to the pointer.
 //
-//  dav1d can refuse a packet it is not ready for (EAGAIN). That packet is kept
-//  and offered again on the next call rather than dropped, because silently
-//  losing input frames looks exactly like a bad network.
+//  dav1d reports "nothing ready yet" with EAGAIN, which is 35 on Darwin and 11
+//  on Linux. Comparing against the Linux number made every not-yet-ready answer
+//  look fatal, which killed the picture the moment frames arrived faster than
+//  they were drained. The constant is taken from the platform now.
 //
 
 import Foundation
@@ -33,8 +34,11 @@ final class AV1Decoder {
         }
     }
 
+    /// EAGAIN as a negative code, which is how dav1d returns it.
+    private static let again: Int32 = -Int32(EAGAIN)
+
     private var context: OpaquePointer?
-    /// A packet dav1d declined to consume, retried on the next call.
+    /// A packet dav1d declined to consume, retried once it has room.
     private var carry: Dav1dData?
 
     private(set) var width = 0
@@ -58,9 +62,13 @@ final class AV1Decoder {
     func decode(_ packet: Data) throws -> CVPixelBuffer? {
         guard let context else { return nil }
 
+        // Take anything already finished, and retry a held packet while there
+        // is room for it.
+        if let frame = try drain(context) { return frame }
         if carry != nil {
-            if let frame = try pump(context, flushingCarry: true) { return frame }
-            if carry != nil { return nil }
+            // Still busy: sending now is what dav1d answers with EINVAL. The
+            // input is dropped rather than queued, because a queue is latency.
+            return nil
         }
 
         var data = Dav1dData()
@@ -74,37 +82,35 @@ final class AV1Decoder {
         }
 
         let sent = dav1d_send_data(context, &data)
-        if sent < 0 && sent != -11 {
-            dav1d_data_unref(&data)
-            throw DecodeError.send(sent)
-        }
-        if sent == -11 {
-            if let frame = try pump(context, flushingCarry: false) {
-                carry = data
-                return frame
-            }
+        if sent == Self.again {
             carry = data
             return nil
         }
+        if sent < 0 {
+            dav1d_data_unref(&data)
+            throw DecodeError.send(sent)
+        }
         dav1d_data_unref(&data)
-        return try pump(context, flushingCarry: false)
+        return try drain(context)
     }
 
-    private func pump(_ context: OpaquePointer, flushingCarry: Bool) throws -> CVPixelBuffer? {
+    /// One picture if there is one, offering a held packet again when there is
+    /// room for it.
+    private func drain(_ context: OpaquePointer) throws -> CVPixelBuffer? {
         var picture = Dav1dPicture()
         let got = dav1d_get_picture(context, &picture)
         if got == 0 {
             let frame = try copyOut(picture)
             dav1d_picture_unref(&picture)
-            if flushingCarry, carry != nil {
+            if carry != nil {
                 var held = carry!
-                _ = dav1d_send_data(context, &held)
+                let retried = dav1d_send_data(context, &held)
                 dav1d_data_unref(&held)
-                carry = nil
+                if retried != Self.again { carry = nil }
             }
             return frame
         }
-        if got != -11 { throw DecodeError.picture(got) }
+        if got != Self.again { throw DecodeError.picture(got) }
         return nil
     }
 
@@ -136,6 +142,7 @@ final class AV1Decoder {
         let sizes = [(w, h), (chromaWidth, chromaHeight), (chromaWidth, chromaHeight)]
         // data and stride are fixed C tuples, so they are lifted into arrays.
         let sources = [picture.data.0, picture.data.1, picture.data.2]
+        // stride has two entries: luma, then the one both chroma planes share.
         let strides = [picture.stride.0, picture.stride.1, picture.stride.1]
 
         for plane in 0..<3 {

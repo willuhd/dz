@@ -120,6 +120,8 @@ final class HostSession {
                 self.clipboard.apply(payload)
             case .configure(let requested):
                 self.acceptConfiguration(requested)
+            case .requestKeyframe:
+                self.encodeQueue.async { self.encoder?.requestKeyframe() }
             case .stats, .hostState:
                 break
             }
@@ -337,6 +339,7 @@ final class ClientSession {
     private let clipboard = ClipboardSync()
     private let loopFinished = DispatchSemaphore(value: 0)
     private var loopRunning = false
+    private var lastKeyframeRequest = Date.distantPast
 
     let view: StreamView
     private var running = false
@@ -382,7 +385,7 @@ final class ClientSession {
                 self.acceptHostState(state)
             case .clipboard(let payload):
                 self.clipboard.apply(payload)
-            case .input, .configure:
+            case .input, .configure, .requestKeyframe:
                 break
             }
         }
@@ -508,7 +511,15 @@ final class ClientSession {
                 }
                 stateLock.lock(); framesShown += 1; stateLock.unlock()
             } catch {
-                stateLock.lock(); framesDropped += 1; stateLock.unlock()
+                stateLock.lock(); framesDropped += 1
+                let now = Date()
+                let shouldAsk = now.timeIntervalSince(self.lastKeyframeRequest) > 1
+                if shouldAsk { self.lastKeyframeRequest = now }
+                stateLock.unlock()
+                // A frame the decoder refuses means the reference chain is
+                // broken; ask for a new starting point rather than waiting for
+                // the next periodic one.
+                if shouldAsk { _ = control.sendRequestKeyframe() }
             }
         }
     }

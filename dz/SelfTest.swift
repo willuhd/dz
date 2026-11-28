@@ -30,6 +30,7 @@ enum SelfTest {
         if !configurationTest() { failures += 1 }
         if !rateControlTest() { failures += 1 }
         if !keyClassTest() { failures += 1 }
+        if !largeFrameTest() { failures += 1 }
         if !renderTest() { failures += 1 }
 
         say(failures == 0 ? "PASS" : "FAIL: " + String(failures) + " check(s) failed")
@@ -141,6 +142,90 @@ enum SelfTest {
             out.append((offset, packet))
         }
         return out
+    }
+
+    // MARK: - large frames
+
+    /// The small-frame path fits a picture in one fragment, so it never
+    /// exercises reassembly or parity the way a real session does. This drives
+    /// 1080p through fragmentation, loss and recovery and requires every frame
+    /// to decode.
+    private static func largeFrameTest() -> Bool {
+        var settings = StreamSettings()
+        settings.width = 1920
+        settings.height = 1080
+        settings.frameRate = 60
+        settings.bitrate = 8_000_000
+        settings.preset = 10
+        settings.fecOverhead = 0.2
+        do {
+            settings = try settings.validated()
+            let encoder = try AV1Encoder(settings: settings)
+            let decoder = try AV1Decoder()
+            let w = settings.width, h = settings.height
+            let luma = w * h, chroma = (w / 2) * (h / 2)
+            var frame = [UInt8](repeating: 96, count: luma + chroma * 2)
+            let assembler = FrameAssembler(maxAgeSeconds: 3)
+            var index: UInt32 = 0
+            var decoded = 0, fragments = 0, dropped = 0
+
+            func deliver(_ packet: Data, dropSecondFragment: Bool) throws {
+                let parts = VideoFragmenter.fragments(for: packet, frameIndex: index,
+                                                      timestampMicros: UInt64(index) * 16666,
+                                                      keyframe: index == 0,
+                                                      mtu: VideoPacket.defaultMTU,
+                                                      parityOverhead: settings.fecOverhead)
+                let current = index
+                index += 1
+                fragments += parts.count
+                var whole: Data?
+                // Only lose a fragment when parity can still cover it. An
+                // unrecoverable frame breaks the reference chain and every
+                // later frame fails, which is a different failure than the one
+                // this test is about.
+                let parityCount = parts.filter { $0.isParity }.count
+                let canLose = parityCount >= 2
+                let lastParity = canLose ? parts.lastIndex { $0.isParity } : nil
+                for (offset, part) in parts.enumerated() {
+                    if canLose, dropSecondFragment, offset == 1, !part.isParity {
+                        dropped += 1
+                        continue
+                    }
+                    // Lose a parity fragment too. Recovery has to cope with
+                    // arriving parity being sparse, which is what a real link
+                    // does; filling the gap with an empty block solved the
+                    // wrong system and produced frames that decoded to noise.
+                    if let lastParity, dropSecondFragment, offset == lastParity {
+                        dropped += 1
+                        continue
+                    }
+                    if let produced = assembler.ingest(part) { whole = produced }
+                }
+                if let whole, try decoder.decode(whole) != nil { decoded += 1 }
+                _ = current
+            }
+
+            for f in 0..<10 {
+                for y in stride(from: 0, to: h, by: 4) {
+                    for x in 0..<w { frame[y * w + x] = UInt8((x &* 3 &+ y &+ f &* 7) & 0xFF) }
+                }
+                let packets = try frame.withUnsafeMutableBytes { try encoder.encode(i420: $0.baseAddress!) }
+                for packet in packets { try deliver(packet, dropSecondFragment: index > 0 && index % 4 == 0) }
+            }
+            for packet in try encoder.finish() { try deliver(packet, dropSecondFragment: false) }
+
+            say("  1080p: " + String(fragments) + " fragments, " + String(dropped)
+                + " dropped, " + String(assembler.recovered) + " recovered, "
+                + String(decoded) + " decoded of " + String(index))
+            guard decoded > 0, decoded == Int(index) else {
+                say("  FAIL: 1080p frames did not all decode")
+                return false
+            }
+            return true
+        } catch {
+            say("  FAIL: 1080p: " + String(describing: error))
+            return false
+        }
     }
 
     // MARK: - colour

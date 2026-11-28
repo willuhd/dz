@@ -110,36 +110,43 @@ struct FEC {
 
     /// Rebuilds the full set of data blocks. Indices missing from received
     /// are the erasures.
-    static func decode(received: [Int: Data], dataCount: Int, parity: [Data]) throws -> [Data] {
-        let length = (Array(received.values) + parity).map { $0.count }.max() ?? 0
+    static func decode(received: [Int: Data], dataCount: Int,
+                       parity: [Int: Data]) throws -> [Data] {
+        let length = (Array(received.values) + Array(parity.values)).map { $0.count }.max() ?? 0
         let missing = (0..<dataCount).filter { received[$0] == nil }
 
         if missing.isEmpty {
             return (0..<dataCount).map { Data(pad(received[$0]!, to: length)) }
         }
-        guard missing.count <= parity.count else {
-            throw FECError.tooManyErasures(missing.count, parity.count)
+        // Only the parity that actually arrived may be used, and it has to keep
+        // its own evaluation point. Treating a lost parity block as an empty one
+        // solved the wrong system and produced frames that completed but held
+        // garbage, which is a decoder error rather than a dropped frame.
+        let available = parity.keys.sorted()
+        guard missing.count <= available.count else {
+            throw FECError.tooManyErasures(missing.count, available.count)
         }
 
         let r = missing.count
+        let points = Array(available.prefix(r))
         var matrix = [[UInt8]](repeating: [UInt8](repeating: 0, count: r), count: r)
-        for j in 0..<r {
-            let x = UInt8(j + 1)
-            for (col, index) in missing.enumerated() { matrix[j][col] = GF256.pow(x, index) }
+        for (row, parityIndex) in points.enumerated() {
+            let x = UInt8(parityIndex + 1)
+            for (col, index) in missing.enumerated() { matrix[row][col] = GF256.pow(x, index) }
         }
         let inverse = try invert(matrix)
 
         var rhs = [[UInt8]](repeating: [UInt8](repeating: 0, count: length), count: r)
-        for j in 0..<r {
-            let x = UInt8(j + 1)
-            var row = pad(parity[j], to: length)
+        for (row, parityIndex) in points.enumerated() {
+            let x = UInt8(parityIndex + 1)
+            var line = pad(parity[parityIndex]!, to: length)
             for i in 0..<dataCount where received[i] != nil {
                 let coefficient = GF256.pow(x, i)
                 if coefficient == 0 { continue }
                 let known = pad(received[i]!, to: length)
-                for b in 0..<length { row[b] ^= GF256.mul(coefficient, known[b]) }
+                for b in 0..<length { line[b] ^= GF256.mul(coefficient, known[b]) }
             }
-            rhs[j] = row
+            rhs[row] = line
         }
 
         var out = [Data](repeating: Data(), count: dataCount)
@@ -148,11 +155,11 @@ struct FEC {
         }
         for (col, index) in missing.enumerated() {
             var block = [UInt8](repeating: 0, count: length)
-            for j in 0..<r {
-                let coefficient = inverse[col][j]
+            for row in 0..<r {
+                let coefficient = inverse[col][row]
                 if coefficient == 0 { continue }
-                let row = rhs[j]
-                for b in 0..<length { block[b] ^= GF256.mul(coefficient, row[b]) }
+                let line = rhs[row]
+                for b in 0..<length { block[b] ^= GF256.mul(coefficient, line[b]) }
             }
             out[index] = Data(block)
         }

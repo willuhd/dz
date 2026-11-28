@@ -76,10 +76,12 @@ enum ControlMessage: Codable {
     case stats(SessionStats)
     case clipboard(ClipboardPayload)
     case configure(StreamSettings)
+    /// The client could not decode and needs a fresh reference point.
+    case requestKeyframe
     case hostState(HostSessionState)
 
-    private enum CodingKeys: String, CodingKey { case kind, input, stats, clipboard, configure, hostState }
-    private enum Kind: String, Codable { case input, stats, clipboard, configure, hostState }
+    private enum CodingKeys: String, CodingKey { case kind, input, stats, clipboard, configure, hostState, requestKeyframe }
+    private enum Kind: String, Codable { case input, stats, clipboard, configure, hostState, requestKeyframe }
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
@@ -89,6 +91,7 @@ enum ControlMessage: Codable {
         case .clipboard: self = .clipboard(try container.decode(ClipboardPayload.self, forKey: .clipboard))
         case .configure: self = .configure(try container.decode(StreamSettings.self, forKey: .configure))
         case .hostState: self = .hostState(try container.decode(HostSessionState.self, forKey: .hostState))
+        case .requestKeyframe: self = .requestKeyframe
         }
     }
 
@@ -110,6 +113,8 @@ enum ControlMessage: Codable {
         case .hostState(let state):
             try container.encode(Kind.hostState, forKey: .kind)
             try container.encode(state, forKey: .hostState)
+        case .requestKeyframe:
+            try container.encode(Kind.requestKeyframe, forKey: .kind)
         }
     }
 }

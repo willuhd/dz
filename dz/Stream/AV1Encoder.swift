@@ -111,7 +111,8 @@ final class AV1Encoder {
         hdr.pointee.p_buffer = UnsafeMutableRawPointer(planes).assumingMemoryBound(to: UInt8.self)
         hdr.pointee.n_filled_len = UInt32(total)
         hdr.pointee.n_alloc_len = UInt32(total)
-        hdr.pointee.pic_type = EB_AV1_INVALID_PICTURE
+        hdr.pointee.pic_type = keyframeRequested ? EB_AV1_KEY_PICTURE : EB_AV1_INVALID_PICTURE
+        keyframeRequested = false
         hdr.pointee.pts = pts
         pts += 1
 
@@ -176,6 +177,15 @@ final class AV1Encoder {
         }
         _ = svt_av1_enc_release_out_buffer(&packet)
         return eos && data == nil ? nil : data
+    }
+
+    /// Asks for the next picture to be a keyframe. The decoder needs one after
+    /// a frame is lost, because every frame after a gap references something
+    /// that never arrived and fails until a fresh reference point exists.
+    private var keyframeRequested = false
+
+    func requestKeyframe() {
+        keyframeRequested = true
     }
 
     /// Frees the per-frame input buffers once the encoder has returned a packet.

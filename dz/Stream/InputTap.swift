@@ -21,6 +21,15 @@ import Cocoa
 import CoreGraphics
 
 final class InputTap {
+    /// The tap outlives every view that installs it.
+    ///
+    /// The callback reaches back through an opaque pointer, so a tap whose
+    /// object was released while the run loop still held the source would call
+    /// into freed memory. Keeping one instance for the process removes that
+    /// whole class of crash; starting and stopping only toggles whether it
+    /// captures.
+    static let shared = InputTap()
+
     /// Called for every event that is being taken off the local system.
     var onEvent: ((InputEvent) -> Void)?
     /// Only capture while the session window is the one being used.
@@ -31,7 +40,6 @@ final class InputTap {
 
     private var port: CFMachPort?
     private var source: CFRunLoopSource?
-    private var sink: InputTap?
 
     /// Gesture events are not in the public enum, but the window server
     /// produces them and they pass through a tap.
@@ -46,7 +54,6 @@ final class InputTap {
 
     func start() -> Bool {
         guard port == nil else { return true }
-        sink = self
         var mask = (1 << CGEventType.keyDown.rawValue)
             | (1 << CGEventType.keyUp.rawValue)
             | (1 << CGEventType.flagsChanged.rawValue)

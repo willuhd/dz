@@ -201,9 +201,8 @@ final class FrameAssembler {
     private func recover(_ index: UInt32, _ entry: Entry, missing: Int) -> Data? {
         var known: [Int: Data] = [:]
         for (position, packet) in entry.data { known[Int(position)] = packet.payload }
-        var parity: [Data] = []
-        for i in 0..<entry.parity.count { parity.append(entry.parity[i] ?? Data()) }
-        guard let blocks = try? FEC.decode(received: known, dataCount: Int(entry.count), parity: parity) else {
+        guard let blocks = try? FEC.decode(received: known, dataCount: Int(entry.count),
+                                           parity: entry.parity) else {
             return nil
         }
         pending.removeValue(forKey: index)

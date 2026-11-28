@@ -162,6 +162,8 @@ final class ControlChannel {
     func send(configure: StreamSettings) -> Bool { enqueue(.configure(configure)) }
     @discardableResult
     func send(hostState: HostSessionState) -> Bool { enqueue(.hostState(hostState)) }
+    @discardableResult
+    func sendRequestKeyframe() -> Bool { enqueue(.requestKeyframe) }
 
     private func enqueue(_ message: ControlMessage) -> Bool {
         guard let framed = ControlFraming.encode(message) else { return false }
