@@ -294,8 +294,22 @@ final class StreamView: NSView {
         }
         tap.onEvent = { [weak self] event in self?.onInput?(event) }
         tap.onLocalShortcut = { [weak self] code in self?.onLocalShortcut?(code) ?? false }
-        if tap.start() { inputTap = tap }
-        else { NSLog("dz: could not install the input tap; system shortcuts stay local") }
+        if tap.start() {
+            inputTap = tap
+            InputTapStatus.shared.update(installed: true, reason: nil)
+        } else {
+            // Without the tap, keys still work through the view, but anything
+            // the system handles itself (Command-Space, the Fn modifier, a
+            // three finger swipe) never reaches us. Saying so is the difference
+            // between a bug report and a permission prompt.
+            let trusted = AXIsProcessTrusted()
+            InputTapStatus.shared.update(installed: false,
+                                         reason: trusted
+                                            ? "the event tap could not be created"
+                                            : "Accessibility is not granted to this app")
+            NSLog("dz: input tap unavailable (%@); system shortcuts stay local",
+                  InputTapStatus.shared.reason ?? "")
+        }
     }
 
     private func removeInputTap() {

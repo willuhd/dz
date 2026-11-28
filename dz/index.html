@@ -318,6 +318,11 @@ function renderRemote(s){
       }
     }
     P.append(share);
+    if (s.inputTap && s.inputTap.installed === false) {
+      const warn = group('Key capture');
+      warn.append(el('div','hint', 'System shortcuts and gestures are not being captured: ' + (s.inputTap.reason || 'input tap unavailable')));
+      P.append(warn);
+    }
 
     const hosts = el('div','group');
     const head = el('div','group-head');

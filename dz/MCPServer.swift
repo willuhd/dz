@@ -557,6 +557,7 @@ final class MCPServer: NSObject {
                                           "appPath": Bundle.main.bundleURL.path,
                                           "foreground": ForegroundCoordinator.shared.status(),
                                           "share": shareSnapshot,
+                                          "inputTap": InputTapStatus.shared.json,
                                           "remote": ["expose": MCPServer.expose,
                                                      "token": MCPServer.remoteToken,
                                                      "address": MCPServer.sharedAddress() ?? ""]]
