@@ -272,8 +272,17 @@ final class SessionController: NSObject {
                 self.lastFrameCount = shown
             }
             let stalled = self.stalledTicks >= 3
+            let packets = client.packetsReceived
+            let frames = shown
             DispatchQueue.main.async {
-                self.window?.title = stalled ? "dz — retrying…" : "dz"
+                // The title is visible whatever the video is doing, so it
+                // reports the two numbers that separate "nothing arrived" from
+                // "arrived and did not decode".
+                if stalled {
+                    self.window?.title = "dz — retrying · " + String(packets) + " pkt, " + String(frames) + " frames"
+                } else {
+                    self.window?.title = "dz · " + String(packets) + " pkt, " + String(frames) + " frames"
+                }
             }
         }
         timer.resume()

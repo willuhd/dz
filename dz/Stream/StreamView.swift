@@ -82,6 +82,7 @@ final class StreamView: NSView {
         }
         tornDown = true
         removeInputTap()
+        removeKeyFallback()
         onInput = nil
         onLocalShortcut = nil
         stateLock.lock()
@@ -275,6 +276,9 @@ final class StreamView: NSView {
                                            owner: self, userInfo: nil))
         }
         applyPointerCapture()
+        installSwipeMonitor()
+        installInputTap()
+        installKeyFallback()
     }
 
     private var swipeMonitor: Any?
@@ -310,6 +314,43 @@ final class StreamView: NSView {
             NSLog("dz: input tap unavailable (%@); system shortcuts stay local",
                   InputTapStatus.shared.reason ?? "")
         }
+    }
+
+    /// Captures keys at the application level when the session tap is not
+    /// available.
+    ///
+    /// A local monitor cannot take a gesture away from the window server, but
+    /// it does run before the application acts on a key, which is enough to
+    /// swallow Command-Space and the Fn modifier and forward them. Without this
+    /// the fallback path only carried ordinary typing.
+    private var keyFallback: Any?
+
+    private func installKeyFallback() {
+        guard keyFallback == nil, inputTap == nil else { return }
+        keyFallback = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp, .flagsChanged]) { [weak self] event in
+            guard let self, self.window?.isKeyWindow == true else { return event }
+            if event.type == .keyDown,
+               event.modifierFlags.contains(.control), event.modifierFlags.contains(.option) {
+                if event.keyCode == 3 { _ = self.onLocalShortcut?(3); return nil }
+                if event.keyCode == 15 { _ = self.onLocalShortcut?(15); return nil }
+            }
+            let kind: InputEvent.Kind = event.type == .keyDown ? .keyDown
+                : (event.type == .keyUp ? .keyUp : .flagsChanged)
+            var out = InputEvent(kind: kind)
+            out.code = event.keyCode
+            out.flags = self.cgFlags(event.modifierFlags)
+            out.isRepeat = event.isARepeat
+            out.characters = kind == .flagsChanged ? nil : event.characters
+            out.timestampMicros = DispatchTime.now().uptimeNanoseconds / 1000
+            InputLog.capture(out)
+            self.onInput?(out)
+            return nil
+        }
+    }
+
+    private func removeKeyFallback() {
+        if let keyFallback { NSEvent.removeMonitor(keyFallback) }
+        keyFallback = nil
     }
 
     private func removeInputTap() {
