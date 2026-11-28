@@ -18,6 +18,8 @@ struct SessionStats: Codable, Equatable {
     var role: String
     /// Frames actually encoded in the last measurement window.
     var fps: Double
+    /// Measured throughput in megabits per second over the same window.
+    var mbps: Double = 0
     var framesSent: Int
     var packetsSent: Int
     var bytesSent: Int

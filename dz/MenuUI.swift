@@ -108,8 +108,14 @@ final class PopoverVC: NSViewController, WKNavigationDelegate, WKScriptMessageHa
             // The web side owns the height; this only keeps it sane.
             let h = max(150, min(720, raw))
             guard abs(h - heightConstraint.constant) > 0.5 else { return }
-            heightConstraint.constant = h
-            preferredContentSize = NSSize(width: 360, height: h)
+            // Animated, so switching tabs and opening an editor resize the
+            // popover instead of jumping.
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = 0.16
+                context.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                heightConstraint.animator().constant = h
+            }
+            preferredContentSize = NSSize(width: 380, height: h)
             onHeight?(h)
             return
         }

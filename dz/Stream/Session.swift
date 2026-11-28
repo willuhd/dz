@@ -56,6 +56,7 @@ final class HostSession {
 
     private var lastEncodeMicros: UInt64 = 0
     private var windowFrames = 0
+    private var lastBytesSent = 0
     private var statsTimer: DispatchSourceTimer?
 
     static func availableDisplays() -> [HostDisplay] {
@@ -163,8 +164,13 @@ final class HostSession {
             self.windowFrames = 0
             self.measuredFps = fps
             self.injector.samplePointerConfinement()
+            // Throughput over the same one second window the timer runs on.
+            let byteDelta = max(0, self.bytesSent - self.lastBytesSent)
+            self.lastBytesSent = self.bytesSent
+            let mbps = Double(byteDelta) * 8 / 1_000_000
             let stats = SessionStats(role: "host",
                                      fps: fps,
+                                     mbps: mbps,
                                      framesSent: self.framesSent,
                                      packetsSent: self.packetsSent,
                                      bytesSent: self.bytesSent,

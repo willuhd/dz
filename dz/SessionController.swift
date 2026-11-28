@@ -24,6 +24,9 @@ final class SessionController: NSObject {
     private var client: ClientSession?
     private var window: NSWindow?
     private var windowIsClosing = false
+    private var stallTimer: DispatchSourceTimer?
+    private var lastFrameCount = -1
+    private var stalledTicks = 0
     private(set) var activeHostID: String?
     private(set) var activeProfileName: String?
     private(set) var hostState: HostSessionState?
@@ -61,12 +64,14 @@ final class SessionController: NSObject {
             out["skipped"] = host?.framesSkipped ?? 0
         case .client:
             out["frames"] = client?.framesShown ?? 0
-            out["dropped"] = client?.framesDropped ?? 0
+            out["received"] = client?.packetsReceived ?? 0
             if let stats = client?.hostStats {
+                out["sent"] = stats.packetsSent
+                out["mbps"] = stats.mbps
                 out["fps"] = stats.fps
-                out["packets"] = stats.packetsSent
                 out["skipped"] = stats.framesSkipped
                 out["targetFps"] = stats.targetFps
+                out["pointerConfined"] = stats.pointerConfined
             }
         case .none:
             break
@@ -145,6 +150,7 @@ final class SessionController: NSObject {
             }
             client = session
             role = .client
+            startStallWatch()
             showWindow(for: session.view, size: NSSize(width: settings.width, height: settings.height))
             session.start()
             onChange?()
@@ -248,7 +254,35 @@ final class SessionController: NSObject {
 
     // MARK: - Stop
 
+    /// Says so in the window title when frames stop arriving, rather than
+    /// leaving a frozen picture that looks like a frozen Mac.
+    private func startStallWatch() {
+        stallTimer?.cancel()
+        lastFrameCount = -1
+        stalledTicks = 0
+        let timer = DispatchSource.makeTimerSource(queue: DispatchQueue(label: "dz.stall"))
+        timer.schedule(deadline: .now() + 1, repeating: 1)
+        timer.setEventHandler { [weak self] in
+            guard let self, let client = self.client else { return }
+            let shown = client.framesShown
+            if shown == self.lastFrameCount {
+                self.stalledTicks += 1
+            } else {
+                self.stalledTicks = 0
+                self.lastFrameCount = shown
+            }
+            let stalled = self.stalledTicks >= 3
+            DispatchQueue.main.async {
+                self.window?.title = stalled ? "dz — retrying…" : "dz"
+            }
+        }
+        timer.resume()
+        stallTimer = timer
+    }
+
     func stop() {
+        stallTimer?.cancel()
+        stallTimer = nil
         host?.stop()
         client?.stop()
         host = nil
