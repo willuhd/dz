@@ -29,17 +29,17 @@
   .tabs button[aria-selected="true"]{background:Canvas;color:CanvasText}
   .quit{height:23px;padding:0 9px;font-size:12px;border-radius:6px;background:transparent;color:#ff453a}
 
-  button{-webkit-appearance:none;appearance:none;border:0;height:26px;padding:0 11px;border-radius:6px;font:500 13px/1 -apple-system,BlinkMacSystemFont,"SF Pro Text",sans-serif;color:CanvasText;cursor:default;white-space:nowrap;background:var(--fill)}
+  button{-webkit-appearance:none;appearance:none;border:0;height:27px;padding:0 11px;border-radius:6px;font:500 13px/1 -apple-system,BlinkMacSystemFont,"SF Pro Text",sans-serif;color:CanvasText;cursor:default;white-space:nowrap;background:var(--fill)}
   button:active{background:var(--fill-strong)}
   button:focus-visible{outline:2px solid -webkit-focus-ring-color;outline-offset:2px}
   button:disabled{opacity:.4;pointer-events:none}
   .primary{background:#0a84ff;color:#fff}
+  .secondary{background:var(--fill)}
   .destructive{color:#ff453a;background:transparent}
-  .plain{background:transparent;color:var(--muted)}
-  .small{height:22px;font-size:11.5px;padding:0 9px;border-radius:5px}
-  .icon{width:22px;height:22px;padding:0;background:transparent;color:var(--muted);font-size:14px}
+  .small{height:23px;font-size:12px;padding:0 9px;border-radius:5px}
+  .icon{width:23px;height:23px;padding:0;background:transparent;color:var(--muted);font-size:14px}
 
-  input,select{height:24px;padding:0 7px;box-sizing:border-box;border-radius:6px;border:1px solid var(--hairline);background:var(--field);color:CanvasText;font:inherit;font-size:12px;outline:none}
+  input,select{height:25px;padding:0 7px;box-sizing:border-box;border-radius:6px;border:1px solid var(--hairline);background:var(--field);color:CanvasText;font:inherit;font-size:12px;outline:none}
   input:focus,select:focus{border-color:color-mix(in srgb, CanvasText 40%, transparent)}
   input[type=number]{font-variant-numeric:tabular-nums;text-align:right}
   input[type=range]{-webkit-appearance:none;appearance:none;height:18px;padding:0;border:0;background:transparent;accent-color:#0a84ff}
@@ -48,13 +48,12 @@
 
   section[hidden]{display:none}
   .panel{margin-top:8px}
-  .group{margin-top:14px}
-  .group:first-child{margin-top:2px}
-  .group-title{font-size:12.5px;font-weight:600;margin:0 0 5px}
-  .group-head{display:flex;align-items:center;justify-content:space-between;margin-bottom:5px}
-  .hint{font-size:11px;color:var(--muted);line-height:1.35;margin:4px 0 0}
-  .empty{font-size:12px;color:var(--muted);padding:8px 0;line-height:1.4}
+  .stack{display:flex;flex-direction:column;gap:6px}
+  .hint{font-size:11px;color:var(--muted);line-height:1.35;margin:2px 0 0}
+  .empty{font-size:12px;color:var(--muted);padding:8px 0}
   .divider{height:1px;background:var(--hairline);margin:10px 0}
+
+  .actions-row{display:grid;grid-template-columns:1fr 1fr;gap:6px;margin-bottom:6px}
 
   .row{display:flex;align-items:center;gap:9px;padding:7px 0;min-width:0}
   .row+.row{border-top:.5px solid var(--hairline)}
@@ -64,28 +63,27 @@
   .sub{font-size:10.5px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
   .row-actions{display:flex;align-items:center;gap:2px;flex:0 0 auto}
 
-  .editor{padding:8px;border:1px solid var(--hairline);border-radius:8px;background:var(--field);margin:6px 0}
-  .editor-head{display:flex;align-items:center;justify-content:space-between;margin-bottom:6px}
-  .editor-head .label{font-size:12px;font-weight:600}
-  .editor-fields{display:flex;flex-direction:column;gap:6px}
-  .editor-foot{display:flex;justify-content:flex-end;gap:6px;margin-top:8px}
+  .editor{display:grid;grid-template-columns:1fr auto;gap:6px;padding:8px;border:1px solid var(--hairline);border-radius:8px;background:var(--field);margin:6px 0}
+  .editor-inputs{display:flex;flex-direction:column;gap:6px}
+  .editor-buttons{display:flex;flex-direction:column;gap:6px;justify-content:center}
 
-  .field{display:grid;grid-template-columns:96px 1fr 62px;align-items:center;gap:8px;padding:5px 0}
+  .field{display:grid;grid-template-columns:88px 1fr 60px;align-items:center;gap:8px;padding:4px 0}
   .field .label{font-size:12px;color:var(--muted)}
   .field input[type=range]{width:100%}
-  .field input[type=number],.field select{width:62px}
-  .field.inline{grid-template-columns:96px auto 1fr;justify-items:start}
+  .field input[type=number],.field select{width:60px}
+  .field.inline{grid-template-columns:88px auto 1fr}
   .value{font-size:11.5px;color:var(--muted);text-align:right;font-variant-numeric:tabular-nums}
 
   .segmented{display:flex;gap:1px;padding:2px;border-radius:6px;background:var(--fill)}
   .segmented button{height:20px;padding:0 9px;font-size:11.5px;border-radius:4px;background:transparent;color:var(--muted)}
   .segmented button[aria-pressed="true"]{background:Canvas;color:CanvasText}
 
-  .disclosure{display:flex;align-items:center;gap:6px;padding:5px 0;font-size:12px;color:var(--muted);background:transparent;height:auto}
-  .chevron{display:inline-block;transition:transform .15s ease-out;font-size:9px;color:var(--muted)}
+  .disclosure{display:flex;align-items:center;gap:7px;height:26px;padding:0;background:transparent;color:var(--muted);font-size:12.5px}
+  .chevron{width:10px;display:inline-block;transition:transform .15s ease-out;font-size:9px}
   .chevron.open{transform:rotate(90deg)}
+  .advanced{padding:2px 0 0 17px}
 
-  .stat{display:grid;grid-template-columns:6.5em 1fr;align-items:baseline;gap:10px;font-size:12px;padding:3px 0}
+  .stat{display:grid;grid-template-columns:7em 1fr;align-items:baseline;gap:10px;font-size:12px;padding:3px 0}
   .stat .k{color:var(--muted)}
   .stat .v{text-align:right;font-variant-numeric:tabular-nums}
   .card{padding:8px 10px;border-radius:8px;background:var(--field);margin-bottom:6px}
@@ -142,11 +140,6 @@ function button(label, cls, onClick){
   if (onClick) b.onclick = onClick;
   return b;
 }
-function group(title){
-  const g = el('div','group');
-  if (title) g.append(el('div','group-title', title));
-  return g;
-}
 function isTyping(){
   const a = document.activeElement;
   return !!a && (a.tagName === 'INPUT' || a.tagName === 'SELECT' || a.tagName === 'TEXTAREA');
@@ -173,7 +166,6 @@ function switchTab(name){
   for (const id of ['agents','remote','settings']) $('panel-' + id).hidden = id !== name;
   if (state) render(state);
 }
-
 function segmented(options, current, onPick){
   const box = el('div','segmented');
   for (const option of options) {
@@ -218,7 +210,7 @@ function renderPerms(s){
   P.append(card);
   const actions = el('div','perm-actions');
   actions.append(button('Open Settings','small',()=>postJSON('/api/open-settings',{})),
-                 button('Grant','small',async()=>{await postJSON('/api/grant',{});setTimeout(refresh,900);}));
+                 button('Grant','small',()=>postJSON('/api/grant',{}).then(()=>setTimeout(refresh,900))));
   P.append(actions);
   requestAnimationFrame(()=>{ if (s.appIcon) sendPermRect(true, iconWrap.getBoundingClientRect()); else sendPermRect(false); });
 }
@@ -251,44 +243,35 @@ function renderAgents(s){
   }
   const fg = s.foreground || {mode:'idle'};
   if (fg.mode === 'pending') {
-    const box = group('Full Mac control');
-    box.append(el('div','hint',(fg.agent||'An agent')+' wants full control of this Mac.'));
-    const actions = el('div','editor-foot');
-    actions.append(button('Deny','small',async()=>{await postJSON('/api/foreground',{action:'deny',requestId:fg.requestId});refresh();}),
-                   button('End Background & Allow','small primary',async()=>{
-                     await postJSON('/api/foreground',{action:'approve',requestId:fg.requestId});refresh();
-                   }));
+    const box = el('div','card');
+    box.append(el('div','sub',(fg.agent||'An agent')+' wants full control of this Mac.'));
+    const actions = el('div','perm-actions');
+    actions.append(button('Deny','small',()=>postJSON('/api/foreground',{action:'deny',requestId:fg.requestId}).then(refresh)),
+                   button('End Background & Allow','small primary',()=>postJSON('/api/foreground',{action:'approve',requestId:fg.requestId}).then(refresh)));
     box.append(actions); P.append(box);
   } else if (fg.mode === 'active') {
-    const box = group('Full Mac control');
-    box.append(el('div','hint',(fg.agent||'An agent')+' is controlling this Mac.'));
-    box.append(button('Stop','small destructive',async()=>{await postJSON('/api/foreground',{action:'stop'});refresh();}));
+    const box = el('div','card');
+    box.append(el('div','sub',(fg.agent||'An agent')+' is controlling this Mac.'));
+    box.append(button('Stop','small destructive',()=>postJSON('/api/foreground',{action:'stop'}).then(refresh)));
     P.append(box);
   }
 }
 
-function hostEditor(host, index, s){
+function hostEditor(host){
   const box = el('div','editor');
-  const head = el('div','editor-head');
-  head.append(el('div','label', index === null ? 'Add host' : 'Edit host'));
-  head.append(button('Cancel','icon','\u2715',()=>{editor=null;render(state);}));
-  box.append(head);
-  const fields = el('div','editor-fields');
-  const alias = el('input'); alias.placeholder='Name'; alias.value = host ? host.alias : '';
+  const inputs = el('div','editor-inputs');
+  const alias = el('input'); alias.placeholder='Alias'; alias.value = host ? host.alias : '';
   const address = el('input'); address.placeholder='Host or 100.x address'; address.value = host ? host.address : '';
-  const profile = el('input'); profile.placeholder='Profile'; profile.value = host ? host.profileName : 'Default';
-  fields.append(alias, address, profile);
-  box.append(fields);
-  const foot = el('div','editor-foot');
-  const save = button(index === null ? 'Add Host' : 'Save','small primary', async () => {
-    const body = {alias:alias.value, address:address.value, profileName:profile.value};
-    if (index === null) body.action = 'add';
-    else { body.action = 'update'; body.id = host.id; }
+  inputs.append(alias, address);
+  const buttons = el('div','editor-buttons');
+  buttons.append(button('Cancel','small', ()=>{ editor = null; render(state); }),
+                 button(host ? 'Save' : 'Add','small primary', async () => {
+    const body = {alias: alias.value, address: address.value};
+    if (host) { body.action = 'update'; body.id = host.id; } else { body.action = 'add'; }
     const r = await postJSON('/api/hosts', body);
     if (r.ok) { editor = null; await refresh(true); }
-  });
-  foot.append(save);
-  box.append(foot);
+  }));
+  box.append(inputs, buttons);
   return box;
 }
 
@@ -297,58 +280,46 @@ function renderRemote(s){
   const sess = s.session || {role:'idle'};
 
   if (sess.role === 'idle') {
-    const share = group('This Mac');
-    share.append(button('Share This Mac','primary',async (ev)=>{
-      ev.target.disabled = true;
-      const r = await postJSON('/api/session',{action:'host'});
-      ev.target.disabled = false;
-      if (r.ok) {
-        const body = await r.json();
-        if (body.needsDisplaySelection) { shareDisplays = body.displays || []; render(state); }
-        else await refresh(true);
-      }
-    }));
+    const row = el('div','actions-row');
+    row.append(button('This Mac','primary', async (ev) => {
+        ev.target.disabled = true;
+        const r = await postJSON('/api/session',{action:'host'});
+        ev.target.disabled = false;
+        if (r.ok) {
+          const body = await r.json();
+          if (body.needsDisplaySelection) { shareDisplays = body.displays || []; render(state); }
+          else await refresh(true);
+        }
+      }),
+      button('Add Host','secondary', () => { editor = {host:null}; render(state); }));
+    P.append(row);
+
+    const list = s.hosts || [];
+    for (const h of list) {
+      if (editor && editor.host && editor.host.id === h.id) { P.append(hostEditor(h)); continue; }
+      const row = el('div','row');
+      const glyph = el('div','glyph','\u2318');
+      const copy = el('div','copy');
+      copy.append(el('div','title', h.alias));
+      copy.append(el('div','sub', h.address));
+      const actions = el('div','row-actions');
+      actions.append(button('\u22ef','icon',()=>{ editor = {host: JSON.parse(JSON.stringify(h))}; render(state); }),
+                     button('\u00d7','icon',()=>postJSON('/api/hosts',{action:'delete',id:h.id}).then(()=>refresh(true))),
+                     button('Connect','small',()=>postJSON('/api/session',{action:'client',hostId:h.id}).then(()=>refresh(true))));
+      row.append(glyph, copy, actions);
+      P.append(row);
+    }
+    if (editor && !editor.host) P.append(hostEditor(null));
+    if (!list.length && !editor) P.append(el('div','empty','No saved hosts.'));
+
     if (shareDisplays.length) {
-      share.append(el('div','hint','Choose a display to share.'));
       for (const d of shareDisplays) {
-        share.append(button(d.name + '  ' + d.width + 'x' + d.height,'small',async()=>{
+        P.append(button(d.name + '  ' + d.width + 'x' + d.height,'small',async()=>{
           await postJSON('/api/session',{action:'host',displayId:d.id});
           shareDisplays = []; await refresh(true);
         }));
       }
     }
-    P.append(share);
-    if (s.inputTap && s.inputTap.installed === false) {
-      const warn = group('Key capture');
-      warn.append(el('div','hint', 'System shortcuts and gestures are not being captured: ' + (s.inputTap.reason || 'input tap unavailable')));
-      P.append(warn);
-    }
-
-    const hosts = el('div','group');
-    const head = el('div','group-head');
-    head.append(el('div','group-title','Saved Hosts'));
-    head.append(button('Add Host','small',()=>{editor={host:null,index:null};render(state);}));
-    hosts.append(head);
-
-    const list = s.hosts || [];
-    if (!list.length && !editor) hosts.append(el('div','empty','No saved hosts yet.'));
-    list.forEach((h, index) => {
-      if (editor && editor.index === index) { hosts.append(hostEditor(editor.host, index, s)); return; }
-      if (editor && editor.index === null && index === list.length - 1) { /* appended below */ }
-      const row = el('div','row');
-      const glyph = el('div','glyph','\u2318');
-      const copy = el('div','copy');
-      copy.append(el('div','title', h.alias));
-      copy.append(el('div','sub', h.address + '  ' + h.profileName));
-      const actions = el('div','row-actions');
-      actions.append(button('\u22ef','icon',()=>{editor={host:JSON.parse(JSON.stringify(h)),index:index};render(state);}),
-                     button('\u00d7','icon',async()=>{await postJSON('/api/hosts',{action:'delete',id:h.id});await refresh(true);}),
-                     button('Connect','small',async()=>{await postJSON('/api/session',{action:'client',hostId:h.id});await refresh(true);}));
-      row.append(glyph, copy, actions);
-      hosts.append(row);
-    });
-    if (editor && editor.index === null) hosts.append(hostEditor(null, null, s));
-    P.append(hosts);
     if (sess.error) P.append(el('div','hint', sess.error));
   } else {
     const stats = sess.role === 'host'
@@ -360,20 +331,18 @@ function renderRemote(s){
          ['Packet loss', lossPercent(sess)],
          ['Encode rate', Math.round(sess.fps||0) + ' fps'],
          ['Target', (sess.targetFps || 0) + ' fps']];
-    const box = group(sess.role === 'host' ? 'Sharing This Mac' : (sess.profileName || 'Connected'));
     const card = el('div','card');
     card.append(el('div','title', sess.status || ''))
     if (sess.hostState && sess.hostState.hostName) card.append(el('div','sub', sess.hostState.hostName));
-    box.append(card);
+    P.append(card);
     for (const [k,v] of stats) {
       const line = el('div','stat');
       const value = el('div','v', v);
       value.id = 'stat-' + k.toLowerCase().replace(/[^a-z]/g,'');
       line.append(el('div','k', k), value);
-      box.append(line);
+      P.append(line);
     }
-    box.append(button('Stop Session','destructive',()=>postJSON('/api/session',{action:'stop'}).then(refresh)));
-    P.append(box);
+    P.append(button('Stop Session','destructive',()=>postJSON('/api/session',{action:'stop'}).then(refresh)));
   }
 }
 
@@ -384,17 +353,21 @@ function lossPercent(sess){
   return loss.toFixed(loss < 1 ? 2 : 1) + '%';
 }
 
-function slider(label, min, max, step, value, maxTyped, onChange){
+function slider(label, min, max, step, key, value, maxTyped, onChange){
+  const shown = draft.settings[key] !== undefined ? draft.settings[key] : value;
   const row = el('div','field');
-  const range = el('input'); range.type='range'; range.min=String(min); range.max=String(max); range.step=String(step); range.value=String(value);
-  const number = el('input'); number.type='number'; number.min=String(min); number.max=String(maxTyped); number.step=String(step); number.value=String(value);
-  range.addEventListener('input',()=>{ number.value = range.value; onChange(Number(range.value)); });
-  number.addEventListener('input',()=>{
+  const range = el('input'); range.type='range'; range.min=String(min); range.max=String(max); range.step=String(step); range.value=String(shown);
+  const number = el('input'); number.type='number'; number.min=String(min); number.max=String(maxTyped); number.step=String(step); number.value=String(shown);
+  range.addEventListener('input', ()=>{ number.value = range.value; draft.settings[key] = Number(range.value); onChange(Number(range.value)); });
+  number.addEventListener('input', ()=>{
     const v = Number(number.value);
     if (!Number.isFinite(v)) return;
+    draft.settings[key] = v;
     range.value = String(Math.max(min, Math.min(max, v)));
     onChange(v);
   });
+  range.dataset.key = key;
+  number.dataset.key = key;
   row.append(el('div','label', label), range, number);
   return row;
 }
@@ -402,23 +375,19 @@ function slider(label, min, max, step, value, maxTyped, onChange){
 function renderSettings(s){
   const P = $('panel-settings'); P.replaceChildren();
 
-  const general = group('General');
   const portRow = el('div','field inline');
   const port = el('input'); port.type='number'; port.min='1024'; port.max='65535'; port.value=String(s.port || 3060);
-  port.style.width = '72px';
+  port.style.width = '76px';
   portRow.append(el('div','label','MCP port'), port,
-                 button('Apply','small',async()=>{
+                 button('Apply','small', async ()=>{
                    const r = await postJSON('/api/port',{port:Number(port.value)});
                    if (r.ok) setTimeout(()=>location.replace('http://127.0.0.1:'+port.value+'/'),400);
                  }));
-  general.append(portRow);
-  P.append(general);
+  P.append(portRow);
 
   const sess = s.session || {role:'idle'};
   if (sess.role !== 'client') {
-    const info = group('Stream');
-    info.append(el('div','hint','Stream settings belong to the host you are connected to and appear here during a session.'));
-    P.append(info);
+    P.append(el('div','hint','Stream settings appear here while connected to a host.'));
     requestAnimationFrame(postHeight);
     return;
   }
@@ -429,90 +398,101 @@ function renderSettings(s){
   const display = displays.find(d => d.id === (hostState && hostState.displayID)) || displays[0] || null;
   const nativeWidth = display ? display.width : (stream.width || 1920);
   const nativeHeight = display ? display.height : (stream.height || 1080);
-  const scaleNow = Math.round((stream.width || nativeWidth) / nativeWidth * 100);
-
-  const box = group('Stream');
-
-  const profileRow = el('div','field inline');
-  const profile = el('input'); profile.value = sess.profileName || 'Default'; profile.style.width='150px';
-  profile.addEventListener('input',()=>{ draft.settings.profileName = profile.value; });
-  profileRow.append(el('div','label','Profile'), profile);
-  box.append(profileRow);
+  const scaleNow = draft.settings.resolutionScale !== undefined
+    ? draft.settings.resolutionScale
+    : Math.round((stream.width || nativeWidth) / nativeWidth * 100);
 
   if (display) {
     const row = el('div','field');
     const range = el('input'); range.type='range'; range.min='25'; range.max='100'; range.step='5'; range.value=String(scaleNow);
     const value = el('div','value', Math.round(nativeWidth*scaleNow/100/2)*2 + ' x ' + Math.round(nativeHeight*scaleNow/100/2)*2);
-    range.addEventListener('input',()=>{
+    range.addEventListener('input', ()=>{
       const n = Number(range.value);
-      value.textContent = Math.round(nativeWidth*n/100/2)*2 + ' x ' + Math.round(nativeHeight*n/100/2)*2;
       draft.settings.resolutionScale = n;
+      value.textContent = Math.round(nativeWidth*n/100/2)*2 + ' x ' + Math.round(nativeHeight*n/100/2)*2;
     });
+    range.dataset.key = 'resolutionScale';
     row.append(el('div','label','Resolution'), range, value);
-    box.append(row);
+    P.append(row);
   }
 
   const bitrate = Math.round((stream.bitrate || 8000000) / 100000) / 10;
-  box.append(slider('Bitrate', 0.5, 10, 0.5, bitrate, 200, v => { draft.settings.bitrate = v; }));
+  P.append(slider('Bitrate', 0.5, 10, 0.5, 'bitrate', bitrate, 200, ()=>{}));
   const fps = stream.frameRate || 60;
-  box.append(slider('Frame rate', 5, 60, 1, fps, 240, v => { draft.settings.frameRate = v; }));
+  P.append(slider('Frame rate', 5, 60, 1, 'frameRate', fps, 240, ()=>{}));
+
+  let presetValue = stream.preset ?? 10;
+  let rcValue = stream.rateControl || 'cbr';
+  let pointerValue = stream.pointer || 'free';
+  let fecValue = Math.round((stream.fecOverhead ?? 0.2) * 100);
+  let jitterValue = stream.jitterFrames ?? 3;
+  const extra = {};
 
   const toggle = el('button','disclosure');
-  const chevron = el('span','chevron' + (advancedOpen ? ' open' : ''), '\u25b8');
-  toggle.append(chevron, document.createTextNode('Advanced'));
+  toggle.append(el('span','chevron' + (advancedOpen ? ' open' : ''), '\u25b8'),
+                document.createTextNode('Advanced'));
   toggle.onclick = () => { advancedOpen = !advancedOpen; render(state); };
-  box.append(toggle);
+  P.append(toggle);
 
-  let presetInput = null, rcValue = stream.rateControl || 'cbr', pointerValue = stream.pointer || 'free';
-  let fecInput = null, jitterInput = null;
   if (advancedOpen) {
+    const box = el('div','advanced');
+
     const presetRow = el('div','field inline');
-    presetInput = el('input'); presetInput.type='number'; presetInput.min='0'; presetInput.max='13'; presetInput.value=String(stream.preset ?? 10);
-    presetRow.append(el('div','label','SVT preset'), presetInput);
+    const preset = el('input'); preset.type='number'; preset.min='0'; preset.max='13';
+    preset.value = String(draft.settings.preset !== undefined ? draft.settings.preset : presetValue);
+    preset.style.width='60px';
+    preset.addEventListener('input', ()=>{ draft.settings.preset = Number(preset.value); });
+    presetRow.append(el('div','label','SVT preset'), preset);
     box.append(presetRow);
 
     const rcRow = el('div','field inline');
     rcRow.append(el('div','label','Rate control'),
-                  segmented([{label:'CBR',value:'cbr'},{label:'VBR',value:'vbr'}], rcValue, v => { rcValue = v; }));
+                 segmented([{label:'CBR',value:'cbr'},{label:'VBR',value:'vbr'}], rcValue, v => { rcValue = v; }));
     box.append(rcRow);
 
     const parityRow = el('div','field inline');
-    fecInput = el('input'); fecInput.type='number'; fecInput.min='0'; fecInput.max='100'; fecInput.value=String(Math.round((stream.fecOverhead ?? 0.2) * 100));
-    parityRow.append(el('div','label','Parity %'), fecInput);
+    const parity = el('input'); parity.type='number'; parity.min='0'; parity.max='100';
+    parity.value = String(draft.settings.fec !== undefined ? draft.settings.fec : fecValue);
+    parity.style.width='60px';
+    parity.addEventListener('input', ()=>{ draft.settings.fec = Number(parity.value); });
+    parityRow.append(el('div','label','Parity %'), parity);
     box.append(parityRow);
 
     const jitterRow = el('div','field inline');
-    jitterInput = el('input'); jitterInput.type='number'; jitterInput.min='1'; jitterInput.max='30'; jitterInput.value=String(stream.jitterFrames ?? 3);
-    jitterRow.append(el('div','label','Jitter buffer'), jitterInput);
+    const jitter = el('input'); jitter.type='number'; jitter.min='1'; jitter.max='30';
+    jitter.value = String(draft.settings.jitter !== undefined ? draft.settings.jitter : jitterValue);
+    jitter.style.width='60px';
+    jitter.addEventListener('input', ()=>{ draft.settings.jitter = Number(jitter.value); });
+    jitterRow.append(el('div','label','Jitter buffer'), jitter);
     box.append(jitterRow);
 
     const pointerRow = el('div','field inline');
     pointerRow.append(el('div','label','Pointer'),
                       segmented([{label:'Free',value:'free'},{label:'Locked',value:'locked'}], pointerValue, v => { pointerValue = v; }));
     box.append(pointerRow);
+
+    extra.preset = () => Number(draft.settings.preset !== undefined ? draft.settings.preset : preset.value);
+    extra.parity = () => Number(draft.settings.fec !== undefined ? draft.settings.fec : parity.value);
+    extra.jitter = () => Number(draft.settings.jitter !== undefined ? draft.settings.jitter : jitter.value);
+    P.append(box);
   }
 
-  const apply = button('Apply','primary', async () => {
+  P.append(button('Apply','primary', async () => {
     const scale = draft.settings.resolutionScale !== undefined ? draft.settings.resolutionScale : scaleNow;
     const patch = {
-      profileName: profile.value,
       width: Math.round(nativeWidth * scale / 100 / 2) * 2,
       height: Math.round(nativeHeight * scale / 100 / 2) * 2,
       bitrate: Math.round((draft.settings.bitrate !== undefined ? draft.settings.bitrate : bitrate) * 1000000),
       frameRate: Number(draft.settings.frameRate !== undefined ? draft.settings.frameRate : fps),
-      preset: Number(presetInput ? presetInput.value : (stream.preset ?? 10)),
+      preset: extra.preset ? extra.preset() : presetValue,
       rateControl: rcValue,
-      fecOverhead: Number(fecInput ? fecInput.value : Math.round((stream.fecOverhead ?? 0.2) * 100)) / 100,
-      jitterFrames: Number(jitterInput ? jitterInput.value : (stream.jitterFrames ?? 3)),
+      fecOverhead: (extra.parity ? extra.parity() : fecValue) / 100,
+      jitterFrames: extra.jitter ? extra.jitter() : jitterValue,
       pointer: pointerValue
     };
-    apply.disabled = true;
     const r = await postJSON('/api/settings', patch);
     if (r.ok) { draft.settings = {}; await refresh(true); }
-    apply.disabled = false;
-  });
-  box.append(apply);
-  P.append(box);
+  }));
   requestAnimationFrame(postHeight);
 }
 
@@ -529,11 +509,11 @@ function updateStats(s){
 function signature(s){
   return JSON.stringify({
     ax:s.ax, scr:s.scr, port:s.port, tab,
-    hosts:(s.hosts||[]).map(h=>[h.id,h.alias,h.address,h.profileName]),
+    hosts:(s.hosts||[]).map(h=>[h.id,h.alias,h.address]),
     displays:(s.displays||[]).map(d=>[d.id,d.width,d.height]),
-    session:s.session?{role:s.session.role,hostId:s.session.hostId,profileName:s.session.profileName,
+    session:s.session?{role:s.session.role,hostId:s.session.hostId,
                        settings:s.session.settings,configured:s.session.configured,
-                       hostState:s.session.hostState,error:s.session.error,status:s.session.status}:null,
+                       hostState:s.session.hostState,error:s.session.error}:null,
     apps:(s.apps||[]).map(x=>[x.pid,x.lastActivity,x.token]),
     fg:s.foreground?[s.foreground.mode,s.foreground.requestId,s.foreground.observation]:null
   });
@@ -557,16 +537,16 @@ async function refresh(force){
   const sig = signature(s);
   if (sig !== lastSig) {
     lastSig = sig;
+    // Never rebuild a panel underneath someone who is typing or dragging.
     if (!isTyping()) render(s);
   } else {
-    // Numbers only, in place. Nothing is rebuilt and no height is posted.
     updateStats(s);
   }
   if (pendingRefresh) { pendingRefresh = false; refresh(); }
 }
 
 for (const b of document.querySelectorAll('.tabs [data-tab]')) b.onclick = () => switchTab(b.dataset.tab);
-$('quit').onclick = async () => { await postJSON('/api/quit', {}); };
+$('quit').onclick = () => postJSON('/api/quit', {});
 window.addEventListener('focus', () => refresh(true));
 document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(true); });
 if (window.ResizeObserver) new ResizeObserver(() => requestAnimationFrame(postHeight)).observe(document.querySelector('.app'));

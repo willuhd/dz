@@ -66,7 +66,7 @@ final class InputInjector {
         case .magnify:
             injectMagnify(event)
         case .gesture:
-            injectGesture(event)
+            break
         case .keyDown, .keyUp, .flagsChanged:
             injectKey(event)
         }
@@ -186,15 +186,6 @@ final class InputInjector {
                                                    tag: tag) else { return }
         if phase == .began { openZoomPhase = .began }
         event.post(tap: .cghidEventTap)
-    }
-
-    /// A trackpad swipe becomes a navigation swipe, the gesture the system uses
-    /// for Spaces and history.
-    private func injectGesture(_ event: InputEvent) {
-        guard let direction = GestureInjection.direction(dx: event.dx, dy: event.dy) else { return }
-        for posted in GestureInjection.swipe(direction, source: source, tag: tag) {
-            posted.post(tap: .cghidEventTap)
-        }
     }
 
     // MARK: - pointer confinement

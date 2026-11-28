@@ -25,14 +25,12 @@ enum GestureInjection {
     private enum Field {
         static let hidType = CGEventField(rawValue: 110)!
         static let zoomValue = CGEventField(rawValue: 113)!
-        static let swipeValue = CGEventField(rawValue: 115)!
         static let phase = CGEventField(rawValue: 132)!
     }
 
     /// Undocumented HID event types carried in the hidType field.
     private enum HIDType: Int64 {
         case zoom = 8
-        case navigationSwipe = 16
     }
 
     /// CGSGesturePhase, which shares its numbering with NSEventPhase.
@@ -43,14 +41,6 @@ enum GestureInjection {
         case ended = 4
         case cancelled = 8
         case mayBegin = 128
-    }
-
-    struct Swipe: OptionSet {
-        let rawValue: Int64
-        static let up = Swipe(rawValue: 0x01)
-        static let down = Swipe(rawValue: 0x02)
-        static let left = Swipe(rawValue: 0x04)
-        static let right = Swipe(rawValue: 0x08)
     }
 
     private static let gestureType = CGEventType(rawValue: 29)!
@@ -75,24 +65,5 @@ enum GestureInjection {
         return event
     }
 
-    /// A navigation swipe is a pair: began with the direction, then ended.
-    /// Posting only one of them leaves the receiving app inside the gesture.
-    static func swipe(_ direction: Swipe, source: CGEventSource?,
-                      tag: (CGEvent) -> Void) -> [CGEvent] {
-        guard let began = make(hidType: .navigationSwipe, phase: .began, source: source),
-              let ended = make(hidType: .navigationSwipe, phase: .ended, source: source) else { return [] }
-        began.setIntegerValueField(Field.swipeValue, value: direction.rawValue)
-        tag(began)
-        tag(ended)
-        return [began, ended]
-    }
 
-    static func direction(dx: Double, dy: Double) -> Swipe? {
-        if abs(dx) >= abs(dy) {
-            if dx < 0 { return .left } else if dx > 0 { return .right }
-        } else {
-            if dy > 0 { return .up } else if dy < 0 { return .down }
-        }
-        return nil
-    }
 }

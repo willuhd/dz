@@ -697,9 +697,10 @@ final class MCPServer: NSObject {
                     send(fd, status: "400 Bad Request", body: Data("{\"error\":\"alias and address are required\"}".utf8))
                     return
                 }
-                let name = ((obj["profileName"] as? String) ?? "Default").trimmingCharacters(in: .whitespacesAndNewlines)
+                // The alias is the name of the profile: a second label for the
+                // same host is just noise.
                 let settings = StreamProfile.apply(obj["settings"] as? [String: Any] ?? [:], to: StreamProfile.defaults)
-                saved = HostStore.shared.add(alias: alias, address: address, profileName: name, settings: settings)
+                saved = HostStore.shared.add(alias: alias, address: address, profileName: alias, settings: settings)
             case "update":
                 guard let id = obj["id"] as? String, var host = HostStore.shared.find(id) else {
                     send(fd, status: "404 Not Found", body: Data("{\"error\":\"unknown host\"}".utf8))
@@ -707,11 +708,11 @@ final class MCPServer: NSObject {
                 }
                 if let alias = obj["alias"] as? String { host.alias = alias.trimmingCharacters(in: .whitespacesAndNewlines) }
                 if let address = obj["address"] as? String { host.address = SavedHost.normalizedAddress(address) }
-                if let name = obj["profileName"] as? String { host.profileName = name.trimmingCharacters(in: .whitespacesAndNewlines) }
-                guard !host.alias.isEmpty, !host.address.isEmpty, !host.profileName.isEmpty else {
-                    send(fd, status: "400 Bad Request", body: Data("{\"error\":\"alias, address and profile name are required\"}".utf8))
+                guard !host.alias.isEmpty, !host.address.isEmpty else {
+                    send(fd, status: "400 Bad Request", body: Data("{\"error\":\"alias and address are required\"}".utf8))
                     return
                 }
+                host.profileName = host.alias
                 if let patch = obj["settings"] as? [String: Any] {
                     host.settings = StreamProfile.apply(patch, to: host.settings)
                 }
