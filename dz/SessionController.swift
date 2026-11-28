@@ -316,14 +316,18 @@ extension SessionController: NSWindowDelegate {
         // Nothing is released here. Dropping the last reference to a window
         // inside its own close notification frees it while AppKit is still
         // unwinding the close, which is what was taking the process down.
-        let closing = notification.object as? NSWindow
         windowIsClosing = true
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
-            // Metal objects go first, while the layer still exists.
-            (closing?.contentView as? StreamView)?.prepareForTeardown()
+            // The view belongs to the window until it is detached. Releasing it
+            // from both sides while AppKit unwinds the close is what crashed:
+            // the deinit ran on a queue block and touched a freed layer.
+            let view = self.window?.contentView as? StreamView
+            view?.prepareForTeardown()
+            self.window?.contentView = nil
             if self.role == .client { self.stop() }
-            if self.window === closing { self.window = nil }
+            self.window = nil
+            _ = view
         }
     }
 }

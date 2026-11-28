@@ -26,6 +26,9 @@ final class StreamView: NSView {
     private var statusLayer: CATextLayer?
     private var framesSeen = 0
     private var frameAspect: Double = 16.0 / 9.0
+    /// Set by teardown. Any frame still in flight is dropped rather than
+    /// dispatched onto a view that is going away.
+    private var tornDown = false
     /// Counts draw calls, so a headless check can tell whether AppKit ever
     /// asked us to render.
     private(set) var drawCount = 0
@@ -77,7 +80,10 @@ final class StreamView: NSView {
             DispatchQueue.main.async { [weak self] in self?.prepareForTeardown() }
             return
         }
+        tornDown = true
         removeInputTap()
+        onInput = nil
+        onLocalShortcut = nil
         stateLock.lock()
         currentFrame = nil
         framesSeen = 0
@@ -158,6 +164,7 @@ final class StreamView: NSView {
 
     /// Hands a decoded frame to the display. Safe to call from the decode queue.
     func display(_ buffer: CVPixelBuffer) {
+        guard !tornDown else { return }
         stateLock.lock()
         currentFrame = buffer
         let w = CVPixelBufferGetWidth(buffer), h = CVPixelBufferGetHeight(buffer)
@@ -197,6 +204,7 @@ final class StreamView: NSView {
     /// CAMetalLayer, so rendering is driven from here instead: when a frame
     /// arrives, when the view resizes, and when status changes.
     func renderNow() {
+        guard !tornDown else { return }
         guard Thread.isMainThread else {
             DispatchQueue.main.async { [weak self] in self?.renderNow() }
             return
