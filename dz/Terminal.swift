@@ -28,6 +28,8 @@ final class TerminalSession {
     private var stdoutPipe: Pipe?
     private var output = Data()
     private let lock = NSLock()
+    /// Session ids in the order they were opened.
+    private var order: [String] = []
     private static let maxScrollback = 512 * 1024
     private var reader: DispatchSourceRead?
 
@@ -175,7 +177,19 @@ final class TerminalSession {
         }
         stdinPipe = nil
         stdoutPipe = nil
-        if pid > 0 { kill(pid, SIGHUP); pid = 0 }
+        if pid > 0 {
+            let child = pid
+            pid = 0
+            kill(child, SIGHUP)
+            // Reaped here, because a child created by forkpty is nobody else's
+            // to collect: without this every closed session left a zombie.
+            var status: Int32 = 0
+            for _ in 0..<20 {
+                let reaped = waitpid(child, &status, WNOHANG)
+                if reaped != 0 { break }
+                usleep(10_000)
+            }
+        }
         if master >= 0 { Darwin.close(master); master = -1 }
     }
 }
@@ -186,10 +200,27 @@ final class TerminalStore {
     static let shared = TerminalStore()
     private var sessions: [String: TerminalSession] = [:]
     private let lock = NSLock()
+    /// Session ids in the order they were opened.
+    private var order: [String] = []
 
     func open(cwd: String?, columns: Int, rows: Int) -> TerminalSession? {
-        guard let session = TerminalSession(cwd: cwd, columns: columns, rows: rows) else { return nil }
-        lock.lock(); sessions[session.id] = session; lock.unlock()
+        lock.lock()
+        // Each session is a shell, a pty and a thread, so they are bounded and
+        // the oldest is closed rather than refusing to open another.
+        if sessions.count >= TerminalStore.maxSessions, let oldest = order.first {
+            let victim = sessions.removeValue(forKey: oldest)
+            order.removeFirst()
+            lock.unlock()
+            victim?.close()
+            lock.lock()
+        }
+        guard let session = TerminalSession(cwd: cwd, columns: columns, rows: rows) else {
+            lock.unlock()
+            return nil
+        }
+        sessions[session.id] = session
+        order.append(session.id)
+        lock.unlock()
         return session
     }
 
@@ -208,6 +239,10 @@ final class TerminalStore {
         lock.lock(); let session = sessions.removeValue(forKey: id); lock.unlock()
         session?.close()
     }
+
+    /// Sessions kept at once. Each one is a shell, a pty and a thread, so they
+    /// are bounded rather than opened for as long as a caller keeps asking.
+    static let maxSessions = 8
 
     func closeAll() {
         lock.lock(); let all = sessions.values; sessions.removeAll(); lock.unlock()

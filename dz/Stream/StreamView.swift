@@ -68,6 +68,9 @@ final class StreamView: NSView {
         metalLayer.framebufferOnly = true
         metalLayer.isOpaque = true
         metalLayer.allowsNextDrawableTimeout = false
+        // The drawable fills the layer by default, which stretched a stream
+        // whose shape differs from the window.
+        metalLayer.contentsGravity = .resizeAspect
         CVMetalTextureCacheCreate(kCFAllocatorDefault, nil, device, nil, &textureCache)
         buildPipeline(device: device, pixelFormat: metalLayer.pixelFormat)
 
@@ -412,10 +415,33 @@ final class StreamView: NSView {
         }
     }
 
-    /// Position in the session, normalised 0...1 from the top-left of the view.
+    /// Where the picture actually sits inside the view.
+    ///
+    /// A stream whose shape differs from the window is letterboxed, so the
+    /// picture no longer fills the view and a pointer position has to be mapped
+    /// into the picture rather than into the view, or clicks land offset from
+    /// where the pointer appears to be.
+    var pictureRect: CGRect {
+        guard bounds.width > 1, bounds.height > 1, frameAspect.isFinite, frameAspect > 0.01 else {
+            return bounds
+        }
+        let viewAspect = bounds.width / bounds.height
+        if abs(viewAspect - frameAspect) < 0.001 { return bounds }
+        if viewAspect > frameAspect {
+            let width = bounds.height * frameAspect
+            return CGRect(x: (bounds.width - width) / 2, y: 0, width: width, height: bounds.height)
+        }
+        let height = bounds.width / frameAspect
+        return CGRect(x: 0, y: (bounds.height - height) / 2, width: bounds.width, height: height)
+    }
+
+    /// Position in the session, normalised 0...1 across the picture.
     private func normalized(_ point: NSPoint) -> (Double, Double) {
-        guard bounds.width > 0, bounds.height > 0 else { return (0, 0) }
-        return (Double(point.x / bounds.width), Double(point.y / bounds.height))
+        let picture = pictureRect
+        guard picture.width > 0, picture.height > 0 else { return (0, 0) }
+        let x = (point.x - picture.minX) / picture.width
+        let y = (point.y - picture.minY) / picture.height
+        return (min(max(Double(x), 0), 1), min(max(Double(y), 0), 1))
     }
 
     /// NSEvent carries Fn as .function; CGEvent calls it maskSecondaryFn. This

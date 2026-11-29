@@ -163,6 +163,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        // Shells outlive the app otherwise, holding a pty and a thread with no
+        // one left to read it.
+        TerminalStore.shared.closeAll()
         ForegroundCoordinator.shared.stop()
         MCPServer.shared.stop()
     }

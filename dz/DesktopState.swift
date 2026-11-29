@@ -22,11 +22,24 @@ final class SnapshotStore {
     private var byKey: [String: Snapshot] = [:]
     private var order: [String] = []
     private let maxSnapshots = 4
+    /// A capture is only useful until the screen changes, and each one is tens
+    /// of megabytes at 6K, so they expire and are counted against a budget.
+    private let maxAge: TimeInterval = 120
+    private let maxBytes = 128 * 1024 * 1024
+
+    private func bytes(_ snapshot: Snapshot) -> Int {
+        max(1, snapshot.imageWidth * snapshot.imageHeight * 4)
+    }
 
     private func key(_ sessionID: String, _ wid: UInt32) -> String { "\(sessionID):\(wid)" }
 
     func save(_ snapshot: Snapshot) {
         lock.lock(); defer { lock.unlock() }
+        let now = Date()
+        for (k, held) in byKey where now.timeIntervalSince(held.capturedAt) > maxAge {
+            byKey.removeValue(forKey: k)
+        }
+        order.removeAll { byKey[$0] == nil }
         let k = key(snapshot.sessionID, snapshot.wid)
         byKey[k] = snapshot
         order.removeAll { $0 == k }
@@ -34,6 +47,11 @@ final class SnapshotStore {
         while order.count > maxSnapshots {
             let old = order.removeFirst()
             byKey.removeValue(forKey: old)
+        }
+        var total = byKey.values.reduce(0) { $0 + bytes($1) }
+        while total > maxBytes, order.count > 1 {
+            let old = order.removeFirst()
+            if let dropped = byKey.removeValue(forKey: old) { total -= bytes(dropped) }
         }
     }
 
