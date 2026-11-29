@@ -86,7 +86,11 @@ struct FEC {
 
     /// Parity blocks for the given data blocks. Shorter blocks are zero padded.
     static func encode(data: [Data], parity: Int) -> [Data] {
+        // Evaluation points are the parity index plus one, in a byte, so there
+        // can be at most 255 of them. Anything larger used to trap inside
+        // UInt8(j + 1) and take the process with it.
         guard parity > 0, !data.isEmpty else { return [] }
+        guard parity <= 255 else { return [] }
         let k = data.count
         let length = data.map { $0.count }.max() ?? 0
         guard length > 0 else { return [] }
@@ -131,6 +135,7 @@ struct FEC {
         let points = Array(available.prefix(r))
         var matrix = [[UInt8]](repeating: [UInt8](repeating: 0, count: r), count: r)
         for (row, parityIndex) in points.enumerated() {
+            guard parityIndex >= 0, parityIndex < 255 else { throw FECError.tooManyErasures(missing.count, available.count) }
             let x = UInt8(parityIndex + 1)
             for (col, index) in missing.enumerated() { matrix[row][col] = GF256.pow(x, index) }
         }
@@ -138,6 +143,7 @@ struct FEC {
 
         var rhs = [[UInt8]](repeating: [UInt8](repeating: 0, count: length), count: r)
         for (row, parityIndex) in points.enumerated() {
+            guard parityIndex >= 0, parityIndex < 255 else { throw FECError.tooManyErasures(missing.count, available.count) }
             let x = UInt8(parityIndex + 1)
             var line = pad(parity[parityIndex]!, to: length)
             for i in 0..<dataCount where received[i] != nil {

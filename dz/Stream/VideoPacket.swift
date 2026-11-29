@@ -167,13 +167,27 @@ final class FrameAssembler {
     private(set) var dropped = 0
     private(set) var stale = 0
     private(set) var recovered = 0
+    private(set) var malformed = 0
 
     init(maxAgeSeconds: Double = 1.0) {
         maxAgeNanos = UInt64(maxAgeSeconds * 1_000_000_000)
     }
 
+    /// Frames that can be waiting at once, and fragments per frame. Both come
+    /// from the network, so both are bounded.
+    private let maxPendingFrames = 24
+    private let maxFragments = 4_096
+
     func ingest(_ packet: VideoPacket, now: UInt64 = DispatchTime.now().uptimeNanoseconds) -> Data? {
         received += 1
+        guard packet.fragmentCount > 0, Int(packet.fragmentCount) <= maxFragments else {
+            malformed += 1
+            return nil
+        }
+        guard pending.count < maxPendingFrames || pending[packet.frameIndex] != nil else {
+            malformed += 1
+            return nil
+        }
         if recentlyCompleted.contains(packet.frameIndex) { stale += 1; return nil }
         if packet.frameIndex < nextExpected { stale += 1; return nil }
         // Joining a stream that is already running. The threshold matters: a
@@ -188,6 +202,10 @@ final class FrameAssembler {
                                                        totalBytes: packet.totalBytes, first: now)
 
         if packet.isParity {
+            // A parity index below the data count is not a parity index at all.
+            // It used to produce a negative dictionary key and then trap in the
+            // FEC maths, which one malformed datagram could trigger.
+            guard packet.fragmentIndex >= entry.count else { malformed += 1; return nil }
             entry.parity[Int(packet.fragmentIndex) - Int(entry.count)] = packet.payload
         } else {
             if entry.data[packet.fragmentIndex] != nil { duplicates += 1; return nil }

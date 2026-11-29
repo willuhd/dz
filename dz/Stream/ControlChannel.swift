@@ -43,7 +43,7 @@ final class ControlChannel {
     private let writeQueue = DispatchQueue(label: "dz.control.write", qos: .userInteractive)
     private var buffer = Data()
 
-    init(host: String, port: UInt16) throws {
+    init(host: String, port: UInt16, timeout: TimeInterval = 4) throws {
         let fd = socket(AF_INET, SOCK_STREAM, 0)
         guard fd >= 0 else { throw ControlError.socket(errno) }
         var one: Int32 = 1
@@ -60,15 +60,37 @@ final class ControlChannel {
             Darwin.close(fd)
             throw ControlError.address(host)
         }
+        // Connect with a deadline. A blocking connect to a name that resolves
+        // but never answers sat on the caller for as long as the kernel kept
+        // retrying, which froze the interface when that caller was the main
+        // thread.
+        let flags = fcntl(fd, F_GETFL, 0)
+        _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK)
         let ok = withUnsafePointer(to: &addr) { ptr in
             ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
                 Darwin.connect(fd, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
             }
         }
-        guard ok == 0 else {
-            let e = errno; Darwin.close(fd)
-            throw ControlError.connect(e)
+        if ok != 0 {
+            guard errno == EINPROGRESS else {
+                let e = errno; Darwin.close(fd)
+                throw ControlError.connect(e)
+            }
+            var descriptor = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+            let milliseconds = Int32(max(1, timeout * 1000))
+            guard poll(&descriptor, 1, milliseconds) > 0 else {
+                Darwin.close(fd)
+                throw ControlError.connect(ETIMEDOUT)
+            }
+            var failure: Int32 = 0
+            var length = socklen_t(MemoryLayout<Int32>.size)
+            _ = getsockopt(fd, SOL_SOCKET, SO_ERROR, &failure, &length)
+            guard failure == 0 else {
+                Darwin.close(fd)
+                throw ControlError.connect(failure)
+            }
         }
+        _ = fcntl(fd, F_SETFL, flags)
         connFd = fd
         setNoDelay(fd)
     }
@@ -179,14 +201,31 @@ final class ControlChannel {
         defer { lock.unlock() }
         guard connFd >= 0 else { return }
         var sent = 0
+        var retries = 0
         while sent < bytes.count {
             let n = bytes.withUnsafeBufferPointer { ptr in
                 Darwin.send(connFd, ptr.baseAddress! + sent, bytes.count - sent, 0)
             }
-            if n > 0 { sent += n; continue }
+            if n > 0 { sent += n; retries = 0; continue }
             if n < 0 && errno == EINTR { continue }
+            if n < 0, errno == EAGAIN || errno == EWOULDBLOCK, retries < 3 {
+                // The socket is full but the connection is alive; waiting a
+                // moment is better than leaving a half written frame behind.
+                retries += 1
+                continue
+            }
+            // Stopping mid frame would make the peer read the next message as
+            // the tail of this one and drop the session as corrupt, so the
+            // connection ends here instead.
+            NSLog("dz: control write stopped after %d of %d bytes", sent, bytes.count)
+            closeLocked()
             return
         }
+    }
+
+    /// Closes the connection. The caller holds the lock.
+    private func closeLocked() {
+        if connFd >= 0 { shutdown(connFd, SHUT_RDWR); Darwin.close(connFd); connFd = -1 }
     }
 
     private func readLoop(_ fd: Int32) {
@@ -213,7 +252,7 @@ final class ControlChannel {
 
     func close() {
         lock.lock()
-        if connFd >= 0 { shutdown(connFd, SHUT_RDWR); Darwin.close(connFd); connFd = -1 }
+        closeLocked()
         if listenFd >= 0 { shutdown(listenFd, SHUT_RDWR); Darwin.close(listenFd); listenFd = -1 }
         lock.unlock()
     }

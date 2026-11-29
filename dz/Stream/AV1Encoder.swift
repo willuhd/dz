@@ -26,11 +26,28 @@ final class AV1Encoder {
 
     private var component: UnsafeMutablePointer<EbComponentType>?
     private var pts: Int64 = 0
-    /// SVT holds on to the header and pixel buffer it is given until the packet
-    /// comes back, so both are allocated per frame and freed on teardown.
-    private var inFlight: [UnsafeMutableRawPointer] = []
+    /// One picture the encoder has been given and may not have finished with.
+    ///
+    /// The pixel buffer is only owned here when the session is not low delay.
+    /// In low delay the encoder consumes a picture before the packet is handed
+    /// back, so one buffer can be reused; in VBR it looks ahead, and reusing or
+    /// freeing that buffer would tear the picture or free memory in use.
+    private struct PendingInput {
+        var header: UnsafeMutablePointer<EbBufferHeaderType>
+        var planes: UnsafeMutablePointer<EbSvtIOFormat>
+        var pixels: UnsafeMutableRawPointer?
+    }
+
+    private var pendingInputs: [PendingInput] = []
+    /// Any other allocation that lives until teardown.
+    private var allocations: [UnsafeMutableRawPointer] = []
+    /// Bounds how far ahead a lookahead encoder is allowed to run.
+    private let maxPendingInputs = 8
     private var inputBuffer: UnsafeMutableRawPointer?
     private var inputBufferSize = 0
+    /// Constant bitrate is low delay, and low delay consumes each picture before
+    /// returning, which is what makes the shared buffer safe.
+    private var isLowDelay: Bool { settings.rateControl == .cbr }
     private let settings: StreamSettings
 
     init(settings: StreamSettings) throws {
@@ -103,17 +120,26 @@ final class AV1Encoder {
         hdr.initialize(to: EbBufferHeaderType())
         let planes = UnsafeMutablePointer<EbSvtIOFormat>.allocate(capacity: 1)
         planes.initialize(to: EbSvtIOFormat())
-        // A fresh 4 MB allocation per frame is a lot of allocator traffic at
-        // 60 fps. One buffer is reused; it is only handed to the encoder inside
-        // this call and freed before the next one.
-        if inputBuffer == nil || inputBufferSize < total {
+        // Low delay finishes with a picture before returning, so one buffer is
+        // reused and nothing is allocated per frame. Anything else may still be
+        // holding previous pictures, so each frame gets its own.
+        let reusesBuffer = isLowDelay
+        if reusesBuffer, inputBuffer == nil || inputBufferSize < total {
             inputBuffer?.deallocate()
             inputBuffer = UnsafeMutableRawPointer.allocate(byteCount: total, alignment: 64)
             inputBufferSize = total
         }
-        guard let packed = inputBuffer else { throw EncodeError.setup("no input buffer") }
-        inFlight.append(UnsafeMutableRawPointer(hdr))
-        inFlight.append(UnsafeMutableRawPointer(planes))
+        guard !reusesBuffer || inputBuffer != nil else { throw EncodeError.setup("no input buffer") }
+        if !reusesBuffer, pendingInputs.count >= maxPendingInputs {
+            // The encoder is a full lookahead behind, so the frame is dropped
+            // rather than queued into unbounded memory.
+            hdr.deallocate()
+            planes.deallocate()
+            return []
+        }
+        let packed = reusesBuffer ? inputBuffer! : UnsafeMutableRawPointer.allocate(byteCount: total, alignment: 64)
+        pendingInputs.append(PendingInput(header: hdr, planes: planes,
+                                          pixels: reusesBuffer ? nil : packed))
 
         let copyStart = DispatchTime.now().uptimeNanoseconds
         let base = packed.assumingMemoryBound(to: UInt8.self)
@@ -151,7 +177,10 @@ final class AV1Encoder {
         let getStart = DispatchTime.now().uptimeNanoseconds
         let packet = try nextPacket(component, flushing: false)
         getNanos &+= DispatchTime.now().uptimeNanoseconds - getStart
-        releaseInFlight()
+        // Packets come back in the order the pictures went in, so one packet
+        // means the oldest outstanding picture is finished. Freeing all of them
+        // here released input the encoder was still reading.
+        if packet != nil { releaseOldestInput() }
         return packet.map { [$0] } ?? []
     }
 
@@ -184,11 +213,11 @@ final class AV1Encoder {
         eos.pointee.size = UInt32(MemoryLayout<EbBufferHeaderType>.size)
         eos.pointee.flags = UInt32(EB_BUFFERFLAG_EOS)
         eos.pointee.pic_type = EB_AV1_INVALID_PICTURE
-        inFlight.append(UnsafeMutableRawPointer(eos))
+        allocations.append(UnsafeMutableRawPointer(eos))
         _ = svt_av1_enc_send_picture(component, eos)
         var out: [Data] = []
         while let packet = try nextPacket(component, flushing: true) { out.append(packet) }
-        releaseInFlight()
+        releaseAllInputs()
         return out
     }
 
@@ -224,19 +253,34 @@ final class AV1Encoder {
         keyframeRequested = true
     }
 
-    /// Frees the per-frame input buffers once the encoder has returned a packet.
-    private func releaseInFlight() {
-        for pointer in inFlight { pointer.deallocate() }
-        inFlight.removeAll(keepingCapacity: true)
+    /// Frees the picture the encoder has finished with.
+    private func releaseOldestInput() {
+        guard !pendingInputs.isEmpty else { return }
+        let oldest = pendingInputs.removeFirst()
+        oldest.header.deallocate()
+        oldest.planes.deallocate()
+        oldest.pixels?.deallocate()
+    }
+
+    /// Frees everything still outstanding, at end of stream or teardown.
+    private func releaseAllInputs() {
+        for entry in pendingInputs {
+            entry.header.deallocate()
+            entry.planes.deallocate()
+            entry.pixels?.deallocate()
+        }
+        pendingInputs.removeAll(keepingCapacity: true)
+        for pointer in allocations { pointer.deallocate() }
+        allocations.removeAll(keepingCapacity: true)
     }
 
     deinit {
+        releaseAllInputs()
         inputBuffer?.deallocate()
         inputBuffer = nil
         if let component {
             svt_av1_enc_deinit(component)
             svt_av1_enc_deinit_handle(component)
         }
-        releaseInFlight()
     }
 }

@@ -125,6 +125,13 @@ enum ControlMessage: Codable {
 
 /// Length-prefixed framing for the control stream.
 enum ControlFraming {
+    /// Largest message accepted on the control channel.
+    ///
+    /// This has to cover a clipboard image. At one megabyte it did not, so
+    /// copying a screenshot made the peer treat a legitimate frame as
+    /// corruption and drop the whole session.
+    static let maxFrameBytes = 24 * 1024 * 1024
+
     static func encode(_ message: ControlMessage) -> Data? {
         guard let body = try? JSONEncoder().encode(message) else { return nil }
         var out = Data(capacity: 4 + body.count)
@@ -147,7 +154,7 @@ enum ControlFraming {
         while buffer.count >= 4 {
             let head = [UInt8](buffer.prefix(4))
             let length = Int(UInt32(head[0]) << 24 | UInt32(head[1]) << 16 | UInt32(head[2]) << 8 | UInt32(head[3]))
-            guard length > 0, length < 1_000_000 else {
+            guard length > 0, length <= ControlFraming.maxFrameBytes else {
                 corrupted = true
                 buffer.removeAll()
                 return messages

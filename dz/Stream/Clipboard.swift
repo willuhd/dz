@@ -66,7 +66,15 @@ final class ClipboardSync {
         } else if let png = pasteboard.data(forType: .png), !png.isEmpty {
             payload.imagePNG = png
         }
-        return payload.isEmpty ? nil : payload
+        guard !payload.isEmpty else { return nil }
+        // Sending more than the channel will carry is worse than not syncing:
+        // the peer treats an oversized frame as a broken stream.
+        let estimated = (payload.text?.utf8.count ?? 0) + (payload.imagePNG?.count ?? 0) * 4 / 3
+        guard estimated < ControlFraming.maxFrameBytes / 2 else {
+            NSLog("dz: clipboard item is %d bytes, too large to sync", estimated)
+            return nil
+        }
+        return payload
     }
 
     /// Writes a remote change without sending it back out again.
