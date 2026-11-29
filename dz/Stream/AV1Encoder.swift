@@ -74,6 +74,9 @@ final class AV1Encoder {
         // thing. Five seconds is rare enough to stop costing quality on every
         // second and often enough that a stalled client heals on its own.
         cfg.intra_period_length = Int32(self.settings.frameRate * 5)
+        // force_key_frames is deliberately not set: the library rejects it for
+        // VBR and resets it to zero for low delay, telling you to use the input
+        // picture type instead, which is what requestKeyframe does.
 
         let set = svt_av1_enc_set_parameter(handle, &cfg)
         guard set == EB_ErrorNone else { throw EncodeError.setup("set_parameter(\(set.rawValue))") }
@@ -188,6 +191,7 @@ final class AV1Encoder {
         var packet: UnsafeMutablePointer<EbBufferHeaderType>? = nil
         let got = svt_av1_enc_get_packet(component, &packet, UInt8(flushing ? 1 : 0))
         guard got == EB_ErrorNone, packet != nil else { return nil }
+        lastPacketWasKeyframe = packet!.pointee.pic_type == EB_AV1_KEY_PICTURE
         let eos = packet!.pointee.flags & UInt32(EB_BUFFERFLAG_EOS) != 0
         var data: Data? = nil
         if let buffer = packet!.pointee.p_buffer, packet!.pointee.n_filled_len > 0 {
@@ -201,6 +205,9 @@ final class AV1Encoder {
     /// a frame is lost, because every frame after a gap references something
     /// that never arrived and fails until a fresh reference point exists.
     private var keyframeRequested = false
+    /// Whether the packet last handed out was a keyframe, so it can be proved
+    /// that a requested one was actually produced.
+    private(set) var lastPacketWasKeyframe = false
 
     func requestKeyframe() {
         keyframeRequested = true

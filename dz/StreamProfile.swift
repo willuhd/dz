@@ -57,6 +57,7 @@ enum StreamProfile {
             "fecOverhead": settings.fecOverhead,
             "jitterFrames": settings.jitterFrames,
             "audioKbps": settings.audioKbps,
+            "packetSize": settings.packetSize,
         ]
     }
 
@@ -76,6 +77,7 @@ enum StreamProfile {
         if let v = int("preset") { s.preset = v }
         if let v = int("jitterFrames") { s.jitterFrames = v }
         if let v = int("audioKbps") { s.audioKbps = v }
+        if let v = int("packetSize") { s.packetSize = v }
         if let v = body["rateControl"] as? String, let rc = RateControl(rawValue: v) { s.rateControl = rc }
         if let v = body["fecOverhead"] as? Double { s.fecOverhead = v }
         if let v = body["fecOverhead"] as? String, let d = Double(v) { s.fecOverhead = d }

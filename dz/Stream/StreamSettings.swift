@@ -37,6 +37,9 @@ struct StreamSettings: Codable, Equatable {
     /// Frames the client may buffer before it starts dropping. Higher absorbs
     /// jitter at the cost of input latency.
     var jitterFrames: Int = 3
+    /// Datagram size for the video path. Smaller fits links with a low
+    /// MTU, where a larger packet is fragmented and lost in transit.
+    var packetSize: Int = 1_200
     /// Opus bitrate in kilobits per second. Independent of the video budget.
     var audioKbps: Int = 96
 
@@ -54,6 +57,7 @@ struct StreamSettings: Codable, Equatable {
         s.fecOverhead = max(0, min(fecOverhead, 1))
         s.jitterFrames = max(1, min(jitterFrames, 30))
         s.audioKbps = max(32, min(audioKbps, 512))
+        s.packetSize = max(576, min(packetSize, 1_400))
         // AV1 encodes 4:2:0, so both axes must be even.
         s.width -= s.width % 2
         s.height -= s.height % 2

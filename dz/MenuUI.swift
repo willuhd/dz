@@ -46,19 +46,41 @@ final class AppDragView: NSView, NSDraggingSource {
     func draggingSession(_ session: NSDraggingSession, endedAt screenPoint: NSPoint, operation: NSDragOperation) {}
 }
 
+/// A container whose origin is its top-left.
+///
+/// AppKit's default origin is the bottom-left, so a subview placed at y = 0
+/// sits at the bottom. Positioning anything "at the top" without flipping is
+/// how the page ended up moving instead of staying put.
+final class TopAnchoredView: NSView {
+    override var isFlipped: Bool { true }
+
+    /// Laid out by hand: the page keeps its own height and always starts at the
+    /// container's top edge, which is what makes the panel resize around it
+    /// without the page moving.
+    var pageView: NSView?
+    var pageHeight: CGFloat = 360 {
+        didSet { needsLayout = true }
+    }
+
+    override func layout() {
+        super.layout()
+        guard let pageView else { return }
+        let width = bounds.width
+        if pageView.frame.width != width || pageView.frame.height != pageHeight {
+            pageView.frame = NSRect(x: 0, y: 0, width: width, height: pageHeight)
+        }
+    }
+}
+
 // MARK: – menubar UI
 final class PopoverVC: NSViewController, WKNavigationDelegate, WKScriptMessageHandler {
     var webView: WKWebView!
-    var heightConstraint: NSLayoutConstraint!
     /// The web view keeps its final height; the popover window reveals it, so
     /// nothing reflows while the height animates.
-    private var webHeight: NSLayoutConstraint!
-    private var heightTimer: Timer?
-    private var animatingFrom: CGFloat = 0
-    private var animatingTo: CGFloat = 0
-    private var animateStep = 0
-    private let animateSteps = 12
+    private var container: TopAnchoredView { view as! TopAnchoredView }
     var onHeight: ((CGFloat) -> Void)?
+    /// Last height handed to the popover, so a repeat is ignored.
+    private var lastHeight: CGFloat = 360
     private var permDrag: AppDragView?
 
     func url() -> URL { URL(string: "http://127.0.0.1:\(MCPServer.shared.port)/")! }
@@ -67,7 +89,7 @@ final class PopoverVC: NSViewController, WKNavigationDelegate, WKScriptMessageHa
         // Single material: the popover window's own glass. No inner effect view
         // (its edge is the seam at the arrow). Plain layer-backed container just
         // hosts the WebView layer so it composites and renders.
-        let fx = NSView()
+        let fx = TopAnchoredView()
         fx.wantsLayer = true
         fx.layer?.isOpaque = false
         fx.layer?.backgroundColor = NSColor.clear.cgColor
@@ -94,7 +116,10 @@ final class PopoverVC: NSViewController, WKNavigationDelegate, WKScriptMessageHa
         webView.layer?.backgroundColor = NSColor.clear.cgColor
         webView.layer?.borderWidth = 0
         webView.layer?.shadowOpacity = 0
-        webView.translatesAutoresizingMaskIntoConstraints = false
+        // Positioned by hand in viewDidLayout, so its top-left is where the
+        // panel's top-left is no matter how tall either of them is.
+        webView.translatesAutoresizingMaskIntoConstraints = true
+        webView.autoresizingMask = [.width]
         // While the window is shorter than the page, the web view must not
         // scroll or rubber-band itself into view; that is the quick jitter
         // during a height change.
@@ -105,48 +130,17 @@ final class PopoverVC: NSViewController, WKNavigationDelegate, WKScriptMessageHa
             scroll.horizontalScrollElasticity = .none
         }
         fx.addSubview(webView)
-        heightConstraint = fx.heightAnchor.constraint(equalToConstant: 360)
-        webHeight = webView.heightAnchor.constraint(equalToConstant: 360)
+        // No height constraint. The popover sizes its content view from
+        // contentSize, and a constraint competing with that is two owners for
+        // one height, which is what made the panel fight itself.
         NSLayoutConstraint.activate([
             fx.widthAnchor.constraint(equalToConstant: 380),
-            heightConstraint,
-            // Pinned to the top and given its own height rather than stretched
-            // to the container, so a shorter container clips it instead of
-            // reflowing it.
-            webView.topAnchor.constraint(equalTo: fx.topAnchor),
-            webHeight,
-            webView.leadingAnchor.constraint(equalTo: fx.leadingAnchor),
-            webView.trailingAnchor.constraint(equalTo: fx.trailingAnchor),
         ])
+        fx.pageView = webView
+        fx.pageHeight = 360
         preferredContentSize = NSSize(width: 380, height: 360)
         webView.navigationDelegate = self
         webView.load(URLRequest(url: url()))
-    }
-
-    /// Runs the height change at the display rate, moving the container and the
-    /// popover together. Stepping only one of them is what made earlier
-    /// attempts jump or clip.
-    private func animate(to height: CGFloat) {
-        heightTimer?.invalidate()
-        animatingFrom = heightConstraint.constant
-        animatingTo = height
-        animateStep = 0
-        onHeight?(animatingFrom)
-        heightTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 60.0, repeats: true) { [weak self] timer in
-            guard let self else { timer.invalidate(); return }
-            self.animateStep += 1
-            let t = min(1.0, Double(self.animateStep) / Double(self.animateSteps))
-            // Ease out, so it settles rather than stopping dead.
-            let eased = 1 - pow(1 - t, 3)
-            let current = self.animatingFrom + (self.animatingTo - self.animatingFrom) * CGFloat(eased)
-            self.heightConstraint.constant = current
-            // The page must not drift upward while the panel is shorter than
-            // it. Resetting the offset every frame is what actually holds the
-            // content still; turning elasticity off only stops it bouncing.
-            self.webView.enclosingScrollView?.contentView.scroll(to: .zero)
-            self.onHeight?(current)
-            if self.animateStep >= self.animateSteps { timer.invalidate() }
-        }
     }
 
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
@@ -155,16 +149,18 @@ final class PopoverVC: NSViewController, WKNavigationDelegate, WKScriptMessageHa
             if let n = message.body as? NSNumber { raw = CGFloat(truncating: n) }
             else if let d = message.body as? Double { raw = CGFloat(d) }
             else { return }
-            // The web side owns the height; this only keeps it sane.
-            let h = max(150, min(720, raw))
-            guard abs(h - heightConstraint.constant) > 0.5 else { return }
-            // The page is laid out at the final height once and keeps it. Only
-            // the container grows, and the popover is told the same value every
-            // frame so the two never disagree about how tall the panel is.
-            webHeight.constant = h
-            animate(to: h)
-            preferredContentSize = NSSize(width: 380, height: h)
-            onHeight?(h)
+            let height = max(150, min(720, raw))
+            guard abs(height - lastHeight) > 0.5 else { return }
+            lastHeight = height
+            // The page takes its final height first and stays anchored to the
+            // top, then the popover is told how tall to be. The page is never
+            // resized afterwards, so nothing in it moves.
+            container.pageHeight = height
+            container.layoutSubtreeIfNeeded()
+            // Only the app delegate sets the popover's size, by stepping it.
+            // Setting preferredContentSize here as well gave the popover a
+            // final value to snap to, which is why the stepping never showed.
+            onHeight?(height)
             return
         }
         guard message.name == "dzPermRect", let dict = message.body as? [String: Any] else { return }
@@ -184,8 +180,9 @@ final class PopoverVC: NSViewController, WKNavigationDelegate, WKScriptMessageHa
             view.addSubview(drag, positioned: .above, relativeTo: webView)
             permDrag = drag
         }
-        let top = webView.bounds.height - CGFloat(y) - CGFloat(h)
-        permDrag?.frame = NSRect(x: CGFloat(x), y: top, width: CGFloat(w), height: CGFloat(h))
+        // The container is flipped, so the page's own coordinates are the
+        // container's; no flipping of y is needed here.
+        permDrag?.frame = NSRect(x: CGFloat(x), y: CGFloat(y), width: CGFloat(w), height: CGFloat(h))
         permDrag?.isHidden = false
     }
 

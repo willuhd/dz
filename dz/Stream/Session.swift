@@ -54,12 +54,14 @@ final class HostSession {
     private(set) var bytesSent = 0
     private(set) var framesSkipped = 0
     private(set) var measuredFps: Double = 0
+    private(set) var measuredMbps: Double = 0
     var onInput: ((InputEvent) -> Void)?
     var onStateChange: (() -> Void)?
 
     private var lastEncodeMicros: UInt64 = 0
     private var windowFrames = 0
     private var lastBytesSent = 0
+    private var lastFrameSignature: UInt64 = 0
     private var statsTimer: DispatchSourceTimer?
 
     static func availableDisplays() -> [HostDisplay] {
@@ -174,6 +176,7 @@ final class HostSession {
             let byteDelta = max(0, self.bytesSent - self.lastBytesSent)
             self.lastBytesSent = self.bytesSent
             let mbps = Double(byteDelta) * 8 / 1_000_000
+            self.measuredMbps = mbps
             let stats = SessionStats(role: "host",
                                      fps: fps,
                                      mbps: mbps,
@@ -286,6 +289,23 @@ final class HostSession {
         }
     }
 
+    /// A cheap fingerprint of a frame: every 97th byte of the luma plane, which
+    /// is enough to notice a changing picture and far cheaper than encoding one.
+    static func signature(of buffer: CVPixelBuffer) -> UInt64 {
+        guard CVPixelBufferLockBaseAddress(buffer, .readOnly) == kCVReturnSuccess else { return 0 }
+        defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
+        guard let base = CVPixelBufferGetBaseAddressOfPlane(buffer, 0) else { return 0 }
+        let bytes = CVPixelBufferGetBytesPerRowOfPlane(buffer, 0) * CVPixelBufferGetHeightOfPlane(buffer, 0)
+        let pointer = base.assumingMemoryBound(to: UInt8.self)
+        var hash: UInt64 = 0xcbf29ce484222325
+        var index = 0
+        while index < bytes {
+            hash = (hash ^ UInt64(pointer[index])) &* 0x100000001b3
+            index += 97
+        }
+        return hash
+    }
+
     private func pipeline(_ buffer: CVPixelBuffer, generation: UInt64) {
         stateLock.lock()
         let active = configured && captureGeneration == generation
@@ -304,6 +324,17 @@ final class HostSession {
             stateLock.lock(); framesSkipped += 1; stateLock.unlock()
             return
         }
+        // Capture marks unchanged frames as idle and they are dropped there,
+        // but that is not dependable: a blinking caret or a clock is enough for
+        // every frame to count as new, and then a still screen is encoded sixty
+        // times a second for nothing. Two checks cost less than one encode.
+        let signature = Self.signature(of: buffer)
+        if signature == lastFrameSignature {
+            stateLock.lock(); framesSkipped += 1; stateLock.unlock()
+            return
+        }
+        lastFrameSignature = signature
+
         lastEncodeMicros = nowMicros
         do {
             let converted = try converter.convert(buffer)
@@ -315,12 +346,19 @@ final class HostSession {
             let keyframe = (framesSent % keyframeInterval) == 0
             let stamp = DispatchTime.now().uptimeNanoseconds / 1000
             for packet in packets {
+                // A keyframe is several times the size of a delta frame and
+                // it is the frame that restores a broken picture, so it is
+                // protected harder than the rest. Losing it costs the client a
+                // whole round of asking again.
+                let parity = keyframe
+                    ? min(1.0, currentSettings.fecOverhead * 2)
+                    : currentSettings.fecOverhead
                 let fragments = VideoFragmenter.fragments(for: packet,
                                                           frameIndex: frameIndex,
                                                           timestampMicros: stamp,
                                                           keyframe: keyframe,
-                                                          mtu: VideoPacket.defaultMTU,
-                                                          parityOverhead: currentSettings.fecOverhead)
+                                                          mtu: currentSettings.packetSize,
+                                                          parityOverhead: parity)
                 currentSender()?.send(fragments)
                 let sentBytes = fragments.reduce(0) { $0 + $1.payload.count + VideoPacket.headerSize }
                 stateLock.lock()
@@ -370,6 +408,7 @@ final class ClientSession {
     private var lastKeyframeRequest = Date.distantPast
     /// When a whole frame last came out, used to notice a stall.
     private var lastFrameAt = Date()
+    private var lastExpireMicros: UInt64 = 0
     private var latencySum: Double = 0
     private var latencyCount = 0
     private(set) var latencyPeak: Double = 0
@@ -534,6 +573,15 @@ final class ClientSession {
             if stalled { _ = control.sendRequestKeyframe() }
             decodeInOrder(assembler.ingest(packet))
             while let ready = assembler.pull() { decodeInOrder(ready) }
+            // Expiry used to happen only when no packet arrived, so on a lossy
+            // link with a steady flow a frame that never completed blocked
+            // every frame behind it forever. That is the retry loop that never
+            // recovered until the session was restarted.
+            if nowMicros &- lastExpireMicros > 100_000 {
+                lastExpireMicros = nowMicros
+                assembler.expireStale()
+                while let ready = assembler.pull() { decodeInOrder(ready) }
+            }
         }
     }
 

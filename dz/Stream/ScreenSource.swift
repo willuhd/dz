@@ -47,6 +47,14 @@ final class ScreenSource: NSObject, SCStreamOutput {
         super.init()
     }
 
+    /// The display's refresh rate, or 60 when it cannot be read.
+    static func refreshRate(for displayID: CGDirectDisplayID) -> Int {
+        guard let mode = CGDisplayCopyDisplayMode(displayID) else { return 60 }
+        let rate = mode.refreshRate
+        guard rate > 1, rate < 500 else { return 60 }
+        return Int(rate.rounded())
+    }
+
     /// Starts capture. Throws rather than prompting: the caller decides when to
     /// ask the user for Screen Recording.
     func start() async throws {
@@ -72,8 +80,14 @@ final class ScreenSource: NSObject, SCStreamOutput {
         config.showsCursor = false
         config.captureResolution = .best
         config.queueDepth = 3
-        // Pin the cadence instead of accepting whatever the display does.
-        config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(settings.frameRate))
+        // The capture cadence is capped at what the display can actually show.
+        // Asking for more made ScreenCaptureKit deliver duplicated frames at
+        // the requested rate, so a 240 setting spun the capture pipeline four
+        // times faster than the panel and burned power producing copies of a
+        // picture that had not changed.
+        let refresh = display.displayID == 0 ? 60 : Self.refreshRate(for: display.displayID)
+        let cadence = max(1, min(settings.frameRate, refresh))
+        config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(cadence))
 
         let stream = SCStream(filter: filter, configuration: config, delegate: nil)
         do {

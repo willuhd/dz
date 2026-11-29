@@ -33,6 +33,7 @@ enum SelfTest {
         if !clipboardTest() { failures += 1 }
         if !orderingTest() { failures += 1 }
         if !audioTest() { failures += 1 }
+        if !keyframeTest() { failures += 1 }
         if !renderTest() { failures += 1 }
 
         say(failures == 0 ? "PASS" : "FAIL: " + String(failures) + " check(s) failed")
@@ -435,6 +436,52 @@ enum SelfTest {
         say("  closed without crashing")
 
         return view.drawCount > 0 && view.presentCount > 0 ? 0 : 1
+    }
+
+    // MARK: - keyframe on demand
+
+    /// The client asks for a fresh starting point when it loses a frame. If the
+    /// encoder does not actually emit a keyframe in response, the client asks
+    /// again for ever, which is the retry loop that never recovered.
+    private static func keyframeTest() -> Bool {
+        do {
+            var settings = StreamSettings()
+            settings.width = 320
+            settings.height = 240
+            settings.frameRate = 30
+            settings.bitrate = 1_000_000
+            settings.rateControl = .cbr
+            settings = try settings.validated()
+            let encoder = try AV1Encoder(settings: settings)
+            let w = settings.width, h = settings.height
+            let luma = w * h, chroma = (w / 2) * (h / 2)
+            var frame = [UInt8](repeating: 70, count: luma + chroma * 2)
+
+            func encodeOne(_ seed: Int) throws -> Bool {
+                for i in 0..<luma { frame[i] = UInt8((i &+ seed &* 13) & 0xFF) }
+                var sawKeyframe = false
+                for packet in try frame.withUnsafeMutableBytes({ try encoder.encode(i420: $0.baseAddress!) }) {
+                    _ = packet
+                    if encoder.lastPacketWasKeyframe { sawKeyframe = true }
+                }
+                return sawKeyframe
+            }
+
+            let first = try encodeOne(0)
+            _ = try encodeOne(1)
+            _ = try encodeOne(2)
+            encoder.requestKeyframe()
+            let forced = try encodeOne(3)
+            say("  keyframe: first=" + String(first) + " on demand=" + String(forced))
+            guard first, forced else {
+                say("  FAIL: a requested keyframe was not produced")
+                return false
+            }
+            return true
+        } catch {
+            say("  FAIL: keyframe: " + String(describing: error))
+            return false
+        }
     }
 
     // MARK: - audio

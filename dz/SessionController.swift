@@ -65,6 +65,7 @@ final class SessionController: NSObject {
             out["bytes"] = host?.bytesSent ?? 0
             out["fps"] = host?.measuredFps ?? 0
             out["skipped"] = host?.framesSkipped ?? 0
+            out["mbps"] = host?.measuredMbps ?? 0
         case .client:
             out["frames"] = client?.framesShown ?? 0
             out["received"] = client?.packetsReceived ?? 0
