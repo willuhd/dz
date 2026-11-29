@@ -43,9 +43,6 @@ struct StreamSettings: Codable, Equatable {
     /// Opus bitrate in kilobits per second. Independent of the video budget.
     var audioKbps: Int = 96
 
-    /// Encoder needs low delay prediction for CBR; random access is refused.
-    var lowDelay: Bool { true }
-
     /// Sanity clamp so a bad config fails here rather than inside the encoder.
     func validated() throws -> StreamSettings {
         var s = self

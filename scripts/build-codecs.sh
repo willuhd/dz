@@ -120,14 +120,60 @@ if [ "$FORCE" = 1 ] || [ ! -f "SVT-AV1-$SVT_VER/Bin/Release/libSvtAv1Enc.3.dylib
     curl -sSL -o svt.tar.gz "$MIRROR""https://github.com/AOMediaCodec/SVT-AV1/archive/refs/tags/v$SVT_VER.tar.gz"
     tar xzf svt.tar.gz && rm svt.tar.gz
   fi
-  archs="arm64"
-  [ "$UNIVERSAL" = 1 ] && archs="arm64;x86_64"
+  # One architecture at a time, then lipo.
+  #
+  # SVT decides which hand-written assembly to compile by test-compiling a
+  # snippet guarded on __aarch64__ or __x86_64__. A universal build defines
+  # both per slice, every probe fails, and the library ends up with no assembly
+  # at all: it still works, prints "asm level: up to c" and runs about four
+  # times slower, and nothing warns. Building each slice natively keeps the
+  # probes honest. The build writes its output to Bin/Release regardless of the
+  # build directory, so each slice is copied aside before the next one starts.
+  svt_build_slice() {
+    local arch="$1"
+    local stash="$2"
+    rm -rf "build-$arch"
+    cmake -S . -B "build-$arch" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+      -DBUILD_SHARED_LIBS=ON -DBUILD_APPS=OFF -DENABLE_AVX512=OFF \
+      -DCMAKE_OSX_ARCHITECTURES="$arch" >/dev/null
+    if ! ninja -C "build-$arch" >"build-$arch.log" 2>&1; then
+      echo "SVT-AV1: build failed for $arch (see $PWD/build-$arch.log)" >&2
+      tail -20 "build-$arch.log" >&2
+      exit 1
+    fi
+    local built="Bin/Release/libSvtAv1Enc.3.1.2.dylib"
+    [ -f "$built" ] || built="$(find Bin/Release -name 'libSvtAv1Enc.*.dylib' ! -name '*.3.dylib' | head -1)"
+    if [ ! -f "$built" ]; then
+      echo "SVT-AV1: no library produced for $arch" >&2
+      exit 1
+    fi
+    cp "$built" "$stash"
+  }
   ( cd "SVT-AV1-$SVT_VER"
     rm -rf build
-    cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
-      -DBUILD_SHARED_LIBS=ON -DBUILD_APPS=OFF -DENABLE_AVX512=OFF \
-      -DCMAKE_OSX_ARCHITECTURES="$archs" >/dev/null
-    ninja -C build >/dev/null )
+    svt_build_slice arm64 "$T/svt-arm64.dylib"
+    if [ "$UNIVERSAL" = 1 ]; then
+      svt_build_slice x86_64 "$T/svt-x86_64.dylib"
+      lipo -create "$T/svt-arm64.dylib" "$T/svt-x86_64.dylib" \
+           -output "Bin/Release/libSvtAv1Enc.3.dylib.new"
+    else
+      cp "$T/svt-arm64.dylib" "Bin/Release/libSvtAv1Enc.3.dylib.new"
+    fi
+    mv -f "Bin/Release/libSvtAv1Enc.3.dylib.new" "Bin/Release/libSvtAv1Enc.3.dylib"
+    ln -sf libSvtAv1Enc.3.dylib "Bin/Release/libSvtAv1Enc.dylib"
+    rm -rf build-arm64 build-x86_64 build-arm64.log build-x86_64.log )
+
+    # A C-only library is exactly the failure this exists to catch, so it is
+    # refused rather than installed.
+    svt_lib="SVT-AV1-$SVT_VER/Bin/Release/libSvtAv1Enc.3.dylib"
+    if lipo -archs "$svt_lib" | grep -q arm64; then
+      count=$(nm -arch arm64 "$svt_lib" 2>/dev/null | grep -ci neon || true)
+      if [ "$count" -eq 0 ]; then
+        echo "SVT-AV1 was built without arm64 assembly, which is about four times slower. Refusing it." >&2
+        exit 1
+      fi
+      note "SVT-AV1 arm64 assembly: $count neon symbols"
+    fi
 fi
 
 if [ "$FORCE" = 1 ] || [ ! -f "opus-$OPUS_VER/build/libopus.dylib" ]; then

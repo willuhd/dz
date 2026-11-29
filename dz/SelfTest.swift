@@ -445,10 +445,8 @@ enum SelfTest {
     static func encodeBenchmark() -> Int32 {
         let width = 1920, height = 1080, frames = 90
         print("encode benchmark: " + String(width) + "x" + String(height) + ", " + String(frames) + " frames")
-        for (label, preset, gopFactor) in [("preset 10, gop 5s", 10, 5),
-                                           ("preset 10, gop 2s", 10, 2),
-                                           ("preset 12, gop 5s", 12, 5),
-                                           ("preset 13, gop 5s", 13, 5)] {
+        for (label, preset) in [("preset 10", 10), ("preset 11", 11),
+                                ("preset 12", 12), ("preset 13", 13)] {
             var settings = StreamSettings()
             settings.width = width
             settings.height = height
@@ -456,13 +454,11 @@ enum SelfTest {
             settings.bitrate = 8_000_000
             settings.preset = preset
             settings.rateControl = .cbr
-            _ = gopFactor
             guard let clean = try? settings.validated(),
                   let encoder = try? AV1Encoder(settings: clean) else {
                 print("  " + label + ": could not create an encoder")
                 continue
             }
-            print("    (settings preset handed to the encoder: " + String(clean.preset) + ")")
             let luma = width * height, chroma = (width / 2) * (height / 2)
             var frame = [UInt8](repeating: 90, count: luma + chroma * 2)
             for i in stride(from: 0, to: luma, by: 7) { frame[i] = UInt8((i &* 5) & 0xFF) }

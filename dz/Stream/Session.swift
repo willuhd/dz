@@ -43,7 +43,9 @@ final class HostSession {
     private let audioQueue = DispatchQueue(label: "dz.audio", qos: .userInteractive)
 
     private let clipboard = ClipboardSync()
-    private let encodeQueue = DispatchQueue(label: "dz.encode", qos: .userInteractive)
+    // The encode thread spends milliseconds blocked inside the encoder, so it
+    // sits below the interface rather than competing with it.
+    private let encodeQueue = DispatchQueue(label: "dz.encode", qos: .userInitiated)
     private let controlQueue = DispatchQueue(label: "dz.control.accept", qos: .userInteractive)
     private var frameIndex: UInt32 = 0
     private var running = false
@@ -69,7 +71,11 @@ final class HostSession {
     private var windowFrames = 0
     private var lastBytesSent = 0
     private var lastFrameSignature: UInt64 = 0
-    private var encodeBusy = false
+    /// The newest captured frame waiting for the encoder, and whether the
+    /// worker is already running.
+    private var pendingFrame: CVPixelBuffer?
+    private var pendingGeneration: UInt64 = 0
+    private var draining = false
     /// At least this often a frame is encoded even if nothing changed.
     private let heartbeatInterval: TimeInterval = 1.0
     private var lastEncodeAt = Date.distantPast
@@ -219,6 +225,9 @@ final class HostSession {
         encodeQueue.sync {
             source?.stop()
             source = nil
+            // Tell the encoder the stream is over before releasing it, or it
+            // deinits with a picture outstanding and complains.
+            if let encoder { for packet in (try? encoder.finish()) ?? [] { _ = packet } }
             encoder = nil
         }
         audioPipe = nil
@@ -296,7 +305,7 @@ final class HostSession {
         lastEncodeMicros = 0
         nextSource.onFrame = { [weak self] buffer in
             guard let self else { return }
-            self.encodeQueue.async { self.pipeline(buffer, generation: generation) }
+            self.enqueueFrame(buffer, generation: generation)
         }
         nextSource.onError = { error in
             NSLog("dz: capture error: %@", "\(error)")
@@ -339,6 +348,40 @@ final class HostSession {
         return hash
     }
 
+    /// Hands the newest captured frame to the encoder worker.
+    ///
+    /// One slot, not a queue: an arriving frame replaces whatever was waiting,
+    /// so the encoder always works on the freshest picture and latency stays
+    /// flat. The worker loops until the slot is empty instead of returning to
+    /// wait for the next capture callback: an encoder that finishes mid-frame
+    /// used to sit idle until the next vsync, which quantised the frame rate to
+    /// 60 divided by the encode time and wasted roughly half the wall clock.
+    private func enqueueFrame(_ buffer: CVPixelBuffer, generation: UInt64) {
+        stateLock.lock()
+        pendingFrame = buffer
+        pendingGeneration = generation
+        let start = !draining
+        if start { draining = true }
+        stateLock.unlock()
+        guard start else { return }
+        encodeQueue.async { [weak self] in self?.drainFrames() }
+    }
+
+    private func drainFrames() {
+        while true {
+            stateLock.lock()
+            guard let next = pendingFrame else {
+                draining = false
+                stateLock.unlock()
+                return
+            }
+            pendingFrame = nil
+            let generation = pendingGeneration
+            stateLock.unlock()
+            pipeline(next, generation: generation)
+        }
+    }
+
     private func pipeline(_ buffer: CVPixelBuffer, generation: UInt64) {
         stateLock.lock()
         let active = configured && captureGeneration == generation
@@ -346,25 +389,6 @@ final class HostSession {
         let currentEncoder = encoder
         stateLock.unlock()
         guard active, currentSender() != nil, let currentEncoder else { return }
-
-        // One frame in the encoder at a time. The software encoder manages
-        // roughly twenty frames a second at 1080p whatever preset it is given,
-        // so feeding it sixty through a queue only builds a backlog: the
-        // picture falls further behind and the cores spend their time on
-        // frames nobody will see. A frame arriving while one is in flight is
-        // dropped, which keeps latency flat.
-        stateLock.lock()
-        if encodeBusy {
-            framesSkipped += 1
-            skippedBusy += 1
-            stateLock.unlock()
-            return
-        }
-        encodeBusy = true
-        stateLock.unlock()
-        defer {
-            stateLock.lock(); encodeBusy = false; stateLock.unlock()
-        }
 
         let nowMicros = DispatchTime.now().uptimeNanoseconds / 1000
         let interval = UInt64(1_000_000 / max(1, currentSettings.frameRate))
@@ -400,9 +424,12 @@ final class HostSession {
             defer { frame.unlock() }
 
             let packets = try currentEncoder.encode(frame: frame)
-            let keyframeInterval = max(1, currentSettings.frameRate * 2)
-            let keyframe = (framesSent % keyframeInterval) == 0
+            // What the encoder produced, not what a counter predicts: the two
+            // disagree as soon as a frame is dropped, and then the doubled
+            // parity lands on delta frames while the real keyframe gets none.
+            let keyframe = currentEncoder.lastPacketWasKeyframe
             let stamp = DispatchTime.now().uptimeNanoseconds / 1000
+            let sender = currentSender()
             for packet in packets {
                 // A keyframe is several times the size of a delta frame and
                 // it is the frame that restores a broken picture, so it is
@@ -417,8 +444,8 @@ final class HostSession {
                                                           keyframe: keyframe,
                                                           mtu: currentSettings.packetSize,
                                                           parityOverhead: parity)
-                currentSender()?.send(fragments)
-                let sentBytes = fragments.reduce(0) { $0 + $1.payload.count + VideoPacket.headerSize }
+                sender?.send(fragments)
+                let sentBytes = packet.count + fragments.count * VideoPacket.headerSize
                 stateLock.lock()
                 packetsSent += fragments.count
                 bytesSent += sentBytes
@@ -441,6 +468,9 @@ final class HostSession {
         encodeQueue.sync {
             source?.stop()
             source = nil
+            // Tell the encoder the stream is over before releasing it, or it
+            // deinits with a picture outstanding and complains.
+            if let encoder { for packet in (try? encoder.finish()) ?? [] { _ = packet } }
             encoder = nil
         }
         control?.close()

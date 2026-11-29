@@ -72,7 +72,6 @@ final class InputTap {
         self.source = source
         CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
         CGEvent.tapEnable(tap: port, enable: true)
-        _ = mask
         return true
     }
 
