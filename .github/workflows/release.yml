@@ -94,6 +94,20 @@ jobs:
             MARKETING_VERSION="$VERSION" \
             build
 
+      - name: Strip the libraries
+        run: |
+          set -euo pipefail
+          APP="$(find build -maxdepth 4 -name "${{ env.APP_NAME }}.app" -type d -print -quit)"
+          [ -n "$APP" ] || { echo "::error::no app bundle to strip"; exit 1; }
+          before="$(du -sm "$APP" | cut -f1)"
+          # Local symbols are of no use in a release and cost about 2 MB across
+          # the three codec libraries. This runs before signing, because
+          # stripping invalidates a signature.
+          find "$APP/Contents/Frameworks" -name "*.dylib" -exec strip -x {} \;
+          strip -x "$APP/Contents/MacOS/${{ env.APP_NAME }}"
+          after="$(du -sm "$APP" | cut -f1)"
+          echo "app: ${before} MB before stripping, ${after} MB after"
+
       - name: Ad-hoc sign the app bundle
         run: |
           set -euo pipefail
