@@ -337,7 +337,8 @@ function renderRemote(s){
       : [['Bitrate', (sess.mbps||0).toFixed(1) + ' Mbps'],
          ['Packet loss', lossPercent(sess)],
          ['Latency', Math.round(sess.latencyMs||0) + ' ms (peak ' + Math.round(sess.latencyPeakMs||0) + ')'],
-         ['Encode rate', Math.round(sess.fps||0) + ' fps']];
+         ['Encode rate', Math.round(sess.fps||0) + ' fps'],
+         ['Video resets', String(sess.videoResets||0)]];
     // Alias in full weight, the machine's own name dimmer beside it, and the
     // way out on the right. No status sentence.
     const card = el('div','card live');
@@ -523,6 +524,7 @@ function updateStats(s){
   put('stat-bitrate', (sess.mbps || 0).toFixed(1) + ' Mbps');
   put('stat-packetloss', lossPercent(sess));
   put('stat-encoderate', Math.round(sess.fps || 0) + ' fps');
+  put('stat-videoresets', String(sess.videoResets||0));
   put('stat-latency', Math.round(sess.latencyMs||0) + ' ms (peak ' + Math.round(sess.latencyPeakMs||0) + ')');
   if (sess.role === 'host') put('stat-sent', ((sess.bytes || 0) / 1048576).toFixed(1) + ' MB');
 }

@@ -264,6 +264,19 @@ final class FrameAssembler {
         if recentlyCompleted.count > 64 { recentlyCompleted.removeFirst() }
     }
 
+    /// Forgets everything and accepts the next frame seen as the start.
+    ///
+    /// This is the video equivalent of reconnecting: used when the picture has
+    /// gone quiet in a way that cannot be explained by a still screen.
+    func reset() {
+        pending.removeAll()
+        ready.removeAll()
+        readySince.removeAll()
+        recentlyCompleted.removeAll()
+        nextExpected = 0
+        gapSince = nil
+    }
+
     /// Gives up on frames that will never complete, and on frames that are
     /// complete but stuck behind a gap, so the stream moves on instead of
     /// waiting forever for a frame that is never coming.

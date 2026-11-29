@@ -625,6 +625,24 @@ enum SelfTest {
             return false
         }
 
+        // a reset accepts whatever comes next, which is what a video
+        // re-request has to guarantee
+        let resetAssembler = FrameAssembler(maxAgeSeconds: 0.2)
+        var beforeReset: UInt32?
+        for part in frame(3) {
+            if let data = resetAssembler.ingest(part) { beforeReset = UInt32(data[data.startIndex]) }
+        }
+        resetAssembler.reset()
+        var afterReset: UInt32?
+        for part in frame(120) {
+            if let data = resetAssembler.ingest(part) { afterReset = UInt32(data[data.startIndex]) }
+        }
+        guard afterReset == 120 else {
+            say("  FAIL: after a reset the stream did not restart: " + String(describing: afterReset))
+            return false
+        }
+        _ = beforeReset
+
         // joining mid-stream takes the first frame it sees. The payload carries
         // the index in its first byte, so the index has to fit in one.
         let late = FrameAssembler(maxAgeSeconds: 0.2)
@@ -636,7 +654,7 @@ enum SelfTest {
             say("  FAIL: joining mid stream produced " + String(describing: lateSeen))
             return false
         }
-        say("  order: in order, gaps skipped, late join ok")
+        say("  order: in order, gaps skipped, late join, reset ok")
         return true
     }
 

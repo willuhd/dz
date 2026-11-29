@@ -70,6 +70,9 @@ final class HostSession {
     private var lastBytesSent = 0
     private var lastFrameSignature: UInt64 = 0
     private var encodeBusy = false
+    /// At least this often a frame is encoded even if nothing changed.
+    private let heartbeatInterval: TimeInterval = 1.0
+    private var lastEncodeAt = Date.distantPast
     private var statsTimer: DispatchSourceTimer?
 
     static func availableDisplays() -> [HostDisplay] {
@@ -355,12 +358,18 @@ final class HostSession {
         // but that is not dependable: a blinking caret or a clock is enough for
         // every frame to count as new, and then a still screen is encoded sixty
         // times a second for nothing. Two checks cost less than one encode.
+        // Unchanged frames are dropped, but not for ever: the client has to be
+        // able to tell "nothing has changed" from "the video path is dead", and
+        // the only way it can is if the host keeps sending at a known floor. One
+        // frame a second is the floor.
         let signature = Self.signature(of: buffer)
-        if signature == lastFrameSignature {
+        let sinceLast = Date().timeIntervalSince(lastEncodeAt)
+        if signature == lastFrameSignature, sinceLast < heartbeatInterval {
             stateLock.lock(); framesSkipped += 1; skippedIdentical += 1; stateLock.unlock()
             return
         }
         lastFrameSignature = signature
+        lastEncodeAt = Date()
 
         lastEncodeMicros = nowMicros
         do {
@@ -437,6 +446,7 @@ final class ClientSession {
     private var lastFrameAt = Date()
     private var nextRecoveryAt = Date.distantPast
     private var recoveryBackoff: TimeInterval = 0.4
+    private(set) var videoResets = 0
     private var lastExpireMicros: UInt64 = 0
     private var latencySum: Double = 0
     private var latencyCount = 0
@@ -576,6 +586,9 @@ final class ClientSession {
             guard let packet = receiver.receive(timeout: 0.2) else {
                 assembler.expireStale()
                 decodeInOrder(assembler.pull())
+                // Nothing on the video socket at all: this is the case the
+                // heartbeat exists to make meaningful.
+                self.considerRecovery()
                 continue
             }
             let nowMicros = DispatchTime.now().uptimeNanoseconds / 1000
@@ -623,14 +636,24 @@ final class ClientSession {
         stateLock.lock()
         let idle = now.timeIntervalSince(lastFrameAt)
         let due = now >= nextRecoveryAt
+        // The host sends at least one frame a second, so silence this long
+        // cannot mean "nothing changed". The allowance grows with the measured
+        // round trip, since a slow link legitimately takes longer.
+        let patience = 1.6 + min(2.0, Double(lastLatencyMs) / 1000 * 2)
+        let silent = idle > patience
         let producing = (hostStats?.fps ?? 0) > 0.5
-        if idle > 0.5, due, producing {
+        if silent, due, producing {
             nextRecoveryAt = now.addingTimeInterval(recoveryBackoff)
             recoveryBackoff = min(recoveryBackoff * 2, 4)
+            videoResets += 1
         }
         stateLock.unlock()
-        guard idle > 0.5, due, producing else { return }
+        guard silent, due, producing else { return }
+        // A blank slate, not another patch on a broken sequence: forget the
+        // frames that never arrived and take the next one as the start.
+        receiveQueue.async { [weak self] in self?.assembler.reset() }
         _ = control.sendRequestKeyframe()
+        NSLog("dz: video silent for %.1fs, asking for a fresh start", idle)
     }
 
     /// One frame, in the order the assembler released it.
