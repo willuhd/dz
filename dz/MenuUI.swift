@@ -79,6 +79,8 @@ final class PopoverVC: NSViewController, WKNavigationDelegate, WKScriptMessageHa
     /// nothing reflows while the height animates.
     private var container: TopAnchoredView { view as! TopAnchoredView }
     var onHeight: ((CGFloat) -> Void)?
+    private var heightConstraint: NSLayoutConstraint!
+    private var heightTimer: Timer?
     /// Last height handed to the popover, so a repeat is ignored.
     private var lastHeight: CGFloat = 360
     private var permDrag: AppDragView?
@@ -130,11 +132,13 @@ final class PopoverVC: NSViewController, WKNavigationDelegate, WKScriptMessageHa
             scroll.horizontalScrollElasticity = .none
         }
         fx.addSubview(webView)
-        // No height constraint. The popover sizes its content view from
-        // contentSize, and a constraint competing with that is two owners for
-        // one height, which is what made the panel fight itself.
+        // The content view needs a defined height for layout, and the popover
+        // sizes itself from preferredContentSize. Both are driven by the same
+        // animation so there is never a second opinion about how tall it is.
+        heightConstraint = fx.heightAnchor.constraint(equalToConstant: 360)
         NSLayoutConstraint.activate([
             fx.widthAnchor.constraint(equalToConstant: 380),
+            heightConstraint,
         ])
         fx.pageView = webView
         fx.pageHeight = 360
@@ -155,12 +159,13 @@ final class PopoverVC: NSViewController, WKNavigationDelegate, WKScriptMessageHa
             // The page takes its final height first and stays anchored to the
             // top, then the popover is told how tall to be. The page is never
             // resized afterwards, so nothing in it moves.
+            // The page takes its final height once and is anchored at the top,
+            // then the panel animates to match. preferredContentSize and the
+            // height constraint are stepped together so the popover and its
+            // content view never disagree about the height.
             container.pageHeight = height
             container.layoutSubtreeIfNeeded()
-            // Only the app delegate sets the popover's size, by stepping it.
-            // Setting preferredContentSize here as well gave the popover a
-            // final value to snap to, which is why the stepping never showed.
-            onHeight?(height)
+            animate(to: height)
             return
         }
         guard message.name == "dzPermRect", let dict = message.body as? [String: Any] else { return }
@@ -184,6 +189,27 @@ final class PopoverVC: NSViewController, WKNavigationDelegate, WKScriptMessageHa
         // container's; no flipping of y is needed here.
         permDrag?.frame = NSRect(x: CGFloat(x), y: CGFloat(y), width: CGFloat(w), height: CGFloat(h))
         permDrag?.isHidden = false
+    }
+
+    /// Steps the height at the display rate, keeping preferredContentSize and
+    /// the layout constraint at the same value on every frame.
+    private func animate(to height: CGFloat) {
+        heightTimer?.invalidate()
+        let from = heightConstraint.constant
+        guard abs(from - height) > 0.5 else { return }
+        let steps = 10
+        var step = 0
+        heightTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 60.0, repeats: true) { [weak self] timer in
+            guard let self else { timer.invalidate(); return }
+            step += 1
+            let t = min(1.0, Double(step) / Double(steps))
+            let eased = 1 - pow(1 - t, 3)
+            let current = from + (height - from) * CGFloat(eased)
+            self.heightConstraint.constant = current
+            self.preferredContentSize = NSSize(width: 380, height: current)
+            self.onHeight?(current)
+            if step >= steps { timer.invalidate() }
+        }
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) { clog("webview fail: \(error.localizedDescription)") }

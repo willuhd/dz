@@ -438,6 +438,65 @@ enum SelfTest {
         return view.drawCount > 0 && view.presentCount > 0 ? 0 : 1
     }
 
+    // MARK: - encode benchmark
+
+    /// Times the encoder over a fixed number of frames at a given size, so
+    /// configuration choices are decided by measurement rather than by feel.
+    static func encodeBenchmark() -> Int32 {
+        let width = 1920, height = 1080, frames = 90
+        print("encode benchmark: " + String(width) + "x" + String(height) + ", " + String(frames) + " frames")
+        for (label, preset, gopFactor) in [("preset 10, gop 5s", 10, 5),
+                                           ("preset 10, gop 2s", 10, 2),
+                                           ("preset 12, gop 5s", 12, 5),
+                                           ("preset 13, gop 5s", 13, 5)] {
+            var settings = StreamSettings()
+            settings.width = width
+            settings.height = height
+            settings.frameRate = 60
+            settings.bitrate = 8_000_000
+            settings.preset = preset
+            settings.rateControl = .cbr
+            _ = gopFactor
+            guard let clean = try? settings.validated(),
+                  let encoder = try? AV1Encoder(settings: clean) else {
+                print("  " + label + ": could not create an encoder")
+                continue
+            }
+            print("    (settings preset handed to the encoder: " + String(clean.preset) + ")")
+            let luma = width * height, chroma = (width / 2) * (height / 2)
+            var frame = [UInt8](repeating: 90, count: luma + chroma * 2)
+            for i in stride(from: 0, to: luma, by: 7) { frame[i] = UInt8((i &* 5) & 0xFF) }
+            func cpuSeconds() -> Double {
+                var usage = rusage()
+                getrusage(RUSAGE_SELF, &usage)
+                return Double(usage.ru_utime.tv_sec) + Double(usage.ru_utime.tv_usec) / 1e6
+                    + Double(usage.ru_stime.tv_sec) + Double(usage.ru_stime.tv_usec) / 1e6
+            }
+            let cpuBefore = cpuSeconds()
+            let started = DispatchTime.now().uptimeNanoseconds
+            var bytes = 0
+            for f in 0..<frames {
+                for y in stride(from: 0, to: height, by: 32) {
+                    for x in 0..<width { frame[y * width + x] = UInt8((x &+ y &+ f &* 11) & 0xFF) }
+                }
+                if let packets = try? frame.withUnsafeMutableBytes({ try encoder.encode(i420: $0.baseAddress!) }) {
+                    for packet in packets { bytes += packet.count }
+                }
+            }
+            let cpuUsed = cpuSeconds() - cpuBefore
+            let elapsed = Double(DispatchTime.now().uptimeNanoseconds - started) / 1e9
+            let msPerFrame = elapsed / Double(frames) * 1000
+            let fps = Double(frames) / elapsed
+            let copyMs = Double(encoder.copyNanos) / 1e6 / Double(frames)
+            let sendMs = Double(encoder.sendNanos) / 1e6 / Double(frames)
+            let getMs = Double(encoder.getNanos) / 1e6 / Double(frames)
+            let cores = cpuUsed / elapsed
+            print("  " + label + ": " + String(format: "%.2f ms/frame (copy %.2f, send %.2f, get %.2f), %.0f fps, %.1f cores busy, %.1f Mbit",
+                                              msPerFrame, copyMs, sendMs, getMs, fps, cores, Double(bytes) * 8 / elapsed / 1e6))
+        }
+        return 0
+    }
+
     // MARK: - keyframe on demand
 
     /// The client asks for a fresh starting point when it loses a frame. If the

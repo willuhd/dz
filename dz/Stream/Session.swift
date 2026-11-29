@@ -62,6 +62,7 @@ final class HostSession {
     private var windowFrames = 0
     private var lastBytesSent = 0
     private var lastFrameSignature: UInt64 = 0
+    private var encodeBusy = false
     private var statsTimer: DispatchSourceTimer?
 
     static func availableDisplays() -> [HostDisplay] {
@@ -313,6 +314,24 @@ final class HostSession {
         let currentEncoder = encoder
         stateLock.unlock()
         guard active, currentSender() != nil, let currentEncoder else { return }
+
+        // One frame in the encoder at a time. The software encoder manages
+        // roughly twenty frames a second at 1080p whatever preset it is given,
+        // so feeding it sixty through a queue only builds a backlog: the
+        // picture falls further behind and the cores spend their time on
+        // frames nobody will see. A frame arriving while one is in flight is
+        // dropped, which keeps latency flat.
+        stateLock.lock()
+        if encodeBusy {
+            framesSkipped += 1
+            stateLock.unlock()
+            return
+        }
+        encodeBusy = true
+        stateLock.unlock()
+        defer {
+            stateLock.lock(); encodeBusy = false; stateLock.unlock()
+        }
 
         let nowMicros = DispatchTime.now().uptimeNanoseconds / 1000
         let interval = UInt64(1_000_000 / max(1, currentSettings.frameRate))

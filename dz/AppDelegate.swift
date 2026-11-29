@@ -38,8 +38,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         popover.behavior = .transient
         popover.animates = true
         popover.contentSize = NSSize(width: 380, height: 360)
+        // The controller animates; the popover is told each frame's height so
+        // it follows the same curve rather than imposing one of its own.
         popVC.onHeight = { [weak self] h in
-            self?.animatePopoverHeight(to: h)
+            self?.popover.contentSize = NSSize(width: 380, height: h)
         }
 
         // Permissions are prompted from the popover's grant button, never on launch.
@@ -71,31 +73,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     // MARK: - session control
-
-    private var heightAnimation: Timer?
-
-    /// Steps the popover between two heights.
-    ///
-    /// contentSize is the only thing that decides how tall a popover is, so it
-    /// is the only thing animated. The page has already been laid out at its
-    /// final height and is anchored to the top, so the window reveals it rather
-    /// than the content moving.
-    private func animatePopoverHeight(to height: CGFloat) {
-        let from = popover.contentSize.height
-        guard abs(from - height) > 0.5 else { return }
-        heightAnimation?.invalidate()
-        let steps = 10
-        var step = 0
-        heightAnimation = Timer.scheduledTimer(withTimeInterval: 1.0 / 60.0, repeats: true) { [weak self] timer in
-            guard let self else { timer.invalidate(); return }
-            step += 1
-            let t = min(1.0, Double(step) / Double(steps))
-            let eased = 1 - pow(1 - t, 3)
-            let current = from + (height - from) * CGFloat(eased)
-            self.popover.contentSize = NSSize(width: 380, height: current)
-            if step >= steps { timer.invalidate() }
-        }
-    }
 
     private func showSessionMenu() {
         let menu = NSMenu()

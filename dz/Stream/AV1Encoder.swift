@@ -78,6 +78,7 @@ final class AV1Encoder {
         // VBR and resets it to zero for low delay, telling you to use the input
         // picture type instead, which is what requestKeyframe does.
 
+        NSLog("dz: encoder preset %d gop %d", cfg.enc_mode, cfg.intra_period_length)
         let set = svt_av1_enc_set_parameter(handle, &cfg)
         guard set == EB_ErrorNone else { throw EncodeError.setup("set_parameter(\(set.rawValue))") }
         let started = svt_av1_enc_init(handle)
@@ -114,6 +115,7 @@ final class AV1Encoder {
         inFlight.append(UnsafeMutableRawPointer(hdr))
         inFlight.append(UnsafeMutableRawPointer(planes))
 
+        let copyStart = DispatchTime.now().uptimeNanoseconds
         let base = packed.assumingMemoryBound(to: UInt8.self)
         base.update(from: luma.assumingMemoryBound(to: UInt8.self), count: yStride * h)
         let cbBase = base + yStride * h
@@ -128,6 +130,7 @@ final class AV1Encoder {
         planes.pointee.cb_stride = UInt32(cbStride)
         planes.pointee.cr_stride = UInt32(crStride)
 
+        copyNanos &+= DispatchTime.now().uptimeNanoseconds - copyStart
         hdr.pointee.size = UInt32(MemoryLayout<EbBufferHeaderType>.size)
         hdr.pointee.p_buffer = UnsafeMutableRawPointer(planes).assumingMemoryBound(to: UInt8.self)
         hdr.pointee.n_filled_len = UInt32(total)
@@ -137,13 +140,17 @@ final class AV1Encoder {
         hdr.pointee.pts = pts
         pts += 1
 
+        let sendStart = DispatchTime.now().uptimeNanoseconds
         let sent = svt_av1_enc_send_picture(component, hdr)
+        sendNanos &+= DispatchTime.now().uptimeNanoseconds - sendStart
         guard sent == EB_ErrorNone else { throw EncodeError.send(sent.rawValue) }
         // In low delay the encoder takes one picture and gives one packet back
         // inside this call, so the input is finished with by the time we return.
         // Holding it any longer is what turns a 4 MB frame at 75 fps into
         // hundreds of megabytes a second of retained memory.
+        let getStart = DispatchTime.now().uptimeNanoseconds
         let packet = try nextPacket(component, flushing: false)
+        getNanos &+= DispatchTime.now().uptimeNanoseconds - getStart
         releaseInFlight()
         return packet.map { [$0] } ?? []
     }
@@ -208,6 +215,10 @@ final class AV1Encoder {
     /// Whether the packet last handed out was a keyframe, so it can be proved
     /// that a requested one was actually produced.
     private(set) var lastPacketWasKeyframe = false
+    /// Where the time goes, for the benchmark to report.
+    private(set) var copyNanos: UInt64 = 0
+    private(set) var sendNanos: UInt64 = 0
+    private(set) var getNanos: UInt64 = 0
 
     func requestKeyframe() {
         keyframeRequested = true
