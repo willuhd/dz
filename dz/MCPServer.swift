@@ -191,16 +191,24 @@ final class MCPServer: NSObject {
     private var leaseQueues: [String: DispatchQueue] = [:]
     private let controlTools: Set<String> = ["list_apps", "windows", "acquire", "release",
                                              "foreground_status", "terminal", "files"]
-    private let inputTools: Set<String> = ["click", "type", "key", "scroll", "drag", "hover"]
+    // "move" posts a real mouseMoved event and warps the cursor when the lease
+    // is foreground, so it is input like the rest of them.
+    private let inputTools: Set<String> = ["click", "type", "key", "scroll", "drag", "hover", "move"]
     let connGate = DispatchSemaphore(value: 8)
     var onStateChange: (() -> Void)?
     private let iconLock = NSLock()
     private var iconCache: [Int32: (String, Date)] = [:]
 
+    /// Queues are made for leases that exist. An unknown id used to create one
+    /// and nothing ever removed it, so a caller could leak a queue per made-up
+    /// identifier.
+    private let unleasedQueue = DispatchQueue(label: "dz.lease.unleased", qos: .userInitiated)
+
     private func queueForLease(_ id: String) -> DispatchQueue {
         let key = id.lowercased()
         leaseQueueLock.lock(); defer { leaseQueueLock.unlock() }
         if let q = leaseQueues[key] { return q }
+        guard SessionStore.shared.find(id: id) != nil else { return unleasedQueue }
         let q = DispatchQueue(label: "dz.lease.\(key)", qos: .userInitiated)
         leaseQueues[key] = q
         return q
@@ -260,6 +268,30 @@ final class MCPServer: NSObject {
     /// at this Mac's own tailnet address: accepting any Host header would let a
     /// page on the internet reach a shared endpoint through DNS rebinding, and
     /// refusing every name but loopback would make sharing useless.
+    /// Compares two secrets without leaking where they differ.
+    static func constantTimeEquals(_ a: String, _ b: String) -> Bool {
+        let x = Array(a.utf8), y = Array(b.utf8)
+        guard x.count == y.count else { return false }
+        var diff: UInt8 = 0
+        for i in 0..<x.count { diff |= x[i] ^ y[i] }
+        return diff == 0
+    }
+
+    /// Whether a connection came from this machine.
+    ///
+    /// Taken from the socket, not the Host header: the header is written by the
+    /// client, so trusting it would let anything on the network claim to be
+    /// loopback and skip authentication.
+    static func peerIsLoopback(_ fd: Int32) -> Bool {
+        var addr = sockaddr_in()
+        var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let ok = withUnsafeMutablePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { getpeername(fd, $0, &len) }
+        }
+        guard ok == 0, addr.sin_family == sa_family_t(AF_INET) else { return false }
+        return UInt32(bigEndian: addr.sin_addr.s_addr) >> 24 == 127
+    }
+
     static func allowedHost(_ host: String?, port: UInt16) -> Bool {
         guard let host = host?.lowercased(), !host.isEmpty else { return true }
         if host == "127.0.0.1:\(port)" || host == "localhost:\(port)" { return true }
@@ -270,15 +302,15 @@ final class MCPServer: NSObject {
         let short = ProcessInfo.processInfo.hostName.lowercased()
         for candidate in [name, short] {
             guard let candidate, !candidate.isEmpty else { continue }
-            if host == "\(candidate):\(port)" || host == "\(candidate).tail-scale.ts.net:\(port)" { return true }
+            if host == "\(candidate):\(port)" || host == "\(candidate).local:\(port)" { return true }
         }
-        return host.hasSuffix(".ts.net:\(port)")
+        return false
     }
     static func allowedOrigin(_ origin: String?, port: UInt16) -> Bool {
         guard let origin = origin?.lowercased(), !origin.isEmpty else { return true }
         if origin == "http://127.0.0.1:\(port)" || origin == "http://localhost:\(port)" { return true }
         guard bindAll else { return false }
-        return origin.hasSuffix(".ts.net:\(port)") || origin.hasSuffix(":\(port)")
+        return false
     }
 
     private static func makeListener(port: UInt16) -> Int32? {
@@ -502,13 +534,16 @@ final class MCPServer: NSObject {
         let pathOnly = String(req.path.split(separator: "?")[0])
         let host = req.headers["host"]
         let origin = req.headers["origin"]
-        // A shared endpoint answers only to the bearer token. Tailscale
-        // authenticates devices, not people, so a stolen device would
-        // otherwise drive this Mac.
-        if Self.bindAll, pathOnly == "/mcp" {
-            let presented = req.headers["authorization"] ?? ""
-            let expected = "Bearer " + Self.remoteToken
-            if presented != expected {
+        // Anything from another machine must present the bearer token, on every
+        // route and not only the tool endpoint. Tailscale authenticates devices,
+        // not people, so one compromised device could otherwise read the token
+        // from the unauthenticated state endpoint and then drive this Mac.
+        // Requests from this machine are trusted: that is the menubar panel and
+        // whoever is at the keyboard.
+        let trusted = Self.peerIsLoopback(fd)
+        if !trusted {
+            let presented = (req.headers["authorization"] ?? "").replacingOccurrences(of: "Bearer ", with: "")
+            guard !presented.isEmpty, Self.constantTimeEquals(presented, Self.remoteToken) else {
                 send(fd, status: "401 Unauthorized", body: Data("{\"error\":\"bearer token required\"}".utf8), extraHeaders: [:])
                 return
             }
@@ -582,9 +617,16 @@ final class MCPServer: NSObject {
                                           "foreground": ForegroundCoordinator.shared.status(),
                                           "share": shareSnapshot,
                                           "inputTap": InputTapStatus.shared.json,
-                                          "remote": ["expose": MCPServer.expose,
-                                                     "token": MCPServer.remoteToken,
-                                                     "address": MCPServer.sharedAddress() ?? ""]]
+                                          // The token is the only gate on this
+                                          // machine, so it is handed to the local
+                                          // panel and never to a caller that had
+                                          // to authenticate to get this far.
+                                          "remote": trusted
+                                              ? ["expose": MCPServer.expose,
+                                                 "token": MCPServer.remoteToken,
+                                                 "address": MCPServer.sharedAddress() ?? ""]
+                                              : ["expose": MCPServer.expose,
+                                                 "address": MCPServer.sharedAddress() ?? ""]]
             send(fd, status: "200 OK", body: jsonData(payload), extraHeaders: ["Cache-Control": "no-store"])
             return
         }
@@ -688,8 +730,12 @@ final class MCPServer: NSObject {
                 }
                 switch action {
                 case "host":
-                    SessionController.shared.startHosting(settings: profile,
-                                                          displayID: CGDirectDisplayID(displayValue ?? Int(CGMainDisplayID())))
+                    // CGDirectDisplayID is a UInt32; a negative or oversized
+                    // id from the API used to trap instead of being rejected.
+                    let requested = displayValue ?? Int(CGMainDisplayID())
+                    let displayID = (requested >= 0 && requested <= Int(UInt32.max))
+                        ? CGDirectDisplayID(requested) : CGMainDisplayID()
+                    SessionController.shared.startHosting(settings: profile, displayID: displayID)
                 case "client":
                     let target = saved?.address ?? address
                     if !target.isEmpty {

@@ -4,13 +4,21 @@
 //
 //  Remote file access for the other Mac's agents.
 //
-//  Everything is relative to one shared folder and nothing may escape it: a
-//  path is resolved, then checked against the root, so ".." cannot walk out.
-//  That check is the whole security model of this file and it is deliberately
-//  the first thing each operation does.
+//  Everything is relative to one shared folder and nothing may escape it. The
+//  containment check alone is not enough: a lexical path comparison is blind to
+//  symlinks, so a link inside the folder pointing at "/" would pass the check
+//  and then read or delete anything the user can. Every path is therefore
+//  resolved through the filesystem before it is compared, the resolved path is
+//  what gets opened, and the last component is opened with O_NOFOLLOW so a link
+//  cannot be swapped in between the check and the use.
+//
+//  Reads also refuse anything that is not a regular file. A FIFO passes a size
+//  check as zero bytes and then blocks forever, which used to wedge the queue
+//  every other tool call shares.
 //
 
 import Foundation
+import Darwin
 
 enum Files {
     struct Entry {
@@ -25,6 +33,8 @@ enum Files {
         case escaped(String)
         case missing(String)
         case tooLarge(Int)
+        case notRegular(String)
+        case io(String)
 
         var description: String {
             switch self {
@@ -32,25 +42,36 @@ enum Files {
             case .escaped(let p): return "path escapes the shared folder: " + p
             case .missing(let p): return "no such file: " + p
             case .tooLarge(let n): return "file is larger than the transfer limit: " + String(n) + " bytes"
+            case .notRegular(let p): return "not a regular file: " + p
+            case .io(let m): return m
             }
         }
     }
 
     static let maxReadBytes = 32 * 1024 * 1024
 
+    /// The shared folder with every symlink in its own path resolved, so the
+    /// containment check compares real locations rather than spellings.
     static var root: URL? {
         guard let folder = MCPServer.shareFolder, !folder.isEmpty else { return nil }
-        return URL(fileURLWithPath: (folder as NSString).expandingTildeInPath).standardizedFileURL
+        let expanded = (folder as NSString).expandingTildeInPath
+        return URL(fileURLWithPath: expanded).resolvingSymlinksInPath().standardizedFileURL
     }
 
+    /// Resolves a caller's path to a real location inside the shared folder.
+    ///
+    /// Existing components are resolved through the filesystem, so a symlink
+    /// that leaves the folder is caught here rather than after the open.
     static func resolve(_ relative: String) throws -> URL {
         guard let root else { throw Failure.noRoot }
         let trimmed = relative.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        let candidate = root.appendingPathComponent(trimmed).standardizedFileURL
-        guard candidate.path == root.path || candidate.path.hasPrefix(root.path + "/") else {
+        guard !trimmed.isEmpty else { return root }
+        let candidate = root.appendingPathComponent(trimmed)
+        let real = candidate.resolvingSymlinksInPath().standardizedFileURL
+        guard real.path == root.path || real.path.hasPrefix(root.path + "/") else {
             throw Failure.escaped(relative)
         }
-        return candidate
+        return real
     }
 
     /// Paths are reported relative to the root so a caller never has to know
@@ -62,32 +83,71 @@ enum Files {
         return path.isEmpty ? "/" : path
     }
 
+    private static func entry(for url: URL) -> Entry {
+        let attributes = (try? FileManager.default.attributesOfItem(atPath: url.path)) ?? [:]
+        var isDirectory: ObjCBool = false
+        _ = FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory)
+        return Entry(path: display(url),
+                     directory: isDirectory.boolValue,
+                     bytes: (attributes[.size] as? NSNumber)?.intValue ?? 0,
+                     modified: attributes[.modificationDate] as? Date ?? Date())
+    }
+
     static func list(_ relative: String) throws -> [Entry] {
         let target = try resolve(relative)
-        let fm = FileManager.default
         var isDirectory: ObjCBool = false
-        guard fm.fileExists(atPath: target.path, isDirectory: &isDirectory) else {
-            throw Failure.missing(relative)
+        guard FileManager.default.fileExists(atPath: target.path, isDirectory: &isDirectory),
+              isDirectory.boolValue else { throw Failure.missing(relative) }
+        let children = (try? FileManager.default.contentsOfDirectory(at: target, includingPropertiesForKeys: nil)) ?? []
+        return children.sorted { $0.lastPathComponent < $1.lastPathComponent }.map { entry(for: $0) }
+    }
+
+    /// Opens a resolved path as a regular file, refusing symlinks and anything
+    /// that is not a normal file.
+    private static func openRegular(_ url: URL, flags: Int32, mode: mode_t = 0) throws -> Int32 {
+        let fd = open(url.path, flags | O_NOFOLLOW, mode)
+        guard fd >= 0 else {
+            if errno == ELOOP { throw Failure.escaped(url.lastPathComponent) }
+            if errno == ENOENT { throw Failure.missing(url.lastPathComponent) }
+            throw Failure.io("could not open " + url.path + ": " + String(cString: strerror(errno)))
         }
-        guard isDirectory.boolValue else { throw Failure.missing(relative) }
-        let children = (try? fm.contentsOfDirectory(at: target, includingPropertiesForKeys: nil)) ?? []
-        return children.sorted { $0.lastPathComponent < $1.lastPathComponent }.map { child in
-            let attributes = (try? fm.attributesOfItem(atPath: child.path)) ?? [:]
-            var childDirectory: ObjCBool = false
-            _ = fm.fileExists(atPath: child.path, isDirectory: &childDirectory)
-            return Entry(path: display(child),
-                         directory: childDirectory.boolValue,
-                         bytes: (attributes[.size] as? NSNumber)?.intValue ?? 0,
-                         modified: attributes[.modificationDate] as? Date ?? Date())
+        var info = Darwin.stat()
+        guard fstat(fd, &info) == 0 else {
+            close(fd)
+            throw Failure.io("could not stat " + url.path)
         }
+        guard (info.st_mode & S_IFMT) == S_IFREG else {
+            close(fd)
+            throw Failure.notRegular(url.lastPathComponent)
+        }
+        return fd
     }
 
     static func read(_ relative: String) throws -> Data {
         let target = try resolve(relative)
-        let attributes = (try? FileManager.default.attributesOfItem(atPath: target.path)) ?? [:]
-        let size = (attributes[.size] as? NSNumber)?.intValue ?? 0
+        let fd = try openRegular(target, flags: O_RDONLY)
+        defer { close(fd) }
+
+        var info = Darwin.stat()
+        guard fstat(fd, &info) == 0 else { throw Failure.io("could not stat " + target.path) }
+        let size = Int(info.st_size)
         guard size <= maxReadBytes else { throw Failure.tooLarge(size) }
-        guard let data = try? Data(contentsOf: target) else { throw Failure.missing(relative) }
+
+        var data = Data()
+        data.reserveCapacity(size)
+        var chunk = [UInt8](repeating: 0, count: 256 * 1024)
+        while true {
+            let n = chunk.withUnsafeMutableBytes { Darwin.read(fd, $0.baseAddress, $0.count) }
+            if n > 0 {
+                data.append(contentsOf: chunk[0..<n])
+                // The file may have grown since it was measured.
+                if data.count > maxReadBytes { throw Failure.tooLarge(data.count) }
+                continue
+            }
+            if n == 0 { break }
+            if errno == EINTR { continue }
+            throw Failure.io("read failed: " + String(cString: strerror(errno)))
+        }
         return data
     }
 
@@ -95,7 +155,29 @@ enum Files {
         let target = try resolve(relative)
         try FileManager.default.createDirectory(at: target.deletingLastPathComponent(),
                                                 withIntermediateDirectories: true)
-        try data.write(to: target)
+        // Written beside the target and renamed, so a reader never sees half a
+        // file and a failure cannot truncate one that was already there.
+        let temporary = target.deletingLastPathComponent()
+            .appendingPathComponent("." + target.lastPathComponent + ".dz-tmp-" + String(getpid()))
+        unlink(temporary.path)
+        let fd = try openRegular(temporary, flags: O_WRONLY | O_CREAT | O_EXCL, mode: 0o644)
+        var written = 0
+        let bytes = [UInt8](data)
+        while written < bytes.count {
+            let n = bytes.withUnsafeBytes { buffer in
+                Darwin.write(fd, buffer.baseAddress!.advanced(by: written), bytes.count - written)
+            }
+            if n > 0 { written += n; continue }
+            if n < 0 && errno == EINTR { continue }
+            close(fd)
+            unlink(temporary.path)
+            throw Failure.io("write failed: " + String(cString: strerror(errno)))
+        }
+        close(fd)
+        guard rename(temporary.path, target.path) == 0 else {
+            unlink(temporary.path)
+            throw Failure.io("could not replace " + target.path)
+        }
     }
 
     static func makeDirectory(_ relative: String) throws {
@@ -105,18 +187,13 @@ enum Files {
     static func remove(_ relative: String) throws {
         let target = try resolve(relative)
         guard FileManager.default.fileExists(atPath: target.path) else { throw Failure.missing(relative) }
-        try FileManager.default.removeItem(at: target)
+        do { try FileManager.default.removeItem(at: target) }
+        catch { throw Failure.io(String(describing: error)) }
     }
 
     static func stat(_ relative: String) throws -> Entry {
         let target = try resolve(relative)
-        var isDirectory: ObjCBool = false
-        guard FileManager.default.fileExists(atPath: target.path, isDirectory: &isDirectory) else {
-            throw Failure.missing(relative)
-        }
-        let attributes = (try? FileManager.default.attributesOfItem(atPath: target.path)) ?? [:]
-        return Entry(path: display(target), directory: isDirectory.boolValue,
-                     bytes: (attributes[.size] as? NSNumber)?.intValue ?? 0,
-                     modified: attributes[.modificationDate] as? Date ?? Date())
+        guard FileManager.default.fileExists(atPath: target.path) else { throw Failure.missing(relative) }
+        return entry(for: target)
     }
 }
