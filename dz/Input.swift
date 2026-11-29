@@ -5,13 +5,6 @@ import Darwin
 /// ASCII "DZ01". Written into every synthetic event so dz's own human input
 /// monitor can tell agent input from the user's.
 let dzSyntheticEventTag: Int64 = 0x445A3031
-/// Every synthetic event is created from the hardware state.
-///
-/// Events built from a null source are not treated as real input by the window
-/// server when they are posted to another process: they are delivered and then
-/// ignored, which looks like a click that reports success and changes nothing.
-/// The streaming path learned this first; the MCP path was still using null.
-let dzEventSource = CGEventSource(stateID: .hidSystemState)
 func tagSynthetic(_ e: CGEvent) {
     e.setIntegerValueField(.eventSourceUserData, value: dzSyntheticEventTag)
 }

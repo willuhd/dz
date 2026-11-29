@@ -693,10 +693,6 @@ final class DzEngine {
         }
         let foreground = s.scope == .foreground
         let bg = !foreground
-        // Point this process's input at the window being clicked. Without it
-        // the events arrive but a window that is not the input window may drop
-        // them, which is a click that reports success and changes nothing.
-        if bg { _ = Sky.shared.focusWindow(pid: s.pid, wid: target.wid) }
         let dbl = params["double"] as? Bool ?? false
         let right = params["right"] as? Bool ?? false
         let local = CGPoint(x: mapped.screen.x - target.bounds.minX, y: mapped.screen.y - target.bounds.minY)
@@ -708,9 +704,9 @@ final class DzEngine {
                 right ? (.rightMouseDown, .rightMouseUp, .right) : (.leftMouseDown, .leftMouseUp, .left)
             let clicks = dbl ? 2 : 1
             for i in 0..<clicks {
-                guard let down = CGEvent(mouseEventSource: dzEventSource, mouseType: downType,
+                guard let down = CGEvent(mouseEventSource: nil, mouseType: downType,
                                          mouseCursorPosition: mapped.screen, mouseButton: button),
-                      let up = CGEvent(mouseEventSource: dzEventSource, mouseType: upType,
+                      let up = CGEvent(mouseEventSource: nil, mouseType: upType,
                                        mouseCursorPosition: mapped.screen, mouseButton: button) else { continue }
                 tagSynthetic(down); tagSynthetic(up)
                 if bg {
@@ -759,10 +755,6 @@ final class DzEngine {
         case .failure(let f): return f.result
         }
         if let f = foregroundObservationFailure(s) { return f }
-        if s.scope != .foreground,
-           case .success(let target) = resolveTarget(s, params, allowScreen: false) {
-            _ = Sky.shared.focusWindow(pid: s.pid, wid: target.wid)
-        }
         guard let code = pUInt16(params, "code") else { return errorResult("BAD_ARGS", "pass a valid key code 0...65535") }
         let foreground = s.scope == .foreground
         let bg = !foreground
@@ -810,7 +802,7 @@ final class DzEngine {
         let bg = !foreground
         let local = CGPoint(x: mapped.screen.x - target.bounds.minX, y: mapped.screen.y - target.bounds.minY)
         let work = {
-            guard let e = CGEvent(scrollWheelEvent2Source: dzEventSource, units: .pixel, wheelCount: 2,
+            guard let e = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2,
                                   wheel1: dy, wheel2: dx, wheel3: 0) else { return }
             tagSynthetic(e)
             e.location = mapped.screen
@@ -876,7 +868,7 @@ final class DzEngine {
         let group = Int64(Date().timeIntervalSince1970 * 1000) % 100000
 
         func event(_ type: CGEventType, _ p: CGPoint) -> CGEvent? {
-            guard let e = CGEvent(mouseEventSource: dzEventSource, mouseType: type, mouseCursorPosition: p, mouseButton: .left) else { return nil }
+            guard let e = CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: p, mouseButton: .left) else { return nil }
             tagSynthetic(e)
             if bg {
                 let local = CGPoint(x: p.x - target.bounds.minX, y: p.y - target.bounds.minY)
