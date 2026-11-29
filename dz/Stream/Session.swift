@@ -38,7 +38,7 @@ final class HostSession {
     private var sender: VideoSender?
     private let senderLock = NSLock()
     private var control: ControlChannel?
-    private let audioPipe = try? AudioPipe()
+    private var audioPipe: AudioPipe?
     private let audioQueue = DispatchQueue(label: "dz.audio", qos: .userInteractive)
 
     private let clipboard = ClipboardSync()
@@ -236,6 +236,7 @@ final class HostSession {
         source = nil
         encoder = nil
 
+        audioPipe = try? AudioPipe(bitrate: accepted.audioKbps * 1000)
         let nextEncoder = try AV1Encoder(settings: accepted)
         let nextSource = ScreenSource(settings: accepted, displayID: displayID)
         encoder = nextEncoder
@@ -359,6 +360,8 @@ final class ClientSession {
     private let loopFinished = DispatchSemaphore(value: 0)
     private var loopRunning = false
     private var lastKeyframeRequest = Date.distantPast
+    /// When a whole frame last came out, used to notice a stall.
+    private var lastFrameAt = Date()
     private var latencySum: Double = 0
     private var latencyCount = 0
     private(set) var latencyPeak: Double = 0
@@ -513,7 +516,14 @@ final class ClientSession {
                     latencyCount = 0
                 }
             }
+            let stalled = Date().timeIntervalSince(self.lastFrameAt) > 0.25
+            if stalled { self.lastFrameAt = Date() }
             stateLock.unlock()
+            // Packets are arriving but nothing has come out whole, so fragments
+            // are being lost rather than the link being down. Waiting for a
+            // periodic keyframe would spend seconds showing nothing while the
+            // bandwidth is there.
+            if stalled { _ = control.sendRequestKeyframe() }
             decodeInOrder(assembler.ingest(packet))
             while let ready = assembler.pull() { decodeInOrder(ready) }
         }

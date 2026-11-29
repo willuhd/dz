@@ -23,8 +23,8 @@
 
 // opus_encoder_ctl is variadic, which Swift cannot call, so the few settings
 // this app needs are applied here.
-static inline void dz_opus_tune(OpusEncoder *enc) {
-    opus_encoder_ctl(enc, OPUS_SET_BITRATE(96000));
+static inline void dz_opus_tune(OpusEncoder *enc, opus_int32 bitrate) {
+    opus_encoder_ctl(enc, OPUS_SET_BITRATE(bitrate));
     opus_encoder_ctl(enc, OPUS_SET_INBAND_FEC(1));
     opus_encoder_ctl(enc, OPUS_SET_PACKET_LOSS_PERC(10));
     opus_encoder_ctl(enc, OPUS_SET_SIGNAL(OPUS_SIGNAL_MUSIC));

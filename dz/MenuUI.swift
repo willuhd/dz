@@ -95,6 +95,15 @@ final class PopoverVC: NSViewController, WKNavigationDelegate, WKScriptMessageHa
         webView.layer?.borderWidth = 0
         webView.layer?.shadowOpacity = 0
         webView.translatesAutoresizingMaskIntoConstraints = false
+        // While the window is shorter than the page, the web view must not
+        // scroll or rubber-band itself into view; that is the quick jitter
+        // during a height change.
+        if let scroll = webView.enclosingScrollView {
+            scroll.hasVerticalScroller = false
+            scroll.hasHorizontalScroller = false
+            scroll.verticalScrollElasticity = .none
+            scroll.horizontalScrollElasticity = .none
+        }
         fx.addSubview(webView)
         heightConstraint = fx.heightAnchor.constraint(equalToConstant: 360)
         webHeight = webView.heightAnchor.constraint(equalToConstant: 360)

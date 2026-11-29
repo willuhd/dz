@@ -37,6 +37,8 @@ struct StreamSettings: Codable, Equatable {
     /// Frames the client may buffer before it starts dropping. Higher absorbs
     /// jitter at the cost of input latency.
     var jitterFrames: Int = 3
+    /// Opus bitrate in kilobits per second. Independent of the video budget.
+    var audioKbps: Int = 96
 
     /// Encoder needs low delay prediction for CBR; random access is refused.
     var lowDelay: Bool { true }
@@ -51,6 +53,7 @@ struct StreamSettings: Codable, Equatable {
         s.preset = max(0, min(preset, 13))
         s.fecOverhead = max(0, min(fecOverhead, 1))
         s.jitterFrames = max(1, min(jitterFrames, 30))
+        s.audioKbps = max(32, min(audioKbps, 512))
         // AV1 encodes 4:2:0, so both axes must be even.
         s.width -= s.width % 2
         s.height -= s.height % 2

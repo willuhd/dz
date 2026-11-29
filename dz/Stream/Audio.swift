@@ -46,14 +46,14 @@ final class OpusEncoder {
     private let capacity = 4_000
     private var buffer: [UInt8]
 
-    init() throws {
+    init(bitrate: Int = AudioSettings.bitrate) throws {
         var error: Int32 = 0
         // Restricted low delay is the mode meant for this: no lookahead, which
         // is the whole point of an audio path that sits next to a video one.
         encoder = opus_encoder_create(AudioSettings.sampleRate, AudioSettings.channels,
                                       OPUS_APPLICATION_RESTRICTED_LOWDELAY, &error)
         guard error == OPUS_OK, let created = encoder else { throw AudioError.encoder(error) }
-        dz_opus_tune(created)
+        dz_opus_tune(created, Int32(bitrate))
         buffer = [UInt8](repeating: 0, count: capacity)
     }
 
@@ -76,7 +76,7 @@ final class OpusDecoder {
     private var decoder: OpaquePointer?
     private var samples: [Int16]
 
-    init() throws {
+    init(bitrate: Int = AudioSettings.bitrate) throws {
         var error: Int32 = 0
         decoder = opus_decoder_create(AudioSettings.sampleRate, AudioSettings.channels, &error)
         guard error == OPUS_OK, decoder != nil else { throw AudioError.decoder(error) }
@@ -105,7 +105,7 @@ final class AudioPipe {
     private var pending: [Int16] = []
     private let frameSamples = Int(AudioSettings.frameSamples)
 
-    init() throws { encoder = try OpusEncoder() }
+    init(bitrate: Int) throws { encoder = try OpusEncoder(bitrate: bitrate) }
 
     /// Returns one packet for every complete 20 ms frame that is now available.
     func push(_ samples: [Int16]) -> [Data] {

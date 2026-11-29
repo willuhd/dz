@@ -436,6 +436,9 @@ function renderSettings(s){
   const fps = stream.frameRate || 60;
   P.append(slider('Frame rate', 5, 60, 1, 'frameRate', fps, 240, ()=>{}));
 
+  const audio = stream.audioKbps || 96;
+  P.append(slider('Audio bitrate', 96, 448, 16, 'audioKbps', audio, 512, ()=>{}));
+
   let presetValue = stream.preset ?? 10;
   let rcValue = stream.rateControl || 'cbr';
   let fecValue = Math.round((stream.fecOverhead ?? 0.2) * 100);
@@ -496,6 +499,7 @@ function renderSettings(s){
       preset: extra.preset ? extra.preset() : presetValue,
       rateControl: rcValue,
       fecOverhead: (extra.parity ? extra.parity() : fecValue) / 100,
+      audioKbps: Number(draft.settings.audioKbps !== undefined ? draft.settings.audioKbps : audio),
       jitterFrames: extra.jitter ? extra.jitter() : jitterValue
     };
     const r = await postJSON('/api/settings', patch);
