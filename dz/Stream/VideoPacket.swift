@@ -147,7 +147,10 @@ final class FrameAssembler {
         var first: UInt64
     }
     private var pending: [UInt32: Entry] = [:]
-    private var recentlyCompleted: [UInt32] = []
+    /// Completed frame indexes, so a late fragment is recognised in
+    /// constant time instead of scanning a list for every datagram.
+    private var recentlyCompleted = Set<UInt32>()
+    private var completionOrder: [UInt32] = []
 
     /// Frames are released strictly in order.
     ///
@@ -278,8 +281,12 @@ final class FrameAssembler {
     }
 
     private func mark(_ index: UInt32) {
-        recentlyCompleted.append(index)
-        if recentlyCompleted.count > 64 { recentlyCompleted.removeFirst() }
+        if recentlyCompleted.insert(index).inserted {
+            completionOrder.append(index)
+        }
+        while completionOrder.count > 64 {
+            recentlyCompleted.remove(completionOrder.removeFirst())
+        }
     }
 
     /// Forgets everything and accepts the next frame seen as the start.
@@ -291,6 +298,7 @@ final class FrameAssembler {
         ready.removeAll()
         readySince.removeAll()
         recentlyCompleted.removeAll()
+        completionOrder.removeAll()
         nextExpected = 0
         gapSince = nil
     }

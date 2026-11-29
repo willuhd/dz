@@ -45,6 +45,23 @@ enum GF256 {
         return exp[Int(log[Int(a)]) + Int(log[Int(b)])]
     }
 
+    /// Products of one coefficient with every byte value.
+    ///
+    /// Encoding and recovery multiply the same coefficient across a whole block,
+    /// so building the row once turns two table lookups and a branch per byte
+    /// into one lookup.
+    static func rowTable(_ coefficient: UInt8) -> [UInt8] {
+        if coefficient == 0 { return [UInt8](repeating: 0, count: 256) }
+        if coefficient == 1 { return (0..<256).map { UInt8($0) } }
+        let base = Int(log[Int(coefficient)])
+        var table = [UInt8](repeating: 0, count: 256)
+        table[0] = 0
+        for value in 1..<256 {
+            table[value] = exp[base + Int(log[value])]
+        }
+        return table
+    }
+
     static func pow(_ a: UInt8, _ n: Int) -> UInt8 {
         if n == 0 { return 1 }
         if a == 0 { return 0 }
@@ -105,7 +122,8 @@ struct FEC {
                 let coefficient = GF256.pow(x, i)
                 if coefficient == 0 { continue }
                 let row = rows[i]
-                for b in 0..<length { acc[b] ^= GF256.mul(coefficient, row[b]) }
+                let table = GF256.rowTable(coefficient)
+                for b in 0..<length { acc[b] ^= table[Int(row[b])] }
             }
             out.append(Data(acc))
         }
@@ -150,7 +168,8 @@ struct FEC {
                 let coefficient = GF256.pow(x, i)
                 if coefficient == 0 { continue }
                 let known = pad(received[i]!, to: length)
-                for b in 0..<length { line[b] ^= GF256.mul(coefficient, known[b]) }
+                let table = GF256.rowTable(coefficient)
+                for b in 0..<length { line[b] ^= table[Int(known[b])] }
             }
             rhs[row] = line
         }
@@ -165,7 +184,8 @@ struct FEC {
                 let coefficient = inverse[col][row]
                 if coefficient == 0 { continue }
                 let line = rhs[row]
-                for b in 0..<length { block[b] ^= GF256.mul(coefficient, line[b]) }
+                let table = GF256.rowTable(coefficient)
+                for b in 0..<length { block[b] ^= table[Int(line[b])] }
             }
             out[index] = Data(block)
         }

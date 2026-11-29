@@ -154,19 +154,22 @@ func renderSnapshot(source: CGImage, windowBounds: CGRect, region rawRegion: CGR
         }
     }
 
+    // A one point grid draws a line and a label per point, which is thousands
+    // of draws and a multi-second stall for a picture nobody can read.
+    let gridStep = max(8, grid)
     if grid > 0 {
         let gp = CGMutablePath()
         var sx = windowBounds.minX + region.minX * windowBounds.width
         while sx <= windowBounds.minX + (region.minX + region.width) * windowBounds.width {
             let x = (sx - windowBounds.minX - region.minX * windowBounds.width) / (region.width * windowBounds.width) * CGFloat(outW)
             gp.move(to: CGPoint(x: x, y: 0)); gp.addLine(to: CGPoint(x: x, y: CGFloat(outH)))
-            sx += CGFloat(grid)
+            sx += CGFloat(gridStep)
         }
         var sy = windowBounds.minY + region.minY * windowBounds.height
         while sy <= windowBounds.minY + (region.minY + region.height) * windowBounds.height {
             let y = (sy - windowBounds.minY - region.minY * windowBounds.height) / (region.height * windowBounds.height) * CGFloat(outH)
             gp.move(to: CGPoint(x: 0, y: y)); gp.addLine(to: CGPoint(x: CGFloat(outW), y: y))
-            sy += CGFloat(grid)
+            sy += CGFloat(gridStep)
         }
         ctx.addPath(gp); ctx.setStrokeColor(CGColor(gray: 0, alpha: 0.55)); ctx.setLineWidth(2); ctx.strokePath()
         ctx.addPath(gp); ctx.setStrokeColor(CGColor(red: 1, green: 1, blue: 1, alpha: 0.85)); ctx.setLineWidth(1); ctx.strokePath()
@@ -180,13 +183,13 @@ func renderSnapshot(source: CGImage, windowBounds: CGRect, region rawRegion: CGR
         while gx <= windowBounds.minX + (region.minX + region.width) * windowBounds.width {
             let x = (gx - windowBounds.minX - region.minX * windowBounds.width) / (region.width * windowBounds.width) * CGFloat(outW)
             (label(gx, axis: 0) as NSString).draw(at: NSPoint(x: x + 3, y: CGFloat(outH) - 15), withAttributes: attrs)
-            gx += CGFloat(grid)
+            gx += CGFloat(gridStep)
         }
         var gy = windowBounds.minY + region.minY * windowBounds.height
         while gy <= windowBounds.minY + (region.minY + region.height) * windowBounds.height {
             let y = (gy - windowBounds.minY - region.minY * windowBounds.height) / (region.height * windowBounds.height) * CGFloat(outH)
             (label(gy, axis: 1) as NSString).draw(at: NSPoint(x: 3, y: CGFloat(outH) - y - 15), withAttributes: attrs)
-            gy += CGFloat(grid)
+            gy += CGFloat(gridStep)
         }
         NSGraphicsContext.restoreGraphicsState()
     }

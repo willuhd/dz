@@ -33,6 +33,29 @@ func appNameForPid(_ pid: Int32) -> String {
     }
     return "?"
 }
+/// The window list, cached for a moment.
+///
+/// Resolving one input call asks for the same list two or three times, and each
+/// enumeration walks every window on the system. The cache is short enough that
+/// a window opened between calls is still picked up.
+private let windowCacheLock = NSLock()
+private var windowCache: (at: Date, pid: Int32?, onscreen: Bool, list: [[String: Any]])?
+
+func windowListCached(pid: Int32? = nil, onscreenOnly: Bool = true) -> [[String: Any]] {
+    windowCacheLock.lock()
+    if let cached = windowCache, cached.pid == pid, cached.onscreen == onscreenOnly,
+       Date().timeIntervalSince(cached.at) < 0.25 {
+        windowCacheLock.unlock()
+        return cached.list
+    }
+    windowCacheLock.unlock()
+    let fresh = windowList(pid: pid, onscreenOnly: onscreenOnly)
+    windowCacheLock.lock()
+    windowCache = (Date(), pid, onscreenOnly, fresh)
+    windowCacheLock.unlock()
+    return fresh
+}
+
 func windowList(pid: Int32? = nil, onscreenOnly: Bool = true) -> [[String:Any]] {
     let opts: CGWindowListOption = onscreenOnly
         ? [.optionOnScreenOnly, .excludeDesktopElements]
@@ -58,7 +81,7 @@ func defaultWid(pid: Int32) -> UInt32? {
     return nil
 }
 func windowBounds(wid: UInt32) -> CGRect? {
-    for w in windowList(onscreenOnly: false) {
+    for w in windowListCached(onscreenOnly: false) {
         if (w["wid"] as? Int) == Int(wid), let b = w["bounds"] as? [String:Any],
            let x = b["X"] as? Double, let y = b["Y"] as? Double,
            let W = b["Width"] as? Double, let H = b["Height"] as? Double {
@@ -68,7 +91,7 @@ func windowBounds(wid: UInt32) -> CGRect? {
     return nil
 }
 func windowOwnerPid(wid: UInt32) -> Int32? {
-    for w in windowList(onscreenOnly: false) { if (w["wid"] as? Int) == Int(wid), let p = w["pid"] as? Int { return Int32(p) } }
+    for w in windowListCached(onscreenOnly: false) { if (w["wid"] as? Int) == Int(wid), let p = w["pid"] as? Int { return Int32(p) } }
     return nil
 }
 func windowTitle(wid: UInt32) -> String? {

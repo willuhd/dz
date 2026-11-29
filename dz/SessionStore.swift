@@ -105,17 +105,25 @@ final class SessionStore {
     }
 
     func validate(id: String) -> Result<Session, LeaseError> {
-        lock.lock(); defer { lock.unlock() }
+        lock.lock()
         guard let s = lookupLocked(id) else {
+            lock.unlock()
             return .failure(.invalidId(reason: "no active lease with this acquisitionId or token"))
         }
-        if s.scope == .foreground { return .success(s) }
+        if s.scope == .foreground { lock.unlock(); return .success(s) }
         if !pidAlive(s.pid) {
             forgetLocked(s)
+            lock.unlock()
             return .failure(.invalidId(reason: "the target app exited; acquire again"))
         }
+        lock.unlock()
+        // Asking the workspace which app owns a pid walks every running
+        // application, which is not work to do while holding the lease lock: the
+        // state endpoint and every tool call need it.
         if s.bid != "?", let now = currentBid(s.pid), now != s.bid {
+            lock.lock()
             forgetLocked(s)
+            lock.unlock()
             return .failure(.invalidId(reason: "the pid now belongs to a different app; acquire again"))
         }
         return .success(s)

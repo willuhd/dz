@@ -681,9 +681,6 @@ final class ClientSession {
                 }
             }
             stateLock.unlock()
-            // Packets are arriving but nothing has come out whole, so fragments
-            // are being lost rather than the link being down.
-            self.considerRecovery()
             decodeInOrder(assembler.ingest(packet))
             while let ready = assembler.pull() { decodeInOrder(ready) }
             // Expiry used to happen only when no packet arrived, so on a lossy
@@ -694,6 +691,10 @@ final class ClientSession {
                 lastExpireMicros = nowMicros
                 assembler.expireStale()
                 while let ready = assembler.pull() { decodeInOrder(ready) }
+                // The stall check only needs to run on this tick: doing it per
+                // packet took a lock and read the clock a thousand times a
+                // second to reach the same answer.
+                self.considerRecovery()
             }
         }
     }

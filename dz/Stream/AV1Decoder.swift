@@ -41,6 +41,9 @@ final class AV1Decoder {
     /// A packet dav1d declined to consume, retried once it has room.
     private var carry: Dav1dData?
 
+    private var pool: CVPixelBufferPool?
+    private var pooledWidth = 0
+    private var pooledHeight = 0
     private(set) var width = 0
     private(set) var height = 0
 
@@ -128,11 +131,31 @@ final class AV1Decoder {
             kCVPixelBufferIOSurfacePropertiesKey as String: [:],
             kCVPixelBufferMetalCompatibilityKey as String: true,
         ]
+        // A pool, not a new surface per frame: creating one is a kernel round
+        // trip and an allocation at sixty frames a second.
+        if pool == nil || pooledWidth != w || pooledHeight != h {
+            pool = nil
+            var created: CVPixelBufferPool?
+            let poolAttributes: [String: Any] = [
+                kCVPixelBufferPoolMinimumBufferCountKey as String: 6,
+            ]
+            if CVPixelBufferPoolCreate(kCFAllocatorDefault, poolAttributes as CFDictionary,
+                                       attributes as CFDictionary, &created) == kCVReturnSuccess {
+                pool = created
+                pooledWidth = w
+                pooledHeight = h
+            }
+        }
         var buffer: CVPixelBuffer?
-        guard CVPixelBufferCreate(kCFAllocatorDefault, w, h,
-                                  kCVPixelFormatType_420YpCbCr8Planar,
-                                  attributes as CFDictionary, &buffer) == kCVReturnSuccess,
-              let buffer else { throw DecodeError.buffer }
+        if let pool {
+            CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &buffer)
+        }
+        if buffer == nil {
+            CVPixelBufferCreate(kCFAllocatorDefault, w, h,
+                                kCVPixelFormatType_420YpCbCr8Planar,
+                                attributes as CFDictionary, &buffer)
+        }
+        guard let buffer else { throw DecodeError.buffer }
 
         CVPixelBufferLockBaseAddress(buffer, [])
         defer { CVPixelBufferUnlockBaseAddress(buffer, []) }

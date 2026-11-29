@@ -107,15 +107,25 @@ final class VideoReceiver {
 
     /// Blocks until a datagram arrives or the timeout expires. Returns nil on
     /// timeout, and on any datagram that is not a well-formed dz packet.
+    /// Reused across calls: a fresh 64 KB zeroed buffer per datagram is 64 MB a
+    /// second of pointless work at a thousand packets a second.
+    private var scratch = [UInt8](repeating: 0, count: 2_048)
+    private var appliedTimeout: TimeInterval = -1
+
     func receive(timeout: TimeInterval) -> VideoPacket? {
         guard fd >= 0 else { return nil }
-        var tv = timeval(tv_sec: Int(timeout), tv_usec: Int32((timeout - floor(timeout)) * 1_000_000))
-        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+        if timeout != appliedTimeout {
+            var tv = timeval(tv_sec: Int(timeout), tv_usec: Int32((timeout - floor(timeout)) * 1_000_000))
+            setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+            appliedTimeout = timeout
+        }
 
-        var buffer = [UInt8](repeating: 0, count: 65_536)
-        let n = recv(fd, &buffer, buffer.count, 0)
+        let n = recv(fd, &scratch, scratch.count, 0)
         guard n > 0 else { return nil }
-        return VideoPacket.decode(Data(buffer[0..<n]))
+        // The slice is copied once, here, and handed straight to the parser.
+        return scratch.withUnsafeBufferPointer { buffer in
+            VideoPacket.decode(Data(bytes: buffer.baseAddress!, count: n))
+        }
     }
 
     func close() {
