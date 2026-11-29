@@ -252,7 +252,7 @@ final class HostSession {
         // channel is already ordered.
         nextSource.onAudio = { [weak self] buffer in
             guard let self, let pipe = self.audioPipe else { return }
-            guard let samples = AudioInput.samples(from: buffer) else { return }
+            guard let samples = AudioInput.samples(from: buffer), !samples.isEmpty else { return }
             self.audioQueue.async {
                 for packet in pipe.push(samples) {
                     _ = self.control?.send(audio: packet)

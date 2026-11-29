@@ -53,6 +53,11 @@ final class PopoverVC: NSViewController, WKNavigationDelegate, WKScriptMessageHa
     /// The web view keeps its final height; the popover window reveals it, so
     /// nothing reflows while the height animates.
     private var webHeight: NSLayoutConstraint!
+    private var heightTimer: Timer?
+    private var animatingFrom: CGFloat = 0
+    private var animatingTo: CGFloat = 0
+    private var animateStep = 0
+    private let animateSteps = 12
     var onHeight: ((CGFloat) -> Void)?
     private var permDrag: AppDragView?
 
@@ -109,6 +114,28 @@ final class PopoverVC: NSViewController, WKNavigationDelegate, WKScriptMessageHa
         webView.load(URLRequest(url: url()))
     }
 
+    /// Runs the height change at the display rate, moving the container and the
+    /// popover together. Stepping only one of them is what made earlier
+    /// attempts jump or clip.
+    private func animate(to height: CGFloat) {
+        heightTimer?.invalidate()
+        animatingFrom = heightConstraint.constant
+        animatingTo = height
+        animateStep = 0
+        onHeight?(animatingFrom)
+        heightTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 60.0, repeats: true) { [weak self] timer in
+            guard let self else { timer.invalidate(); return }
+            self.animateStep += 1
+            let t = min(1.0, Double(self.animateStep) / Double(self.animateSteps))
+            // Ease out, so it settles rather than stopping dead.
+            let eased = 1 - pow(1 - t, 3)
+            let current = self.animatingFrom + (self.animatingTo - self.animatingFrom) * CGFloat(eased)
+            self.heightConstraint.constant = current
+            self.onHeight?(current)
+            if self.animateStep >= self.animateSteps { timer.invalidate() }
+        }
+    }
+
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
         if message.name == "dzHeight" {
             let raw: CGFloat
@@ -118,10 +145,11 @@ final class PopoverVC: NSViewController, WKNavigationDelegate, WKScriptMessageHa
             // The web side owns the height; this only keeps it sane.
             let h = max(150, min(720, raw))
             guard abs(h - heightConstraint.constant) > 0.5 else { return }
-            // Lay the page out at its final height first, then let the window
-            // catch up. Nothing in the page moves while the window animates.
+            // The page is laid out at the final height once and keeps it. Only
+            // the container grows, and the popover is told the same value every
+            // frame so the two never disagree about how tall the panel is.
             webHeight.constant = h
-            heightConstraint.constant = h
+            animate(to: h)
             preferredContentSize = NSSize(width: 380, height: h)
             onHeight?(h)
             return

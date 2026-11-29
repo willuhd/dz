@@ -133,10 +133,12 @@ final class AudioPlayer {
     private var started = false
 
     init() {
-        format = AVAudioFormat(commonFormat: .pcmFormatInt16,
+        // Float, not Int16: the engine's mixer is happiest with the standard
+        // format, and the conversion is a scaling multiply.
+        format = AVAudioFormat(commonFormat: .pcmFormatFloat32,
                                sampleRate: Double(AudioSettings.sampleRate),
                                channels: AVAudioChannelCount(AudioSettings.channels),
-                               interleaved: true)
+                               interleaved: false)
         guard let format else { return }
         engine.attach(player)
         engine.connect(player, to: engine.mainMixerNode, format: format)
@@ -154,12 +156,13 @@ final class AudioPlayer {
             started = true
         }
         let frames = AVAudioFrameCount(samples.count / Int(AudioSettings.channels))
-        guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frames),
-              let channel = buffer.int16ChannelData else { return }
+        guard frames > 0,
+              let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frames),
+              let channels = buffer.floatChannelData else { return }
         buffer.frameLength = frames
-        samples.withUnsafeBufferPointer { source in
-            guard let base = source.baseAddress else { return }
-            channel[0].update(from: base, count: samples.count)
+        for index in 0..<samples.count {
+            channels[index % Int(AudioSettings.channels)][index / Int(AudioSettings.channels)] =
+                Float(samples[index]) / 32768
         }
         player.scheduleBuffer(buffer, completionHandler: nil)
     }
@@ -171,20 +174,85 @@ final class AudioPlayer {
     }
 }
 
-/// Converts captured audio to the fixed format Opus wants.
+/// Reads captured audio as interleaved stereo, without guessing at formats.
+///
+/// The previous version built an AVAudioFormat from the sample buffer's
+/// description and copied into an AVAudioPCMBuffer sized from it. If the two
+/// disagreed about interleaving or sample type, the copy wrote past the buffer.
+/// This walks the audio buffer list that the sample buffer actually holds and
+/// handles the layouts capture really produces.
 enum AudioInput {
-    /// The PCM the encoder needs, from any buffer the capture layer hands over.
-    static func samples(from buffer: AVAudioPCMBuffer) -> [Int16]? {
-        guard let source = buffer.floatChannelData else { return nil }
-        let frames = Int(buffer.frameLength)
-        let channels = Int(buffer.format.channelCount)
-        guard frames > 0, channels > 0 else { return nil }
-        var out = [Int16](repeating: 0, count: frames * Int(AudioSettings.channels))
+    static func samples(from sampleBuffer: CMSampleBuffer) -> [Int16]? {
+        guard let description = CMSampleBufferGetFormatDescription(sampleBuffer),
+              let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(description)?.pointee else {
+            return nil
+        }
+        // Resampling is not attempted: capture delivers what the display does,
+        // and anything other than 48 kHz is declined rather than mangled.
+        guard Int(asbd.mSampleRate) == Int(AudioSettings.sampleRate) else { return nil }
+
+        let frames = CMSampleBufferGetNumSamples(sampleBuffer)
+        guard frames > 0 else { return nil }
+
+        var listSize = 0
+        guard CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
+            sampleBuffer,
+            bufferListSizeNeededOut: &listSize,
+            bufferListOut: nil,
+            bufferListSize: 0,
+            blockBufferAllocator: kCFAllocatorDefault,
+            blockBufferMemoryAllocator: kCFAllocatorDefault,
+            flags: 0,
+            blockBufferOut: nil) == noErr, listSize > 0 else { return nil }
+
+        let raw = UnsafeMutableRawPointer.allocate(byteCount: listSize,
+                                                   alignment: MemoryLayout<AudioBufferList>.alignment)
+        defer { raw.deallocate() }
+        let list = raw.assumingMemoryBound(to: AudioBufferList.self)
+        var block: CMBlockBuffer?
+        guard CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
+            sampleBuffer,
+            bufferListSizeNeededOut: nil,
+            bufferListOut: list,
+            bufferListSize: listSize,
+            blockBufferAllocator: kCFAllocatorDefault,
+            blockBufferMemoryAllocator: kCFAllocatorDefault,
+            flags: 0,
+            blockBufferOut: &block) == noErr else { return nil }
+
+        let buffers = UnsafeMutableAudioBufferListPointer(list)
+        let channels = Int(AudioSettings.channels)
+        var out = [Int16](repeating: 0, count: frames * channels)
+
+        let isFloat = asbd.mFormatFlags & kAudioFormatFlagIsFloat != 0
+        let isInterleaved = asbd.mFormatFlags & kAudioFormatFlagIsNonInterleaved == 0
+
         for frame in 0..<frames {
-            for channel in 0..<Int(AudioSettings.channels) {
-                let value = source[min(channel, channels - 1)][frame]
+            for channel in 0..<channels {
+                var value: Float = 0
+                if isInterleaved {
+                    guard buffers.count > 0, let data = buffers[0].mData else { continue }
+                    let sourceChannels = max(1, Int(asbd.mChannelsPerFrame))
+                    let index = frame * sourceChannels + min(channel, sourceChannels - 1)
+                    if isFloat {
+                        let pointer = data.assumingMemoryBound(to: Float.self)
+                        value = pointer[index]
+                    } else {
+                        let pointer = data.assumingMemoryBound(to: Int16.self)
+                        value = Float(pointer[index]) / 32768
+                    }
+                } else {
+                    guard channel < buffers.count, let data = buffers[channel].mData else { continue }
+                    if isFloat {
+                        let pointer = data.assumingMemoryBound(to: Float.self)
+                        value = pointer[frame]
+                    } else {
+                        let pointer = data.assumingMemoryBound(to: Int16.self)
+                        value = Float(pointer[frame]) / 32768
+                    }
+                }
                 let clamped = max(-1, min(1, value))
-                out[frame * Int(AudioSettings.channels) + channel] = Int16(clamped * 32767)
+                out[frame * channels + channel] = Int16(clamped * 32767)
             }
         }
         return out
