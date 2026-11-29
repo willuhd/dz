@@ -32,6 +32,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         statusItem.button?.action = #selector(statusClicked)
         statusItem.button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
 
+        installEditMenu()
         popVC = PopoverVC()
         popover = NSPopover()
         popover.contentViewController = popVC
@@ -63,6 +64,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         DispatchQueue.main.async { [weak self] in _ = self?.popVC?.view }
         clog("launched, MCP on 127.0.0.1:\(MCPServer.shared.port)")
     }
+    /// A menubar app has no menu bar, but key equivalents still route through
+    /// the main menu. Without an Edit menu, Command-A, Command-C and Command-V
+    /// have nowhere to go and text fields in the panel cannot be edited.
+    private func installEditMenu() {
+        let main = NSMenu()
+        let edit = NSMenu(title: "Edit")
+        let items: [(String, Selector, String)] = [
+            ("Undo", Selector(("undo:")), "z"),
+            ("Redo", Selector(("redo:")), "Z"),
+            ("Cut", #selector(NSText.cut(_:)), "x"),
+            ("Copy", #selector(NSText.copy(_:)), "c"),
+            ("Paste", #selector(NSText.paste(_:)), "v"),
+            ("Select All", #selector(NSText.selectAll(_:)), "a"),
+        ]
+        for (title, action, key) in items {
+            let item = NSMenuItem(title: title, action: action, keyEquivalent: key)
+            item.target = nil
+            edit.addItem(item)
+        }
+        let holder = NSMenuItem()
+        holder.submenu = edit
+        main.addItem(holder)
+        NSApp.mainMenu = main
+    }
+
     /// Left click opens the lease popover; right click opens session control.
     @objc func statusClicked() {
         if NSApp.currentEvent?.type == .rightMouseUp {

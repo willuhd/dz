@@ -67,11 +67,13 @@
   .editor-inputs{display:flex;flex-direction:column;gap:6px}
   .editor-buttons{display:flex;flex-direction:column;gap:6px;justify-content:center}
 
-  .field{display:grid;grid-template-columns:78px 1fr 78px;align-items:center;gap:8px;padding:4px 0}
+  .field{display:grid;grid-template-columns:76px 1fr 74px;align-items:center;gap:8px;padding:3px 0}
   .field .label{font-size:12px;color:var(--muted)}
+  .field input.narrow{width:64px}
+  .apply-row{display:flex;justify-content:flex-end;align-items:center;gap:8px;margin-top:6px}
   .field input[type=range]{width:100%}
   .field input[type=number],.field select{width:60px}
-  .field.inline{grid-template-columns:78px auto 1fr}
+  .field.inline{grid-template-columns:76px auto 1fr}
   .value{font-size:11px;color:var(--muted);text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
 
   .segmented{display:flex;gap:1px;padding:2px;border-radius:6px;background:var(--fill)}
@@ -285,69 +287,77 @@ function hostEditor(host){
 function renderRemote(s){
   const P = $('panel-remote'); P.replaceChildren();
   const sess = s.session || {role:'idle'};
+  const remote = s.remote || {expose:false};
+  const sharing = !!remote.expose;
+  const live = sess.role !== 'idle';
 
-  if (sess.role === 'idle') {
-    const remote = s.remote || {expose:false};
-    const row = el('div','actions-row');
-    row.append(button('This Mac','primary', async (ev) => {
-        ev.target.disabled = true;
-        const r = await postJSON('/api/session',{action:'host'});
-        ev.target.disabled = false;
-        if (r.ok) {
-          const body = await r.json();
-          if (body.needsDisplaySelection) { shareDisplays = body.displays || []; render(state); }
-          else await refresh(true);
-        }
-      }),
-      button(remote.expose ? 'Computer · on' : 'Computer', remote.expose ? 'secondary' : 'secondary', async (ev) => {
-        ev.target.disabled = true;
-        await postJSON('/api/remote',{expose: !remote.expose});
-        ev.target.disabled = false;
-        await refresh(true);
-      }),
-      button('Add Host','secondary', () => { editor = {host:null}; render(state); }));
-    P.append(row);
-
-    // Where the agent tools live while this Mac is offering them.
-    if (remote.expose) {
-      const box = el('div','card');
-      const where = (remote.address || 'no tailnet address') + ':' + (s.port || 3060) + '/mcp';
-      const line = el('div','sub', 'Agent endpoint · ' + where);
-      const token = el('div','sub', 'Token · ' + (remote.token || ''));
-      token.style.userSelect = 'text';
-      token.style.cursor = 'text';
-      box.append(line, token);
-      P.append(box);
+  const row = el('div','actions-row');
+  const thisMac = button('This Mac','primary', async (ev) => {
+    ev.target.disabled = true;
+    const r = await postJSON('/api/session',{action:'host'});
+    ev.target.disabled = false;
+    if (r.ok) {
+      const body = await r.json();
+      if (body.needsDisplaySelection) { shareDisplays = body.displays || []; render(state); }
+      else await refresh(true);
     }
+  });
+  const computer = button(sharing ? 'Computer · on' : 'Computer','secondary', async (ev) => {
+    ev.target.disabled = true;
+    ev.target.textContent = 'Working…';
+    await postJSON('/api/remote',{expose: sharing ? false : true});
+    await refresh(true);
+  });
+  const addHost = button('Add Host','secondary', () => { editor = {host:null}; render(state); });
+  // Serving this Mac and driving another are alternatives: one connection
+  // direction at a time, so the button for the other is unavailable while one
+  // is in use.
+  if (sharing) { thisMac.disabled = true; addHost.disabled = true; }
+  if (live) { computer.disabled = true; addHost.disabled = true; thisMac.disabled = true; }
+  row.append(thisMac, computer, addHost);
+  P.append(row);
 
-    const list = s.hosts || [];
-    for (const h of list) {
-      if (editor && editor.host && editor.host.id === h.id) { P.append(hostEditor(h)); continue; }
-      const row = el('div','row');
-      const glyph = el('div','glyph','\u2318');
-      const copy = el('div','copy');
-      copy.append(el('div','title', h.alias));
-      copy.append(el('div','sub', h.address));
-      const actions = el('div','row-actions');
-      actions.append(button('\u22ef','icon',()=>{ editor = {host: JSON.parse(JSON.stringify(h))}; render(state); }),
-                     button('\u00d7','icon',()=>postJSON('/api/hosts',{action:'delete',id:h.id}).then(()=>refresh(true))),
-                     button('Connect','small',()=>postJSON('/api/session',{action:'client',hostId:h.id}).then(()=>refresh(true))));
-      row.append(glyph, copy, actions);
-      P.append(row);
-    }
-    if (editor && !editor.host) P.append(hostEditor(null));
-    if (!list.length && !editor) P.append(el('div','empty','No saved hosts.'));
-
-    if (shareDisplays.length) {
-      for (const d of shareDisplays) {
-        P.append(button(d.name + '  ' + d.width + 'x' + d.height,'small',async()=>{
-          await postJSON('/api/session',{action:'host',displayId:d.id});
-          shareDisplays = []; await refresh(true);
-        }));
-      }
-    }
+  if (sharing) {
+    const card = el('div','card');
+    const where = (remote.address || 'no tailnet address') + ':' + (s.port || 3060) + '/mcp';
+    const line = el('div','title','Serving this Mac');
+    const address = el('div','sub', where);
+    const token = el('div','sub', 'Token ' + (remote.token || ''));
+    for (const n of [address, token]) { n.style.userSelect = 'text'; n.style.cursor = 'text'; }
+    card.append(line, address, token);
+    P.append(card);
     if (sess.error) P.append(el('div','hint', sess.error));
-  } else {
+    return;
+  }
+
+  const list = s.hosts || [];
+  for (const h of list) {
+    if (editor && editor.host && editor.host.id === h.id) { P.append(hostEditor(h)); continue; }
+    const item = el('div','row');
+    const glyph = el('div','glyph','\u2318');
+    const copy = el('div','copy');
+    copy.append(el('div','title', h.alias));
+    copy.append(el('div','sub', h.address));
+    const actions = el('div','row-actions');
+    actions.append(button('\u22ef','icon',()=>{ editor = {host: JSON.parse(JSON.stringify(h))}; render(state); }),
+                   button('\u00d7','icon',()=>postJSON('/api/hosts',{action:'delete',id:h.id}).then(()=>refresh(true))),
+                   button('Connect','small',()=>postJSON('/api/session',{action:'client',hostId:h.id}).then(()=>refresh(true))));
+    item.append(glyph, copy, actions);
+    P.append(item);
+  }
+  if (editor && !editor.host) P.append(hostEditor(null));
+  if (!list.length && !editor) P.append(el('div','empty','No saved hosts.'));
+
+  if (shareDisplays.length) {
+    for (const d of shareDisplays) {
+      P.append(button(d.name + '  ' + d.width + 'x' + d.height,'small',async()=>{
+        await postJSON('/api/session',{action:'host',displayId:d.id});
+        shareDisplays = []; await refresh(true);
+      }));
+    }
+  }
+
+  if (live) {
     const stats = sess.role === 'host'
       ? [['Bitrate', (sess.mbps||0).toFixed(1) + ' Mbps'],
          ['Encode rate', Math.round(sess.fps||0) + ' fps'],
@@ -355,17 +365,11 @@ function renderRemote(s){
          ['Sent', ((sess.bytes||0)/1048576).toFixed(1) + ' MB']]
       : [['Bitrate', (sess.mbps||0).toFixed(1) + ' Mbps'],
          ['Packet loss', lossPercent(sess)],
-         ['Latency', Math.round(sess.latencyMs||0) + ' ms (peak ' + Math.round(sess.latencyPeakMs||0) + ')'],
          ['Encode rate', Math.round(sess.fps||0) + ' fps'],
          ['Video resets', String(sess.videoResets||0)]];
-    // Alias in full weight, the machine's own name dimmer beside it, and the
-    // way out on the right. No status sentence.
     const card = el('div','card live');
     const identity = el('div','copy');
-    const alias = sess.role === 'host'
-      ? 'This Mac'
-      : (sess.profileName || 'Connected');
-    identity.append(el('div','title', alias));
+    identity.append(el('div','title', sess.role === 'host' ? 'This Mac' : (sess.profileName || 'Connected')));
     const machine = sess.hostState && sess.hostState.hostName ? sess.hostState.hostName : '';
     if (machine) identity.append(el('div','sub', machine));
     card.append(identity, button('Stop','small destructive',()=>postJSON('/api/session',{action:'stop'}).then(refresh)));
@@ -377,6 +381,7 @@ function renderRemote(s){
       line.append(el('div','k', k), value);
       P.append(line);
     }
+    if (sess.error) P.append(el('div','hint', sess.error));
   }
 }
 
@@ -408,20 +413,20 @@ function slider(label, min, max, step, key, value, maxTyped, onChange){
 
 function renderSettings(s){
   const P = $('panel-settings'); P.replaceChildren();
+  const sess = s.session || {role:'idle'};
 
   const portRow = el('div','field inline');
   const port = el('input'); port.type='number'; port.min='1024'; port.max='65535'; port.value=String(s.port || 3060);
-  port.style.width = '76px';
-  portRow.append(el('div','label','MCP port'), port,
-                 button('Apply','small', async ()=>{
-                   const r = await postJSON('/api/port',{port:Number(port.value)});
-                   if (r.ok) setTimeout(()=>location.replace('http://127.0.0.1:'+port.value+'/'),400);
-                 }));
+  port.className = 'narrow';
+  const applyPort = button('Apply','small', async ()=>{
+    const r = await postJSON('/api/port',{port:Number(port.value)});
+    if (r.ok) setTimeout(()=>location.replace('http://127.0.0.1:'+port.value+'/'),400);
+  });
+  portRow.append(el('div','label','MCP port'), port, applyPort);
   P.append(portRow);
 
-  const sess = s.session || {role:'idle'};
   if (sess.role !== 'client') {
-    P.append(el('div','hint','Stream settings appear here while connected to a host.'));
+    P.append(el('div','hint','Stream settings belong to the host you are connected to, and appear here during a session.'));
     requestAnimationFrame(postHeight);
     return;
   }
@@ -439,11 +444,11 @@ function renderSettings(s){
   if (display) {
     const row = el('div','field');
     const range = el('input'); range.type='range'; range.min='25'; range.max='100'; range.step='5'; range.value=String(scaleNow);
-    const value = el('div','value', Math.round(nativeWidth*scaleNow/100/2)*2 + ' x ' + Math.round(nativeHeight*scaleNow/100/2)*2);
+    const value = el('div','value', Math.round(nativeWidth*scaleNow/100/2)*2 + ' × ' + Math.round(nativeHeight*scaleNow/100/2)*2);
     range.addEventListener('input', ()=>{
       const n = Number(range.value);
       draft.settings.resolutionScale = n;
-      value.textContent = Math.round(nativeWidth*n/100/2)*2 + ' x ' + Math.round(nativeHeight*n/100/2)*2;
+      value.textContent = Math.round(nativeWidth*n/100/2)*2 + ' × ' + Math.round(nativeHeight*n/100/2)*2;
     });
     range.dataset.key = 'resolutionScale';
     row.append(el('div','label','Resolution'), range, value);
@@ -454,85 +459,54 @@ function renderSettings(s){
   P.append(slider('Bitrate', 0.5, 10, 0.5, 'bitrate', bitrate, 200, ()=>{}));
   const fps = stream.frameRate || 60;
   P.append(slider('Frame rate', 5, 60, 1, 'frameRate', fps, 240, ()=>{}));
-
   const audio = stream.audioKbps || 96;
   P.append(slider('Audio bitrate', 96, 448, 16, 'audioKbps', audio, 512, ()=>{}));
 
-  let presetValue = stream.preset ?? 10;
-  let rcValue = stream.rateControl || 'cbr';
-  let fecValue = Math.round((stream.fecOverhead ?? 0.2) * 100);
-  let jitterValue = stream.jitterFrames ?? 3;
-  const extra = {};
-
-  const toggle = el('button','disclosure');
-  toggle.append(el('span','chevron' + (advancedOpen ? ' open' : ''), '\u25b8'),
-                document.createTextNode('Advanced'));
-  toggle.onclick = () => { advancedOpen = !advancedOpen; render(state); };
-  P.append(toggle);
-
-  if (advancedOpen) {
-    const box = el('div','advanced');
-
-    const presetRow = el('div','field inline');
-    const preset = el('input'); preset.type='number'; preset.min='0'; preset.max='13';
-    preset.value = String(draft.settings.preset !== undefined ? draft.settings.preset : presetValue);
-    preset.style.width='60px';
-    preset.addEventListener('input', ()=>{ draft.settings.preset = Number(preset.value); });
-    presetRow.append(el('div','label','SVT preset'), preset);
-    box.append(presetRow);
-
-    const rcRow = el('div','field inline');
-    rcRow.append(el('div','label','Rate control'),
-                 segmented([{label:'CBR',value:'cbr'},{label:'VBR',value:'vbr'}], rcValue, v => { rcValue = v; }));
-    box.append(rcRow);
-
-    const parityRow = el('div','field inline');
-    const parity = el('input'); parity.type='number'; parity.min='0'; parity.max='100';
-    parity.value = String(draft.settings.fec !== undefined ? draft.settings.fec : fecValue);
-    parity.style.width='60px';
-    parity.addEventListener('input', ()=>{ draft.settings.fec = Number(parity.value); });
-    parityRow.append(el('div','label','Parity %'), parity);
-    box.append(parityRow);
-
-    const packetRow = el('div','field inline');
-    const packet = el('input'); packet.type='number'; packet.min='576'; packet.max='1400'; packet.step='16';
-    packet.value = String(draft.settings.packetSize !== undefined ? draft.settings.packetSize : (stream.packetSize || 1200));
-    packet.style.width='72px';
-    packet.addEventListener('input', ()=>{ draft.settings.packetSize = Number(packet.value); });
-    packetRow.append(el('div','label','Packet size'), packet);
-    box.append(packetRow);
-
-    const jitterRow = el('div','field inline');
-    const jitter = el('input'); jitter.type='number'; jitter.min='1'; jitter.max='30';
-    jitter.value = String(draft.settings.jitter !== undefined ? draft.settings.jitter : jitterValue);
-    jitter.style.width='60px';
-    jitter.addEventListener('input', ()=>{ draft.settings.jitter = Number(jitter.value); });
-    jitterRow.append(el('div','label','Jitter buffer'), jitter);
-    box.append(jitterRow);
-
-    extra.preset = () => Number(draft.settings.preset !== undefined ? draft.settings.preset : preset.value);
-    extra.parity = () => Number(draft.settings.fec !== undefined ? draft.settings.fec : parity.value);
-    extra.jitter = () => Number(draft.settings.jitter !== undefined ? draft.settings.jitter : jitter.value);
-    P.append(box);
-  }
-
-  P.append(button('Apply','primary', async () => {
+  const status = el('div','hint','');
+  status.style.margin = '0';
+  const apply = button('Apply','small primary', async () => {
     const scale = draft.settings.resolutionScale !== undefined ? draft.settings.resolutionScale : scaleNow;
     const patch = {
       width: Math.round(nativeWidth * scale / 100 / 2) * 2,
       height: Math.round(nativeHeight * scale / 100 / 2) * 2,
       bitrate: Math.round((draft.settings.bitrate !== undefined ? draft.settings.bitrate : bitrate) * 1000000),
       frameRate: Number(draft.settings.frameRate !== undefined ? draft.settings.frameRate : fps),
-      preset: extra.preset ? extra.preset() : presetValue,
-      rateControl: rcValue,
-      fecOverhead: (extra.parity ? extra.parity() : fecValue) / 100,
-      audioKbps: Number(draft.settings.audioKbps !== undefined ? draft.settings.audioKbps : audio),
-      packetSize: Number(draft.settings.packetSize !== undefined ? draft.settings.packetSize : (stream.packetSize || 1200)),
-      jitterFrames: extra.jitter ? extra.jitter() : jitterValue
+      audioKbps: Number(draft.settings.audioKbps !== undefined ? draft.settings.audioKbps : audio)
     };
-    const r = await postJSON('/api/settings', patch);
-    if (r.ok) { draft.settings = {}; await refresh(true); }
-  }));
+    apply.disabled = true;
+    apply.textContent = 'Applying…';
+    status.textContent = 'Sending to the host…';
+    const sent = await postJSON('/api/settings', patch);
+    if (!sent.ok) {
+      apply.disabled = false; apply.textContent = 'Apply';
+      status.textContent = 'Could not reach the host.';
+      return;
+    }
+    // The host is authoritative: wait for it to report the change back rather
+    // than assuming the click did something.
+    for (let i = 0; i < 15; i++) {
+      await new Promise(r => setTimeout(r, 200));
+      const fresh = await (await fetch('/api/state', {cache:'no-store'})).json();
+      state = fresh;
+      const now = (fresh.session && fresh.session.settings) || {};
+      const done = now.width === patch.width && now.frameRate === patch.frameRate
+                   && Math.round((now.bitrate||0)/10000) === Math.round(patch.bitrate/10000);
+      if (done) {
+        draft.settings = {};
+        status.textContent = 'Applied by the host.';
+        apply.textContent = 'Apply';
+        apply.disabled = false;
+        render(fresh);
+        return;
+      }
+    }
+    status.textContent = 'The host did not confirm the change.';
+    apply.textContent = 'Apply';
+    apply.disabled = false;
+  });
+  const applyRow = el('div','apply-row');
+  applyRow.append(status, apply);
+  P.append(applyRow);
   requestAnimationFrame(postHeight);
 }
 
@@ -553,6 +527,7 @@ function signature(s){
     ax:s.ax, scr:s.scr, port:s.port, tab,
     hosts:(s.hosts||[]).map(h=>[h.id,h.alias,h.address]),
     displays:(s.displays||[]).map(d=>[d.id,d.width,d.height]),
+    remote:s.remote?[s.remote.expose, s.remote.address]:null,
     session:s.session?{role:s.session.role,hostId:s.session.hostId,
                        settings:s.session.settings,configured:s.session.configured,
                        hostState:s.session.hostState,error:s.session.error}:null,

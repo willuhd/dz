@@ -141,8 +141,14 @@ final class MCPServer: NSObject {
 
     static var remoteToken: String = {
         let key = "dz.mcp.token"
-        if let existing = UserDefaults.standard.string(forKey: key) { return existing }
-        let fresh = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+        // A token from an older build is longer than this one; replace it
+        // rather than leaving the panel showing something that was shortened
+        // everywhere else.
+        if let existing = UserDefaults.standard.string(forKey: key), existing.count == 8 { return existing }
+        // Eight hex characters, the same shape as an app handler's token. It
+        // is a second gate behind the tailnet, not the only one.
+        let fresh = String(UUID().uuidString.replacingOccurrences(of: "-", with: "")
+                            .lowercased().prefix(8))
         UserDefaults.standard.set(fresh, forKey: key)
         return fresh
     }()
