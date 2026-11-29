@@ -104,8 +104,12 @@ enum Files {
 
     /// Opens a resolved path as a regular file, refusing symlinks and anything
     /// that is not a normal file.
+    ///
+    /// Opened non-blocking, because opening a FIFO for reading waits for a
+    /// writer and would hang before there is any descriptor to inspect. The flag
+    /// is cleared again once the file is known to be regular.
     private static func openRegular(_ url: URL, flags: Int32, mode: mode_t = 0) throws -> Int32 {
-        let fd = open(url.path, flags | O_NOFOLLOW, mode)
+        let fd = open(url.path, flags | O_NOFOLLOW | O_NONBLOCK, mode)
         guard fd >= 0 else {
             if errno == ELOOP { throw Failure.escaped(url.lastPathComponent) }
             if errno == ENOENT { throw Failure.missing(url.lastPathComponent) }
@@ -120,6 +124,8 @@ enum Files {
             close(fd)
             throw Failure.notRegular(url.lastPathComponent)
         }
+        let current = fcntl(fd, F_GETFL, 0)
+        if current >= 0 { _ = fcntl(fd, F_SETFL, current & ~O_NONBLOCK) }
         return fd
     }
 
