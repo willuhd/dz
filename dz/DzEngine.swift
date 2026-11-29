@@ -719,29 +719,9 @@ final class DzEngine {
                 if dbl && i == 0 { usleep(80_000) }
             }
         }
-        // In the background an event is only as good as the app's willingness
-        // to act on a click in an inactive window, and many controls ignore it:
-        // a Finder sidebar row reported a successful click and did nothing.
-        // When the element under the point offers an action, performing that
-        // action is how a background click is meant to work, so it is tried
-        // first and the event is the fallback.
-        var via = "event"
-        if bg, !dbl, !right,
-           let element = Self.element(at: mapped.screen, pid: s.pid) {
-            var names: CFArray?
-            if AXUIElementCopyActionNames(element, &names) == .success,
-               let list = names as? [String],
-               list.contains("AXPress") || list.contains("AXOpen") {
-                let action = Self.preferredAction(for: element)
-                if AXUIElementPerformAction(element, action) == .success {
-                    via = action as String
-                }
-            }
-        }
-        if via == "event" { send() }
+        send()
         SessionStore.shared.saveCursor(sessionID: s.id, wid: target.wid, x: Double(mapped.screen.x), y: Double(mapped.screen.y))
         var payload: [String: Any] = ["ok": true, "scope": s.scope.rawValue,
-                                       "via": via,
                                        "at": [Int(mapped.screen.x), Int(mapped.screen.y)],
                                        "wid": Int(target.wid), "pid": Int(s.pid), "coordSpace": space.rawValue]
         if foreground { payload["foreground"] = true }
@@ -1020,41 +1000,10 @@ final class DzEngine {
         if let wantTitle = pString(params, "expectTitle"), !n.title.localizedCaseInsensitiveContains(wantTitle) {
             return errorResult("GUARD_TITLE", "title mismatch at index \(idx)")
         }
-        // Perform the action the element actually advertises. A sidebar row
-        // offers AXOpen, not AXPress, and asking for an action a control does
-        // not implement fails with kAXErrorActionUnsupported: the press looked
-        // like a successful click that did nothing.
-        let action = Self.preferredAction(for: n.ref)
-        let r = AXUIElementPerformAction(n.ref, action)
+        let r = AXUIElementPerformAction(n.ref, kAXPressAction as CFString)
         let payload: [String: Any] = ["ok": r == .success, "index": idx, "role": n.role,
-                                       "action": action as String,
                                        "title": String(n.title.prefix(60)), "ax_error": r.rawValue]
         return toolResultText(jsonText(payload), isError: r != .success, structured: payload)
-    }
-
-    /// The action to perform on an element, preferring what it advertises.
-    static func preferredAction(for element: AXUIElement) -> CFString {
-        var names: CFArray?
-        guard AXUIElementCopyActionNames(element, &names) == .success,
-              let list = names as? [String] else { return kAXPressAction as CFString }
-        // kAXOpenAction has no Swift constant, so it is spelled out.
-        let order = ["AXPress", "AXOpen", "AXShowDefaultUI", "AXShowAlternateUI", "AXConfirm"]
-        for candidate in order where list.contains(candidate) {
-            return candidate as CFString
-        }
-        return kAXPressAction as CFString
-    }
-
-    /// The element under a point, so a background click can be delivered as the
-    /// action that element supports instead of an event the inactive app
-    /// discards.
-    static func element(at point: CGPoint, pid: pid_t) -> AXUIElement? {
-        let app = AXUIElementCreateApplication(pid)
-        var found: AXUIElement?
-        guard AXUIElementCopyElementAtPosition(app, Float(point.x), Float(point.y), &found) == .success else {
-            return nil
-        }
-        return found
     }
 
     func toolRequestForeground(params: [String: Any]) -> [String: Any] {
