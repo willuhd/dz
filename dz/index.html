@@ -53,7 +53,7 @@
   .empty{font-size:12px;color:var(--muted);padding:8px 0}
   .divider{height:1px;background:var(--hairline);margin:10px 0}
 
-  .actions-row{display:grid;grid-template-columns:1fr 1fr;gap:6px;margin-bottom:6px}
+  .actions-row{display:grid;grid-template-columns:1fr 1fr 1fr;gap:6px;margin-bottom:6px}
 
   .row{display:flex;align-items:center;gap:9px;padding:7px 0;min-width:0}
   .row+.row{border-top:.5px solid var(--hairline)}
@@ -287,6 +287,7 @@ function renderRemote(s){
   const sess = s.session || {role:'idle'};
 
   if (sess.role === 'idle') {
+    const remote = s.remote || {expose:false};
     const row = el('div','actions-row');
     row.append(button('This Mac','primary', async (ev) => {
         ev.target.disabled = true;
@@ -298,8 +299,26 @@ function renderRemote(s){
           else await refresh(true);
         }
       }),
+      button(remote.expose ? 'Computer · on' : 'Computer', remote.expose ? 'secondary' : 'secondary', async (ev) => {
+        ev.target.disabled = true;
+        await postJSON('/api/remote',{expose: !remote.expose});
+        ev.target.disabled = false;
+        await refresh(true);
+      }),
       button('Add Host','secondary', () => { editor = {host:null}; render(state); }));
     P.append(row);
+
+    // Where the agent tools live while this Mac is offering them.
+    if (remote.expose) {
+      const box = el('div','card');
+      const where = (remote.address || 'no tailnet address') + ':' + (s.port || 3060) + '/mcp';
+      const line = el('div','sub', 'Agent endpoint · ' + where);
+      const token = el('div','sub', 'Token · ' + (remote.token || ''));
+      token.style.userSelect = 'text';
+      token.style.cursor = 'text';
+      box.append(line, token);
+      P.append(box);
+    }
 
     const list = s.hosts || [];
     for (const h of list) {

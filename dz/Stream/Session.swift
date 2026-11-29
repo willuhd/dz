@@ -170,6 +170,10 @@ final class HostSession {
                     continue
                 }
                 self.senderLock.lock(); self.sender = nil; self.senderLock.unlock()
+                // Nothing to send to, so stop capturing and encoding. Left
+                // running, a host with no client kept reading the screen,
+                // converting it and encoding audio for nobody.
+                self.suspendPipeline()
                 NSLog("dz: client disconnected")
             }
         }
@@ -203,6 +207,24 @@ final class HostSession {
         timer.resume()
         statsTimer = timer
         onStateChange?()
+    }
+
+    /// Stops capture and audio because there is no one to send to.
+    ///
+    /// The session stays alive and keeps listening, so the next client simply
+    /// configures it again and everything restarts.
+    private func suspendPipeline() {
+        audioSource?.stop()
+        audioSource = nil
+        encodeQueue.sync {
+            source?.stop()
+            source = nil
+            encoder = nil
+        }
+        audioPipe = nil
+        stateLock.lock()
+        configured = false
+        stateLock.unlock()
     }
 
     /// The client is authoritative. The host only clamps the request to what
@@ -257,7 +279,7 @@ final class HostSession {
         // Audio rides the control channel: small frames, useless late, and the
         // channel is already ordered.
         nextAudio.onAudio = { [weak self] buffer in
-            guard let self, let pipe = self.audioPipe else { return }
+            guard let self, let pipe = self.audioPipe, self.currentSender() != nil else { return }
             guard let samples = AudioInput.samples(from: buffer), !samples.isEmpty else { return }
             self.audioQueue.async {
                 for packet in pipe.push(samples) {
@@ -447,6 +469,8 @@ final class ClientSession {
     private var nextRecoveryAt = Date.distantPast
     private var recoveryBackoff: TimeInterval = 0.4
     private(set) var videoResets = 0
+    /// True between deciding the video path is silent and a frame arriving.
+    private(set) var videoStalled = false
     private var lastExpireMicros: UInt64 = 0
     private var latencySum: Double = 0
     private var latencyCount = 0
@@ -651,6 +675,10 @@ final class ClientSession {
         guard silent, due, producing else { return }
         // A blank slate, not another patch on a broken sequence: forget the
         // frames that never arrived and take the next one as the start.
+        stateLock.lock(); videoStalled = true; stateLock.unlock()
+        DispatchQueue.main.async { [weak self] in
+            self?.view.setStatus("Reconnecting video…")
+        }
         receiveQueue.async { [weak self] in self?.assembler.reset() }
         _ = control.sendRequestKeyframe()
         NSLog("dz: video silent for %.1fs, asking for a fresh start", idle)
@@ -674,6 +702,7 @@ final class ClientSession {
             // from a short wait again.
             recoveryBackoff = 0.4
             nextRecoveryAt = .distantPast
+            videoStalled = false
             stateLock.unlock()
         } catch {
             stateLock.lock(); framesDropped += 1; stateLock.unlock()

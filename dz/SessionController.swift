@@ -282,16 +282,12 @@ final class SessionController: NSObject {
         timer.schedule(deadline: .now() + 1, repeating: 1)
         timer.setEventHandler { [weak self] in
             guard let self, let client = self.client else { return }
-            let shown = client.framesShown
-            if shown == self.lastFrameCount {
-                self.stalledTicks += 1
-            } else {
-                self.stalledTicks = 0
-                self.lastFrameCount = shown
-            }
-            let stalled = self.stalledTicks >= 3
+            // Whatever the video path decides is what the title says. Counting
+            // frames here as well meant two opinions about whether the picture
+            // was stalled, and this one lagged by three seconds.
+            let stalled = client.videoStalled
             DispatchQueue.main.async {
-                self.window?.title = stalled ? "dz — retrying…" : "dz"
+                self.window?.title = stalled ? "dz — reconnecting video…" : "dz"
             }
         }
         timer.resume()

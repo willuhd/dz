@@ -27,6 +27,8 @@ final class StreamView: NSView {
     private var statusLayer: CATextLayer?
     private var framesSeen = 0
     private var frameAspect: Double = 16.0 / 9.0
+    /// Show the status line even though frames have been drawn.
+    private var statusForced = false
     /// Set by teardown. Any frame still in flight is dropped rather than
     /// dispatched onto a view that is going away.
     private var tornDown = false
@@ -119,6 +121,7 @@ final class StreamView: NSView {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             self.statusText = text
+            self.statusForced = !text.isEmpty
             self.updateStatusLayer()
             self.renderNow()
         }
@@ -126,7 +129,7 @@ final class StreamView: NSView {
 
     private func updateStatusLayer() {
         guard let statusLayer else { return }
-        let show = framesSeen == 0
+        let show = framesSeen == 0 || statusForced
         statusLayer.isHidden = !show
         guard show else { return }
         let scale = window?.backingScaleFactor ?? 2
@@ -180,8 +183,9 @@ final class StreamView: NSView {
         framesSeen += 1
         let first = framesSeen == 1
         stateLock.unlock()
-        if first {
+        if first || statusForced {
             DispatchQueue.main.async { [weak self] in
+                self?.statusForced = false
                 self?.statusLayer?.isHidden = true
             }
         }

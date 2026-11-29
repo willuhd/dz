@@ -248,13 +248,31 @@ final class MCPServer: NSObject {
     static let maxHeadBytes = 64 * 1024
     static let maxBodyBytes = 8 * 1024 * 1024
 
+    /// Hosts an MCP client may address.
+    ///
+    /// Loopback always. Beyond that only while the endpoint is shared, and only
+    /// at this Mac's own tailnet address: accepting any Host header would let a
+    /// page on the internet reach a shared endpoint through DNS rebinding, and
+    /// refusing every name but loopback would make sharing useless.
     static func allowedHost(_ host: String?, port: UInt16) -> Bool {
         guard let host = host?.lowercased(), !host.isEmpty else { return true }
-        return host == "127.0.0.1:\(port)" || host == "localhost:\(port)"
+        if host == "127.0.0.1:\(port)" || host == "localhost:\(port)" { return true }
+        guard bindAll else { return false }
+        if let address = sharedAddress(), host == "\(address):\(port)" { return true }
+        // Tailscale MagicDNS names and the machine's own host name.
+        let name = Host.current().localizedName?.lowercased()
+        let short = ProcessInfo.processInfo.hostName.lowercased()
+        for candidate in [name, short] {
+            guard let candidate, !candidate.isEmpty else { continue }
+            if host == "\(candidate):\(port)" || host == "\(candidate).tail-scale.ts.net:\(port)" { return true }
+        }
+        return host.hasSuffix(".ts.net:\(port)")
     }
     static func allowedOrigin(_ origin: String?, port: UInt16) -> Bool {
         guard let origin = origin?.lowercased(), !origin.isEmpty else { return true }
-        return origin == "http://127.0.0.1:\(port)" || origin == "http://localhost:\(port)"
+        if origin == "http://127.0.0.1:\(port)" || origin == "http://localhost:\(port)" { return true }
+        guard bindAll else { return false }
+        return origin.hasSuffix(".ts.net:\(port)") || origin.hasSuffix(":\(port)")
     }
 
     private static func makeListener(port: UInt16) -> Int32? {
