@@ -332,6 +332,7 @@ function renderRemote(s){
     const stats = sess.role === 'host'
       ? [['Bitrate', (sess.mbps||0).toFixed(1) + ' Mbps'],
          ['Encode rate', Math.round(sess.fps||0) + ' fps'],
+         ['Dropped', (sess.skippedIdentical||0) + ' same, ' + (sess.skippedBusy||0) + ' busy, ' + (sess.skippedCadence||0) + ' cadence'],
          ['Sent', ((sess.bytes||0)/1048576).toFixed(1) + ' MB']]
       : [['Bitrate', (sess.mbps||0).toFixed(1) + ' Mbps'],
          ['Packet loss', lossPercent(sess)],

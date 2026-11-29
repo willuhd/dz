@@ -53,6 +53,13 @@ final class HostSession {
     private(set) var packetsSent = 0
     private(set) var bytesSent = 0
     private(set) var framesSkipped = 0
+    /// Why frames were dropped, so the readout can say which it is.
+    private var skippedIdentical = 0
+    private var skippedBusy = 0
+    private var skippedCadence = 0
+    var skippedIdenticalCount: Int { stateLock.lock(); defer { stateLock.unlock() }; return skippedIdentical }
+    var skippedBusyCount: Int { stateLock.lock(); defer { stateLock.unlock() }; return skippedBusy }
+    var skippedCadenceCount: Int { stateLock.lock(); defer { stateLock.unlock() }; return skippedCadence }
     private(set) var measuredFps: Double = 0
     private(set) var measuredMbps: Double = 0
     var onInput: ((InputEvent) -> Void)?
@@ -324,6 +331,7 @@ final class HostSession {
         stateLock.lock()
         if encodeBusy {
             framesSkipped += 1
+            skippedBusy += 1
             stateLock.unlock()
             return
         }
@@ -340,7 +348,7 @@ final class HostSession {
         // frames from otherwise steady motion and reads as judder.
         let slack = interval > 2000 ? interval - 2000 : interval / 2
         if lastEncodeMicros != 0, nowMicros &- lastEncodeMicros < slack {
-            stateLock.lock(); framesSkipped += 1; stateLock.unlock()
+            stateLock.lock(); framesSkipped += 1; skippedCadence += 1; stateLock.unlock()
             return
         }
         // Capture marks unchanged frames as idle and they are dropped there,
@@ -349,7 +357,7 @@ final class HostSession {
         // times a second for nothing. Two checks cost less than one encode.
         let signature = Self.signature(of: buffer)
         if signature == lastFrameSignature {
-            stateLock.lock(); framesSkipped += 1; stateLock.unlock()
+            stateLock.lock(); framesSkipped += 1; skippedIdentical += 1; stateLock.unlock()
             return
         }
         lastFrameSignature = signature
@@ -427,6 +435,8 @@ final class ClientSession {
     private var lastKeyframeRequest = Date.distantPast
     /// When a whole frame last came out, used to notice a stall.
     private var lastFrameAt = Date()
+    private var nextRecoveryAt = Date.distantPast
+    private var recoveryBackoff: TimeInterval = 0.4
     private var lastExpireMicros: UInt64 = 0
     private var latencySum: Double = 0
     private var latencyCount = 0
@@ -582,14 +592,10 @@ final class ClientSession {
                     latencyCount = 0
                 }
             }
-            let stalled = Date().timeIntervalSince(self.lastFrameAt) > 0.25
-            if stalled { self.lastFrameAt = Date() }
             stateLock.unlock()
             // Packets are arriving but nothing has come out whole, so fragments
-            // are being lost rather than the link being down. Waiting for a
-            // periodic keyframe would spend seconds showing nothing while the
-            // bandwidth is there.
-            if stalled { _ = control.sendRequestKeyframe() }
+            // are being lost rather than the link being down.
+            self.considerRecovery()
             decodeInOrder(assembler.ingest(packet))
             while let ready = assembler.pull() { decodeInOrder(ready) }
             // Expiry used to happen only when no packet arrived, so on a lossy
@@ -604,6 +610,29 @@ final class ClientSession {
         }
     }
 
+    /// Asks the host for a fresh starting point, once per backoff step.
+    ///
+    /// Two independent paths did this, one on a decode error and one on a
+    /// stall, each with its own throttle, and the stall path reset the very
+    /// timestamp it measured against, so it re-fired every quarter second for
+    /// ever. It also fired whenever frames simply stopped, and a still screen
+    /// produces no frames by design, so the host must now report that it is
+    /// encoding before a request is made.
+    private func considerRecovery() {
+        let now = Date()
+        stateLock.lock()
+        let idle = now.timeIntervalSince(lastFrameAt)
+        let due = now >= nextRecoveryAt
+        let producing = (hostStats?.fps ?? 0) > 0.5
+        if idle > 0.5, due, producing {
+            nextRecoveryAt = now.addingTimeInterval(recoveryBackoff)
+            recoveryBackoff = min(recoveryBackoff * 2, 4)
+        }
+        stateLock.unlock()
+        guard idle > 0.5, due, producing else { return }
+        _ = control.sendRequestKeyframe()
+    }
+
     /// One frame, in the order the assembler released it.
     private func decodeInOrder(_ whole: Data?) {
         guard let whole else { return }
@@ -615,17 +644,18 @@ final class ClientSession {
             } else {
                 NSLog("dz: could not convert a decoded frame for display")
             }
-            stateLock.lock(); framesShown += 1; stateLock.unlock()
-        } catch {
-            stateLock.lock(); framesDropped += 1
-            let now = Date()
-            let shouldAsk = now.timeIntervalSince(self.lastKeyframeRequest) > 1
-            if shouldAsk { self.lastKeyframeRequest = now }
+            stateLock.lock()
+            framesShown += 1
+            lastFrameAt = Date()
+            // A frame arrived, so recovery worked and the next stall starts
+            // from a short wait again.
+            recoveryBackoff = 0.4
+            nextRecoveryAt = .distantPast
             stateLock.unlock()
-            // A frame the decoder refuses means the reference chain is broken;
-            // ask for a new starting point rather than waiting for the periodic
-            // one.
-            if shouldAsk { _ = control.sendRequestKeyframe() }
+        } catch {
+            stateLock.lock(); framesDropped += 1; stateLock.unlock()
+            // A refused frame means the reference chain is broken.
+            self.considerRecovery()
         }
     }
 

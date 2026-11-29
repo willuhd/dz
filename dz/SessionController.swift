@@ -66,6 +66,9 @@ final class SessionController: NSObject {
             out["fps"] = host?.measuredFps ?? 0
             out["skipped"] = host?.framesSkipped ?? 0
             out["mbps"] = host?.measuredMbps ?? 0
+            out["skippedIdentical"] = host?.skippedIdenticalCount ?? 0
+            out["skippedBusy"] = host?.skippedBusyCount ?? 0
+            out["skippedCadence"] = host?.skippedCadenceCount ?? 0
         case .client:
             out["frames"] = client?.framesShown ?? 0
             out["received"] = client?.packetsReceived ?? 0
