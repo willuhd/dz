@@ -48,7 +48,9 @@ enum Files {
         }
     }
 
-    static let maxReadBytes = 32 * 1024 * 1024
+    /// A file comes back base64 encoded inside one control message, so the
+    /// read limit has to leave room for that expansion under the message cap.
+    static var maxReadBytes: Int { ControlFraming.maxFrameBytes / 2 }
 
     /// The shared folder with every symlink in its own path resolved, so the
     /// containment check compares real locations rather than spellings.
