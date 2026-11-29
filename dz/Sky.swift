@@ -8,6 +8,12 @@ final class Sky {
     var SLEventPostToPid: (@convention(c) (Int32, CGEvent) -> Int32)?
     var CGEventSetWindowLocationFn: (@convention(c) (CGEvent, CGPoint) -> Int32)?
     var AXGetWindowFn: (@convention(c) (AXUIElement, UnsafeMutablePointer<CGWindowID>) -> Int32)?
+    /// Makes one window the one that accepts input, without bringing its
+    /// application forward. Implemented in the C bridge, which is where
+    /// GetProcessForPID is available.
+    func focusWindow(pid: Int32, wid: CGWindowID) -> Bool {
+        dz_focus_window(pid, wid) == 0
+    }
     init() {
         let path = "/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight"
         guard let h = dlopen(path, RTLD_NOW) else { return }
