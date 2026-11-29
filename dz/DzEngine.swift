@@ -135,6 +135,17 @@ final class DzEngine {
         let isScreen: Bool
     }
 
+    /// The bounding box of every display, used to clamp absolute coordinates.
+    static func displayBounds() -> CGRect {
+        var count: UInt32 = 0
+        guard CGGetActiveDisplayList(0, nil, &count) == .success, count > 0 else { return .zero }
+        var ids = [CGDirectDisplayID](repeating: 0, count: Int(count))
+        guard CGGetActiveDisplayList(count, &ids, &count) == .success else { return .zero }
+        var union = CGRect.null
+        for id in ids.prefix(Int(count)) { union = union.union(CGDisplayBounds(id)) }
+        return union.isNull ? .zero : union
+    }
+
     func resolveTarget(_ s: Session, _ params: [String: Any], allowScreen: Bool) -> Result<Target, ToolFailure> {
         let requested = pUInt32(params, "wid")
         if s.scope == .foreground {
@@ -202,9 +213,18 @@ final class DzEngine {
             guard s.scope == .app || s.scope == .foreground else {
                 return .failure(failure("SCREEN_COORDS_FORBIDDEN", "absolute screen coordinates are only allowed for app and foreground leases"))
             }
-            let nx = target.bounds.width > 0 ? (x - target.bounds.minX) / target.bounds.width : 0
-            let ny = target.bounds.height > 0 ? (y - target.bounds.minY) / target.bounds.height : 0
-            return .success(MappedPoint(screen: CGPoint(x: x, y: y), normalized: CGPoint(x: nx, y: ny)))
+            // Clamp to the union of the displays. Unclamped values reached
+            // Int(x) further down, and Double -> Int traps, which killed the
+            // process and every other agent's leases with it.
+            let bounds = Self.displayBounds()
+            guard bounds.width > 0, bounds.height > 0 else {
+                return .failure(failure("NO_DISPLAY", "no display to map coordinates onto"))
+            }
+            let cx = min(max(x, bounds.minX), bounds.maxX - 1)
+            let cy = min(max(y, bounds.minY), bounds.maxY - 1)
+            let nx = target.bounds.width > 0 ? (cx - target.bounds.minX) / target.bounds.width : 0
+            let ny = target.bounds.height > 0 ? (cy - target.bounds.minY) / target.bounds.height : 0
+            return .success(MappedPoint(screen: CGPoint(x: cx, y: cy), normalized: CGPoint(x: nx, y: ny)))
         case .norm1000:
             guard x >= 0, x <= 1000, y >= 0, y <= 1000 else {
                 return .failure(failure("BAD_COORDS", "norm1000 coordinates must be in 0...1000",

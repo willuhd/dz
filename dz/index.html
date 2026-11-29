@@ -575,9 +575,13 @@ async function refresh(force){
   state = s;
   const sig = signature(s);
   if (sig !== lastSig) {
-    lastSig = sig;
-    // Never rebuild a panel underneath someone who is typing or dragging.
-    if (!isTyping()) render(s);
+    // Never rebuild a panel underneath someone who is typing or dragging, but
+    // do not record it as drawn either: the next refresh has to try again, or a
+    // pending approval card can stay invisible for ever.
+    if (!isTyping()) {
+      lastSig = sig;
+      render(s);
+    }
   } else {
     updateStats(s);
   }

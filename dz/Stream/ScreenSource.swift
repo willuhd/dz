@@ -30,7 +30,7 @@ enum CaptureError: Error, CustomStringConvertible {
     }
 }
 
-final class ScreenSource: NSObject, SCStreamOutput {
+final class ScreenSource: NSObject, SCStreamOutput, SCStreamDelegate {
     /// Called once per captured frame, on the capture queue.
     var onFrame: ((CVPixelBuffer) -> Void)?
     /// Called once per capture error, so the host can surface it in the UI.
@@ -89,7 +89,10 @@ final class ScreenSource: NSObject, SCStreamOutput {
         let cadence = max(1, min(settings.frameRate, refresh))
         config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(cadence))
 
-        let stream = SCStream(filter: filter, configuration: config, delegate: nil)
+        // The delegate is this object: with nil, ScreenCaptureKit has nobody to
+        // tell when it stops, so a revoked permission or a sleeping display
+        // looked exactly like a static screen.
+        let stream = SCStream(filter: filter, configuration: config, delegate: self)
         do {
             try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
             try await stream.startCapture()

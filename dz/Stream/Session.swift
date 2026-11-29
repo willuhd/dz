@@ -496,6 +496,12 @@ final class ClientSession {
     private var lastKeyframeRequest = Date.distantPast
     /// When a whole frame last came out, used to notice a stall.
     private var lastFrameAt = Date()
+    /// The frame waiting for the main thread, and whether a dispatch is out.
+    private var pendingDisplay: CVPixelBuffer?
+    private var displayDispatchPending = false
+    /// Work the receive loop must do itself, since it owns the assembler.
+    private var pendingAssemblerAge: Double?
+    private var pendingReset = false
     private var nextRecoveryAt = Date.distantPast
     private var recoveryBackoff: TimeInterval = 0.4
     private(set) var videoResets = 0
@@ -526,16 +532,25 @@ final class ClientSession {
         return effectiveSettings ?? requestedSettings
     }
 
+    /// Connects, then builds the session. The connect may block, so callers
+    /// that care about the interface use the channel form below instead.
+    convenience init(settings: StreamSettings,
+                     host: String,
+                     videoPort: UInt16 = 47900,
+                     controlPort: UInt16 = 47901) throws {
+        let channel = try ControlChannel(host: host, port: controlPort)
+        try self.init(settings: settings, channel: channel, videoPort: videoPort)
+    }
+
     /// Must be constructed on the main thread: the view is AppKit.
     init(settings: StreamSettings,
-         host: String,
-         videoPort: UInt16 = 47900,
-         controlPort: UInt16 = 47901) throws {
+         channel: ControlChannel,
+         videoPort: UInt16 = 47900) throws {
         self.requestedSettings = try settings.validated()
         self.decoder = try AV1Decoder()
         self.receiver = try VideoReceiver(port: videoPort)
         self.assembler = FrameAssembler(maxAgeSeconds: Self.age(for: self.requestedSettings))
-        self.control = try ControlChannel(host: host, port: controlPort)
+        self.control = channel
         self.view = StreamView(frame: NSRect(x: 0, y: 0, width: self.requestedSettings.width,
                                              height: self.requestedSettings.height))
 
@@ -583,9 +598,11 @@ final class ClientSession {
         effectiveSettings = state.settings
         stateLock.unlock()
         if changedSize {
-            receiveQueue.async { [weak self] in
-                self?.assembler = FrameAssembler(maxAgeSeconds: Self.age(for: state.settings))
-            }
+            // The receive loop owns the assembler and never returns, so a block
+            // queued behind it would never run. It asks for the rebuild instead.
+            stateLock.lock()
+            pendingAssemblerAge = Self.age(for: state.settings)
+            stateLock.unlock()
         }
         if let error = state.error {
             DispatchQueue.main.async { [weak view] in view?.setStatus(error) }
@@ -598,10 +615,10 @@ final class ClientSession {
     func requestSettings(_ settings: StreamSettings) {
         do {
             let clean = try settings.validated()
-            stateLock.lock(); requestedSettings = clean; stateLock.unlock()
-                receiveQueue.async { [weak self] in
-                self?.assembler = FrameAssembler(maxAgeSeconds: Self.age(for: clean))
-            }
+            stateLock.lock()
+            requestedSettings = clean
+            pendingAssemblerAge = Self.age(for: clean)
+            stateLock.unlock()
             _ = control.send(configure: clean)
         } catch {
             DispatchQueue.main.async { [weak view] in view?.setStatus(String(describing: error)) }
@@ -640,6 +657,7 @@ final class ClientSession {
         while true {
             stateLock.lock(); let alive = running; stateLock.unlock()
             guard alive else { break }
+            applyPendingAssemblerWork()
             guard let packet = receiver.receive(timeout: 0.2) else {
                 assembler.expireStale()
                 decodeInOrder(assembler.pull())
@@ -721,9 +739,24 @@ final class ClientSession {
         DispatchQueue.main.async { [weak self] in
             self?.view.setStatus("Reconnecting video…")
         }
-        receiveQueue.async { [weak self] in self?.assembler.reset() }
+        stateLock.lock(); pendingReset = true; stateLock.unlock()
         _ = control.sendRequestKeyframe()
         NSLog("dz: video silent for %.1fs, asking for a fresh start", idle)
+    }
+
+    /// Rebuilds or resets the assembler, on the queue that owns it.
+    private func applyPendingAssemblerWork() {
+        stateLock.lock()
+        let newAge = pendingAssemblerAge
+        pendingAssemblerAge = nil
+        let reset = pendingReset
+        pendingReset = false
+        stateLock.unlock()
+        if let newAge {
+            assembler = FrameAssembler(maxAgeSeconds: newAge)
+        } else if reset {
+            assembler.reset()
+        }
     }
 
     /// One frame, in the order the assembler released it.
@@ -732,8 +765,26 @@ final class ClientSession {
         do {
             guard let frame = try decoder.decode(whole) else { return }
             if let bgra = try display?.convert(frame) {
-                let view = self.view
-                DispatchQueue.main.async { view.display(bgra) }
+                // One frame waits for the main thread, and a newer one replaces
+                // it. Queueing a block per frame let a slow renderer build an
+                // unbounded backlog of 8 MB buffers and keep the view alive
+                // after the session stopped.
+                stateLock.lock()
+                pendingDisplay = bgra
+                let needsDispatch = !displayDispatchPending
+                if needsDispatch { displayDispatchPending = true }
+                stateLock.unlock()
+                if needsDispatch {
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self else { return }
+                        self.stateLock.lock()
+                        let next = self.pendingDisplay
+                        self.pendingDisplay = nil
+                        self.displayDispatchPending = false
+                        self.stateLock.unlock()
+                        if let next { self.view.display(next) }
+                    }
+                }
             } else {
                 NSLog("dz: could not convert a decoded frame for display")
             }
@@ -762,5 +813,8 @@ final class ClientSession {
         // The receive socket holds the video port. Without this a second
         // session in the same launch cannot bind it.
         receiver.close()
+        // The player was only ever started, never stopped, so the audio device
+        // stayed open after every session.
+        audioPlayer.stop()
     }
 }

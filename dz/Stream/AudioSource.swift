@@ -15,7 +15,7 @@ import Foundation
 import CoreMedia
 import ScreenCaptureKit
 
-final class AudioSource: NSObject, SCStreamOutput {
+final class AudioSource: NSObject, SCStreamOutput, SCStreamDelegate {
     /// Called with each captured block of audio.
     var onAudio: ((CMSampleBuffer) -> Void)?
     var onError: ((Error) -> Void)?
@@ -43,7 +43,7 @@ final class AudioSource: NSObject, SCStreamOutput {
         config.channelCount = Int(AudioSettings.channels)
 
         let stream = SCStream(filter: SCContentFilter(display: display, excludingWindows: []),
-                              configuration: config, delegate: nil)
+                              configuration: config, delegate: self)
         try stream.addStreamOutput(self, type: .audio, sampleHandlerQueue: queue)
         try await stream.startCapture()
         self.stream = stream

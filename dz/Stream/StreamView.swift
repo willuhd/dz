@@ -27,6 +27,8 @@ final class StreamView: NSView {
     private var statusLayer: CATextLayer?
     private var framesSeen = 0
     private var frameAspect: Double = 16.0 / 9.0
+    private var lastFrameWidth = 0
+    private var lastFrameHeight = 0
     /// Show the status line even though frames have been drawn.
     private var statusForced = false
     /// Set by teardown. Any frame still in flight is dropped rather than
@@ -180,6 +182,14 @@ final class StreamView: NSView {
         currentFrame = buffer
         let w = CVPixelBufferGetWidth(buffer), h = CVPixelBufferGetHeight(buffer)
         if w > 0, h > 0 { frameAspect = Double(w) / Double(h) }
+        // A texture cache keeps the images it made, and those images belong to
+        // the pool they came from. After a resolution change the old pool is
+        // gone but its surfaces would stay pinned here.
+        if w > 0, h > 0, w != lastFrameWidth || h != lastFrameHeight {
+            lastFrameWidth = w
+            lastFrameHeight = h
+            if let cache = textureCache { CVMetalTextureCacheFlush(cache, 0) }
+        }
         framesSeen += 1
         let first = framesSeen == 1
         stateLock.unlock()
@@ -195,15 +205,32 @@ final class StreamView: NSView {
     }
 
     private func buildPipeline(device: MTLDevice, pixelFormat: MTLPixelFormat) {
-        guard let library = try? device.makeLibrary(source: StreamShaders.source, options: nil),
-              let vertexFn = library.makeFunction(name: "vertex_main"),
-              let fragmentFn = library.makeFunction(name: "fragment_main") else { return }
+        let library: MTLLibrary
+        do {
+            library = try device.makeLibrary(source: StreamShaders.source, options: nil)
+        } catch {
+            NSLog("dz: shader failed to compile: %@", String(describing: error))
+            return
+        }
+        guard let vertexFn = library.makeFunction(name: "vertex_main"),
+              let fragmentFn = library.makeFunction(name: "fragment_main") else {
+            NSLog("dz: shader is missing its entry points")
+            return
+        }
 
         let descriptor = MTLRenderPipelineDescriptor()
         descriptor.vertexFunction = vertexFn
         descriptor.fragmentFunction = fragmentFn
         descriptor.colorAttachments[0].pixelFormat = pixelFormat
-        pipeline = try? device.makeRenderPipelineState(descriptor: descriptor)
+        do {
+            pipeline = try device.makeRenderPipelineState(descriptor: descriptor)
+        } catch {
+            // Saying so is the difference between a black window and a
+            // diagnosable one: a transient failure used to be permanent and
+            // silent, because nothing ever tried again.
+            NSLog("dz: render pipeline failed: %@", String(describing: error))
+            pipeline = nil
+        }
     }
 
     override func draw(_ dirtyRect: NSRect) {
@@ -221,9 +248,11 @@ final class StreamView: NSView {
             DispatchQueue.main.async { [weak self] in self?.renderNow() }
             return
         }
+        // Build first, then look: the guard came before the only constructor,
+        // so one failed build left a black window for the rest of the launch.
+        setupIfNeeded()
         guard pipeline != nil else { return }
         drawCount += 1
-        setupIfNeeded()
         updateDrawableSize()
         guard let device, let queue, let pipeline, let textureCache,
               let metalLayer,

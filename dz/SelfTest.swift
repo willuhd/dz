@@ -382,6 +382,13 @@ enum SelfTest {
         window.contentView = view
         window.makeKeyAndOrderFront(nil)
         view.setStatus("check")
+        // Let the status line and the window settle first: both draw, so a
+        // baseline taken afterwards is what makes the counters below mean the
+        // frame arrived rather than the window opening.
+        let settle = Date().addingTimeInterval(0.3)
+        while Date() < settle { RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.02)) }
+        let drawsBefore = view.drawCount
+        let presentsBefore = view.presentCount
 
         // The real path: an encoded frame, decoded, converted for display, and
         // only then handed to the view. A hand-made buffer skips the two stages
@@ -426,7 +433,10 @@ enum SelfTest {
         let until = Date().addingTimeInterval(1.5)
         while Date() < until { RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.02)) }
 
-        say("  draws " + String(view.drawCount) + ", presents " + String(view.presentCount))
+        let drewFrame = view.drawCount > drawsBefore && view.presentCount > presentsBefore
+        say("  frame drew " + String(view.drawCount - drawsBefore) + " time(s), presented "
+            + String(view.presentCount - presentsBefore) + " time(s); total "
+            + String(view.drawCount) + "/" + String(view.presentCount))
 
         // Closing is the part that used to take the process down.
         view.prepareForTeardown()
@@ -435,7 +445,8 @@ enum SelfTest {
         while Date() < afterClose { RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.02)) }
         say("  closed without crashing")
 
-        return view.drawCount > 0 && view.presentCount > 0 ? 0 : 1
+        if !drewFrame { say("  FAIL: the frame was handed to the view and never presented") }
+        return drewFrame ? 0 : 1
     }
 
     // MARK: - encode benchmark

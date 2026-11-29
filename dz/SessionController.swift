@@ -111,8 +111,11 @@ final class SessionController: NSObject {
         hostState = nil
         do {
             let session = try HostSession(settings: settings, displayID: displayID)
-            session.onStateChange = { [weak self] in
+            // The session owns this closure, so capturing it strongly made a
+            // cycle: stop() cleared the property and nothing was ever released.
+            session.onStateChange = { [weak self, weak session] in
                 DispatchQueue.main.async {
+                    guard let session else { return }
                     self?.hostState = session.state
                     self?.onChange?()
                 }
@@ -150,10 +153,32 @@ final class SessionController: NSObject {
             onChange?()
             return
         }
-        do {
-            let session = try ClientSession(settings: settings, host: address)
-            session.onStateChange = { [weak self] in
+        let clean = (try? settings.validated()) ?? settings
+        // The connect goes off the main thread: a name that resolves but never
+        // answers would otherwise hold the menubar and the panel until the
+        // kernel gave up. The session itself is built on main, because its view
+        // is AppKit.
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            do {
+                let channel = try ControlChannel(host: address, port: 47901)
                 DispatchQueue.main.async {
+                    guard let self else { channel.close(); return }
+                    guard self.role == nil else { channel.close(); return }
+                    self.finishConnect(channel: channel, settings: clean)
+                }
+            } catch {
+                DispatchQueue.main.async { self?.present(error, title: "Could not connect") }
+            }
+        }
+    }
+
+    /// Builds the session around a connection that is already established.
+    private func finishConnect(channel: ControlChannel, settings: StreamSettings) {
+        do {
+            let session = try ClientSession(settings: settings, channel: channel)
+            session.onStateChange = { [weak self, weak session] in
+                DispatchQueue.main.async {
+                    guard let session else { return }
                     self?.hostState = session.hostState
                     self?.onChange?()
                 }
@@ -165,6 +190,7 @@ final class SessionController: NSObject {
             session.start()
             onChange?()
         } catch {
+            channel.close()
             present(error, title: "Could not connect")
         }
     }
