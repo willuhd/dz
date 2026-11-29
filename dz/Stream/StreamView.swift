@@ -2,12 +2,17 @@
 //  StreamView.swift
 //  dz
 //
-//  Draws decoded frames. A CAMetalLayer takes the CVPixelBuffer straight from
-//  the decoder through a texture cache, so a frame goes from dav1d to the
-//  screen without a CPU copy or a colour conversion.
+//  Draws decoded frames. The decoder's buffer is wrapped as a Metal texture
+//  through a texture cache, so the picture is uploaded rather than copied, and
+//  the frame is presented from the next drawable.
 //
-//  The shader is compiled at runtime rather than from a .metal file: it is
-//  fifteen lines and this keeps the target free of another build setting.
+//  Rendering is driven explicitly, from the frame, the resize and the status
+//  change. AppKit never calls draw for a view whose backing layer is a
+//  CAMetalLayer, so a render path that lived there would simply never run.
+//
+//  The shader is compiled at runtime rather than from a .metal file: it is a
+//  dozen lines and this keeps the target free of another build setting. A
+//  failure to compile or to build the pipeline is logged rather than swallowed.
 //
 
 import Cocoa

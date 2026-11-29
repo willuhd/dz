@@ -2,10 +2,10 @@
 //  PixelFormat.swift
 //  dz
 //
-//  ScreenCaptureKit hands back BGRA. SVT-AV1 takes three separate planes with
-//  their own strides, so this converts straight to planar I420 rather than
+//  Capture hands back a bi-planar buffer. SVT-AV1 takes three separate planes
+//  with their own strides, so this converts straight to planar I420 rather than
 //  NV12: converting to NV12 first would mean de-interleaving chroma by hand
-//  afterwards, and getting that wrong yields a valid bitstream with wrong
+//  afterwards, and getting that wrong yields a valid bitstream with the wrong
 //  colours, which no amount of frame counting would catch.
 //
 
@@ -70,7 +70,7 @@ final class I420Converter {
         return buffer
     }
 
-    /// Returns an NV12 buffer for the given BGRA frame.
+    /// Returns a planar I420 buffer for the given frame.
     func convert(_ source: CVPixelBuffer) throws -> CVPixelBuffer {
         guard let session else { throw PixelFormatError.session(0) }
         let width = CVPixelBufferGetWidth(source)
