@@ -99,6 +99,78 @@ final class OpusDecoder {
     }
 }
 
+/// Host side: gathers captured samples and emits Opus packets of a fixed size.
+final class AudioPipe {
+    private let encoder: OpusEncoder
+    private var pending: [Int16] = []
+    private let frameSamples = Int(AudioSettings.frameSamples)
+
+    init() throws { encoder = try OpusEncoder() }
+
+    /// Returns one packet for every complete 20 ms frame that is now available.
+    func push(_ samples: [Int16]) -> [Data] {
+        pending.append(contentsOf: samples)
+        let perFrame = frameSamples * Int(AudioSettings.channels)
+        var packets: [Data] = []
+        while pending.count >= perFrame {
+            let frame = Array(pending.prefix(perFrame))
+            pending.removeFirst(perFrame)
+            if let packet = try? frame.withUnsafeBufferPointer({ try encoder.encode($0.baseAddress!) }) {
+                packets.append(packet)
+            }
+        }
+        // A stream that has stalled should not replay stale audio later.
+        if pending.count > perFrame * 20 { pending.removeAll() }
+        return packets
+    }
+}
+
+/// Client side: plays decoded frames.
+final class AudioPlayer {
+    private let engine = AVAudioEngine()
+    private let player = AVAudioPlayerNode()
+    private let format: AVAudioFormat?
+    private var started = false
+
+    init() {
+        format = AVAudioFormat(commonFormat: .pcmFormatInt16,
+                               sampleRate: Double(AudioSettings.sampleRate),
+                               channels: AVAudioChannelCount(AudioSettings.channels),
+                               interleaved: true)
+        guard let format else { return }
+        engine.attach(player)
+        engine.connect(player, to: engine.mainMixerNode, format: format)
+        engine.mainMixerNode.outputVolume = 1
+    }
+
+    func play(_ samples: [Int16]) {
+        guard let format, !samples.isEmpty else { return }
+        if !started {
+            do { try engine.start() } catch {
+                NSLog("dz: could not start audio output: %@", String(describing: error))
+                return
+            }
+            player.play()
+            started = true
+        }
+        let frames = AVAudioFrameCount(samples.count / Int(AudioSettings.channels))
+        guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frames),
+              let channel = buffer.int16ChannelData else { return }
+        buffer.frameLength = frames
+        samples.withUnsafeBufferPointer { source in
+            guard let base = source.baseAddress else { return }
+            channel[0].update(from: base, count: samples.count)
+        }
+        player.scheduleBuffer(buffer, completionHandler: nil)
+    }
+
+    func stop() {
+        player.stop()
+        engine.stop()
+        started = false
+    }
+}
+
 /// Converts captured audio to the fixed format Opus wants.
 enum AudioInput {
     /// The PCM the encoder needs, from any buffer the capture layer hands over.

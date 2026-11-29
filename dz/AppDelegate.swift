@@ -39,9 +39,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         popover.animates = true
         popover.contentSize = NSSize(width: 380, height: 360)
         popVC.onHeight = { [weak self] h in
-            // The popover sizes itself. The page is decoupled from it, so this
-            // changes the window without reflowing the content.
-            self?.popover.contentSize = NSSize(width: 380, height: h)
+            self?.animatePopoverHeight(to: h)
         }
 
         // Permissions are prompted from the popover's grant button, never on launch.
@@ -73,6 +71,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     // MARK: - session control
+
+    private var heightAnimation: Timer?
+
+    /// Animates the popover between two heights by stepping its own content
+    /// size.
+    ///
+    /// The window frame is never touched. A popover sizes itself from
+    /// contentSize and will reposition itself whenever it likes, so moving its
+    /// frame means fighting it and losing. Stepping the value it already
+    /// honours gets the animation, and because the page is laid out at its
+    /// final height once and pinned to the top, the window reveals it instead
+    /// of reflowing it.
+    private func animatePopoverHeight(to height: CGFloat) {
+        let from = popover.contentSize.height
+        guard abs(from - height) > 0.5 else { return }
+        heightAnimation?.invalidate()
+        let steps = 8
+        var step = 0
+        heightAnimation = Timer.scheduledTimer(withTimeInterval: 0.016, repeats: true) { [weak self] timer in
+            guard let self else { timer.invalidate(); return }
+            step += 1
+            let t = min(1.0, Double(step) / Double(steps))
+            let eased = 1 - pow(1 - t, 3)
+            let current = from + (height - from) * CGFloat(eased)
+            self.popover.contentSize = NSSize(width: 380, height: current)
+            if step >= steps { timer.invalidate() }
+        }
+    }
 
     private func showSessionMenu() {
         let menu = NSMenu()

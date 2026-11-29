@@ -76,10 +76,12 @@ enum ControlMessage: Codable {
     case configure(StreamSettings)
     /// The client could not decode and needs a fresh reference point.
     case requestKeyframe
+    /// One Opus frame of the host's system audio.
+    case audio(Data)
     case hostState(HostSessionState)
 
-    private enum CodingKeys: String, CodingKey { case kind, input, stats, clipboard, configure, hostState, requestKeyframe }
-    private enum Kind: String, Codable { case input, stats, clipboard, configure, hostState, requestKeyframe }
+    private enum CodingKeys: String, CodingKey { case kind, input, stats, clipboard, configure, hostState, requestKeyframe, audio }
+    private enum Kind: String, Codable { case input, stats, clipboard, configure, hostState, requestKeyframe, audio }
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
@@ -90,6 +92,7 @@ enum ControlMessage: Codable {
         case .configure: self = .configure(try container.decode(StreamSettings.self, forKey: .configure))
         case .hostState: self = .hostState(try container.decode(HostSessionState.self, forKey: .hostState))
         case .requestKeyframe: self = .requestKeyframe
+        case .audio: self = .audio(try container.decode(Data.self, forKey: .audio))
         }
     }
 
@@ -113,6 +116,9 @@ enum ControlMessage: Codable {
             try container.encode(state, forKey: .hostState)
         case .requestKeyframe:
             try container.encode(Kind.requestKeyframe, forKey: .kind)
+        case .audio(let packet):
+            try container.encode(Kind.audio, forKey: .kind)
+            try container.encode(packet, forKey: .audio)
         }
     }
 }

@@ -34,5 +34,9 @@
 	<string>Menubar remote desktop and computer use for macOS.</string>
 	<key>NSPrincipalClass</key>
 	<string>NSApplication</string>
+	<key>NSAudioCaptureUsageDescription</key>
+	<string>dz streams the system audio of this Mac to the Mac you are controlling it from.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>dz streams audio from this Mac to the Mac you are controlling it from.</string>
 </dict>
 </plist>

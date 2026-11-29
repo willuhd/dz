@@ -164,6 +164,8 @@ final class ControlChannel {
     func send(hostState: HostSessionState) -> Bool { enqueue(.hostState(hostState)) }
     @discardableResult
     func sendRequestKeyframe() -> Bool { enqueue(.requestKeyframe) }
+    @discardableResult
+    func send(audio: Data) -> Bool { enqueue(.audio(audio)) }
 
     private func enqueue(_ message: ControlMessage) -> Bool {
         guard let framed = ControlFraming.encode(message) else { return false }

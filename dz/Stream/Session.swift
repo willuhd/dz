@@ -38,6 +38,8 @@ final class HostSession {
     private var sender: VideoSender?
     private let senderLock = NSLock()
     private var control: ControlChannel?
+    private let audioPipe = try? AudioPipe()
+    private let audioQueue = DispatchQueue(label: "dz.audio", qos: .userInteractive)
 
     private let clipboard = ClipboardSync()
     private let encodeQueue = DispatchQueue(label: "dz.encode", qos: .userInteractive)
@@ -122,6 +124,8 @@ final class HostSession {
                 self.acceptConfiguration(requested)
             case .requestKeyframe:
                 self.encodeQueue.async { self.encoder?.requestKeyframe() }
+            case .audio:
+                break
             case .stats, .hostState:
                 break
             }
@@ -244,6 +248,17 @@ final class HostSession {
         nextSource.onError = { error in
             NSLog("dz: capture error: %@", "\(error)")
         }
+        // Audio rides the control channel: small frames, useless late, and the
+        // channel is already ordered.
+        nextSource.onAudio = { [weak self] buffer in
+            guard let self, let pipe = self.audioPipe else { return }
+            guard let samples = AudioInput.samples(from: buffer) else { return }
+            self.audioQueue.async {
+                for packet in pipe.push(samples) {
+                    _ = self.control?.send(audio: packet)
+                }
+            }
+        }
         Task { [weak self] in
             do {
                 try await nextSource.start()
@@ -339,6 +354,8 @@ final class ClientSession {
     private let receiveQueue = DispatchQueue(label: "dz.receive", qos: .userInteractive)
     private let display = try? DisplayConverter()
     private let clipboard = ClipboardSync()
+    private let audioDecoder = try? OpusDecoder()
+    private let audioPlayer = AudioPlayer()
     private let loopFinished = DispatchSemaphore(value: 0)
     private var loopRunning = false
     private var lastKeyframeRequest = Date.distantPast
@@ -389,6 +406,10 @@ final class ClientSession {
                 self.acceptHostState(state)
             case .clipboard(let payload):
                 self.clipboard.apply(payload)
+            case .audio(let packet):
+                if let samples = try? self.audioDecoder?.decode(packet) {
+                    self.audioPlayer.play(samples)
+                }
             case .input, .configure, .requestKeyframe:
                 break
             }
