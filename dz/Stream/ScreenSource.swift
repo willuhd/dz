@@ -15,7 +15,6 @@ import Foundation
 import CoreMedia
 import CoreVideo
 import ScreenCaptureKit
-import AVFoundation
 
 enum CaptureError: Error, CustomStringConvertible {
     case noDisplay
@@ -36,12 +35,9 @@ final class ScreenSource: NSObject, SCStreamOutput {
     var onFrame: ((CVPixelBuffer) -> Void)?
     /// Called once per capture error, so the host can surface it in the UI.
     var onError: ((Error) -> Void)?
-    /// Called with each block of captured system audio.
-    var onAudio: ((CMSampleBuffer) -> Void)?
 
     private var stream: SCStream?
     private let queue = DispatchQueue(label: "dz.capture", qos: .userInteractive)
-    private let audioQueue = DispatchQueue(label: "dz.capture.audio", qos: .userInteractive)
     private let settings: StreamSettings
     private let displayID: CGDirectDisplayID
 
@@ -74,8 +70,6 @@ final class ScreenSource: NSObject, SCStreamOutput {
         config.height = settings.height
         config.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
         config.showsCursor = false
-        config.capturesAudio = true
-        config.excludesCurrentProcessAudio = true
         config.captureResolution = .best
         config.queueDepth = 3
         // Pin the cadence instead of accepting whatever the display does.
@@ -84,7 +78,6 @@ final class ScreenSource: NSObject, SCStreamOutput {
         let stream = SCStream(filter: filter, configuration: config, delegate: nil)
         do {
             try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
-            try? stream.addStreamOutput(self, type: .audio, sampleHandlerQueue: audioQueue)
             try await stream.startCapture()
         } catch {
             throw CaptureError.stream(error.localizedDescription)
@@ -103,11 +96,6 @@ final class ScreenSource: NSObject, SCStreamOutput {
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer,
                 of type: SCStreamOutputType) {
-        if type == .audio {
-            guard sampleBuffer.isValid else { return }
-            onAudio?(sampleBuffer)
-            return
-        }
         guard type == .screen, sampleBuffer.isValid else { return }
         // .idle means the screen did not change; sending it again would spend
         // bits on a picture the client already has.

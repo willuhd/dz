@@ -39,6 +39,7 @@ final class HostSession {
     private let senderLock = NSLock()
     private var control: ControlChannel?
     private var audioPipe: AudioPipe?
+    private var audioSource: AudioSource?
     private let audioQueue = DispatchQueue(label: "dz.audio", qos: .userInteractive)
 
     private let clipboard = ClipboardSync()
@@ -237,6 +238,21 @@ final class HostSession {
         encoder = nil
 
         audioPipe = try? AudioPipe(bitrate: accepted.audioKbps * 1000)
+        audioSource?.stop()
+        let nextAudio = AudioSource(displayID: displayID)
+        // Audio rides the control channel: small frames, useless late, and the
+        // channel is already ordered.
+        nextAudio.onAudio = { [weak self] buffer in
+            guard let self, let pipe = self.audioPipe else { return }
+            guard let samples = AudioInput.samples(from: buffer), !samples.isEmpty else { return }
+            self.audioQueue.async {
+                for packet in pipe.push(samples) {
+                    _ = self.control?.send(audio: packet)
+                }
+            }
+        }
+        audioSource = nextAudio
+        Task { try? await nextAudio.start() }
         let nextEncoder = try AV1Encoder(settings: accepted)
         let nextSource = ScreenSource(settings: accepted, displayID: displayID)
         encoder = nextEncoder
@@ -249,17 +265,7 @@ final class HostSession {
         nextSource.onError = { error in
             NSLog("dz: capture error: %@", "\(error)")
         }
-        // Audio rides the control channel: small frames, useless late, and the
-        // channel is already ordered.
-        nextSource.onAudio = { [weak self] buffer in
-            guard let self, let pipe = self.audioPipe else { return }
-            guard let samples = AudioInput.samples(from: buffer), !samples.isEmpty else { return }
-            self.audioQueue.async {
-                for packet in pipe.push(samples) {
-                    _ = self.control?.send(audio: packet)
-                }
-            }
-        }
+
         Task { [weak self] in
             do {
                 try await nextSource.start()
@@ -334,6 +340,8 @@ final class HostSession {
         clipboard.stop()
         statsTimer?.cancel()
         statsTimer = nil
+        audioSource?.stop()
+        audioSource = nil
         encodeQueue.sync {
             source?.stop()
             source = nil

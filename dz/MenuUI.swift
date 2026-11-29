@@ -140,6 +140,10 @@ final class PopoverVC: NSViewController, WKNavigationDelegate, WKScriptMessageHa
             let eased = 1 - pow(1 - t, 3)
             let current = self.animatingFrom + (self.animatingTo - self.animatingFrom) * CGFloat(eased)
             self.heightConstraint.constant = current
+            // The page must not drift upward while the panel is shorter than
+            // it. Resetting the offset every frame is what actually holds the
+            // content still; turning elasticity off only stops it bouncing.
+            self.webView.enclosingScrollView?.contentView.scroll(to: .zero)
             self.onHeight?(current)
             if self.animateStep >= self.animateSteps { timer.invalidate() }
         }

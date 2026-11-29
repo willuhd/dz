@@ -68,9 +68,12 @@ final class AV1Encoder {
         // visible as a hitch and as lower quality everywhere else. The client
         // asks for one when it actually needs it, which is what a lost frame
         // is. Sunshine configures libsvtav1 the same way, with keyint=-1.
-        // -1 disables intra updates entirely but the library rejects it with
-        // CBR, so this is a count far beyond any session length instead.
-        cfg.intra_period_length = 1_000_000
+        // Five seconds rather than never. No periodic keyframe at all leaves
+        // recovery depending purely on an on-demand one being honoured, and a
+        // client that loses a frame then waits forever asking for the same
+        // thing. Five seconds is rare enough to stop costing quality on every
+        // second and often enough that a stalled client heals on its own.
+        cfg.intra_period_length = Int32(self.settings.frameRate * 5)
 
         let set = svt_av1_enc_set_parameter(handle, &cfg)
         guard set == EB_ErrorNone else { throw EncodeError.setup("set_parameter(\(set.rawValue))") }
