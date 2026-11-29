@@ -499,6 +499,9 @@ final class ClientSession {
     private var nextRecoveryAt = Date.distantPast
     private var recoveryBackoff: TimeInterval = 0.4
     private(set) var videoResets = 0
+    /// Frames decoded in the last second, as the panel and title report it.
+    private(set) var receivedFps: Double = 0
+    private var framesAtLastSecond = 0
     /// True between deciding the video path is silent and a frame arriving.
     private(set) var videoStalled = false
     private var lastExpireMicros: UInt64 = 0
@@ -675,6 +678,15 @@ final class ClientSession {
                 while let ready = assembler.pull() { decodeInOrder(ready) }
             }
         }
+    }
+
+    /// Called once a second with the running frame count, so the title can
+    /// report a rate rather than a total.
+    func noteSecond(shown: Int) {
+        stateLock.lock()
+        receivedFps = Double(max(0, shown - framesAtLastSecond))
+        framesAtLastSecond = shown
+        stateLock.unlock()
     }
 
     /// Asks the host for a fresh starting point, once per backoff step.

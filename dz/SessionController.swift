@@ -75,6 +75,7 @@ final class SessionController: NSObject {
             out["latencyMs"] = client?.lastLatencyMs ?? 0
             out["latencyPeakMs"] = client?.latencyPeak ?? 0
             out["videoResets"] = client?.videoResets ?? 0
+            out["receivedFps"] = client?.receivedFps ?? 0
             if let stats = client?.hostStats {
                 out["sent"] = stats.packetsSent
                 out["mbps"] = stats.mbps
@@ -285,9 +286,16 @@ final class SessionController: NSObject {
             // Whatever the video path decides is what the title says. Counting
             // frames here as well meant two opinions about whether the picture
             // was stalled, and this one lagged by three seconds.
+            let shown = client.framesShown
+            client.noteSecond(shown: shown)
             let stalled = client.videoStalled
+            let name = self.activeProfileName ?? "Remote"
+            let mbps = client.hostStats?.mbps ?? 0
+            let fps = client.receivedFps
             DispatchQueue.main.async {
-                self.window?.title = stalled ? "dz — reconnecting video…" : "dz"
+                self.window?.title = stalled
+                    ? name + " — reconnecting…"
+                    : name + " — " + String(format: "%.1f", mbps) + " Mbps — " + String(format: "%.0f", fps) + " fps"
             }
         }
         timer.resume()
