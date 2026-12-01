@@ -389,16 +389,36 @@ final class DzEngine {
 
     func toolWindows(params: [String: Any]) -> [String: Any] {
         let pid = resolvePid(params: params)
-        let list = windowList(pid: pid, onscreenOnly: !(params["all"] as? Bool ?? false))
-        let slim = list.map { w -> [String: Any] in
+        let all = params["all"] as? Bool ?? false
+        let list = windowList(pid: pid, onscreenOnly: !all)
+        let slim = list.compactMap { w -> [String: Any]? in
+            let layer = intVal(w["layer"])
+            let bounds = w["bounds"] as? [String: Any] ?? [:]
+            let kind = Self.windowKind(layer: layer, bounds: bounds)
+            // A menu bar, a Dock tile and a 0x0 helper are windows too. Anyone
+            // looking for "the one that just appeared" means a normal window and
+            // should not have to know which level that is.
+            if !all, kind != "normal" { return nil }
             var d: [String: Any] = ["wid": intVal(w["wid"]), "pid": intVal(w["pid"]),
-                                     "owner": w["owner"] as! String, "layer": intVal(w["layer"]),
-                                     "bounds": w["bounds"] as! [String: Any]]
+                                     "owner": w["owner"] as! String, "layer": layer,
+                                     "kind": kind, "onscreen": intVal(w["onscreen"]),
+                                     "bounds": bounds]
             if let wid = w["wid"] as? Int, let title = windowTitle(wid: UInt32(wid)) { d["title"] = title }
             return d
         }
         let payload: [String: Any] = ["windows": slim]
         return toolResultText(jsonText(payload), structured: payload)
+    }
+
+    /// Level zero is what a person would point at. Everything stacked above it
+    /// is the menu bar, the Dock, and the helpers apps keep off to the side.
+    static func windowKind(layer: Int, bounds: [String: Any]) -> String {
+        let width = (bounds["Width"] as? Double) ?? 0
+        let height = (bounds["Height"] as? Double) ?? 0
+        if width <= 0 || height <= 0 { return "empty" }
+        if layer == 0 { return "normal" }
+        if layer >= 20 { return "menu" }
+        return "panel"
     }
 
     func toolAcquire(params: [String: Any]) -> [String: Any] {
@@ -513,7 +533,18 @@ final class DzEngine {
         case .success(let value): snap = value.0; data = value.1
         case .failure(let f): return f.result
         }
-        let payload = snapshotPayload(snap, data: data, pid: s.pid)
+        var payload = snapshotPayload(snap, data: data, pid: s.pid)
+        // A named file outlives the call, which is what makes two captures
+        // comparable; the bytes in the result are for looking at now.
+        if let path = pString(params, "savePath"), !path.isEmpty {
+            let url = URL(fileURLWithPath: (path as NSString).expandingTildeInPath)
+            do {
+                try data.write(to: url)
+                payload["saved"] = url.path
+            } catch {
+                payload["saveError"] = String(describing: error)
+            }
+        }
         if let epoch = observationEpoch { ForegroundCoordinator.shared.noteObservation(at: epoch) }
         let caption = "screenshot wid=\(target.wid) image=\(snap.imageWidth)x\(snap.imageHeight) space=\(space.rawValue) bytes=\(data.count)"
         return toolResultImage(png: data, caption: caption, structured: payload)
@@ -739,11 +770,22 @@ final class DzEngine {
                 if dbl && i == 0 { usleep(80_000) }
             }
         }
+        // Where the click is aimed, so that a dismissal cannot pass for success:
+        // a menu row lives in a window of its own, and a click there closes the
+        // menu and returns nothing.
+        let hit = axElementAt(screen: mapped.screen)
         send()
         SessionStore.shared.saveCursor(sessionID: s.id, wid: target.wid, x: Double(mapped.screen.x), y: Double(mapped.screen.y))
         var payload: [String: Any] = ["ok": true, "scope": s.scope.rawValue,
                                        "at": [Int(mapped.screen.x), Int(mapped.screen.y)],
                                        "wid": Int(target.wid), "pid": Int(s.pid), "coordSpace": space.rawValue]
+        if let hit {
+            payload["hit"] = hit.title.isEmpty
+                ? ["role": hit.role]
+                : ["role": hit.role, "title": String(hit.title.prefix(60))]
+        } else {
+            payload["hit"] = "none"
+        }
         if foreground { payload["foreground"] = true }
         return toolResultText(jsonText(payload), structured: payload)
     }
@@ -775,7 +817,19 @@ final class DzEngine {
         case .failure(let f): return f.result
         }
         if let f = foregroundObservationFailure(s) { return f }
-        guard let code = pUInt16(params, "code") else { return errorResult("BAD_ARGS", "pass a valid key code 0...65535") }
+        let code: UInt16
+        if let name = pString(params, "key") {
+            guard let resolved = KeyNames.code(for: name) else {
+                return errorResult("BAD_ARGS", "no key named " + name.debugDescription,
+                                   hint: "Use one of " + KeyNames.examples + ", or pass code.")
+            }
+            code = resolved
+        } else if let given = pUInt16(params, "code") {
+            code = given
+        } else {
+            return errorResult("BAD_ARGS", "pass key or code",
+                               hint: "key takes a name such as return or down; code takes a virtual key code.")
+        }
         let foreground = s.scope == .foreground
         let bg = !foreground
         let hold = clampInt(pInt(params, "holdMs"), 0, 10_000, bg ? 300 : 50)
@@ -955,6 +1009,9 @@ final class DzEngine {
                 wid = requested
             }
         }
+        // A window lease reads that window. The whole app, menu bar included, is
+        // a read too, and it is where an open menu's items live.
+        if params["appRoot"] as? Bool ?? false { wid = nil }
         guard let result = axDump(sessionID: s.id, pid: pid, wid: wid, maxDepth: depth, limit: limit,
                                   deadline: Date().addingTimeInterval(10)) else {
             return errorResult("AX_UNAVAILABLE", "could not read the accessibility tree",
@@ -964,7 +1021,31 @@ final class DzEngine {
             return errorResult("AX_TIMEOUT", "the accessibility walk exceeded 10 seconds",
                                hint: "Retry with a lower depth/maxNodes or use screenshots.")
         }
-        return toolResultText(result.text)
+        guard let (nodes, truncated, _) = AXIndexStore.shared.nodes(sessionID: s.id) else {
+            return toolResultText("no nodes")
+        }
+        // What this index belongs to. press resolves against this snapshot, so
+        // its scope and size have to be in the answer rather than in a doc.
+        let scope = wid == nil ? "app" : "window"
+        var header = "scope=\(scope) pid=\(pid) nodes=\(nodes.count)"
+        if let wid { header += " wid=\(wid)" }
+        if truncated { header += " truncated" }
+        if (pString(params, "format") ?? "text").lowercased() == "json" {
+            var payload: [String: Any] = ["scope": scope, "pid": Int(pid),
+                                          "nodeCount": nodes.count, "truncated": truncated,
+                                          "nodes": nodes.map(axNodeJSON)]
+            if let wid { payload["wid"] = Int(wid) }
+            return toolResultText(header, structured: payload)
+        }
+        return toolResultText(header + "\n" + result.text)
+    }
+
+    /// A node in one line, for an error that has to be actionable as it is.
+    private func nodeDescription(_ n: AXNode) -> String {
+        var text = n.role
+        if !n.title.isEmpty { text += " " + String(n.title.prefix(60)).debugDescription }
+        if let p = n.pos { text += String(format: " at %.0f,%.0f", p.x, p.y) }
+        return text
     }
 
     func toolPress(params: [String: Any]) -> [String: Any] {
@@ -975,50 +1056,26 @@ final class DzEngine {
         }
         if let f = foregroundObservationFailure(s) { return f }
         guard let idx = pInt(params, "index") else { return errorResult("BAD_ARGS", "pass index") }
-        let depth = clampInt(pInt(params, "depth"), 1, 64, 8)
-        let limit = clampInt(pInt(params, "maxNodes"), 1, 20_000, 4000)
-        let pid: Int32
-        var wid: UInt32? = nil
-        if s.scope == .window {
-            if let requested = pUInt32(params, "wid"), requested != 0, requested != s.wid {
-                return errorResult("WINDOW_NOT_LEASED", "this lease owns window \(s.wid ?? 0), not \(requested)")
-            }
-            pid = s.pid
-            wid = s.wid
-        } else if s.scope == .foreground {
-            guard let requested = pUInt32(params, "wid"), requested != 0,
-                  let owner = windowOwnerPid(wid: requested) else {
-                return errorResult("NO_TARGET", "foreground AX needs a window id")
-            }
-            pid = owner
-            wid = requested
-        } else {
-            pid = s.pid
-            if let requested = pUInt32(params, "wid"), requested != 0 {
-                guard windowOwnerPid(wid: requested) == s.pid else {
-                    return errorResult("WINDOW_NOT_OWNED", "window \(requested) does not belong to this app lease")
-                }
-                wid = requested
-            }
-        }
-        guard AXIndexStore.shared.build(sessionID: s.id, pid: pid, wid: wid, maxDepth: depth, limit: limit,
-                                        deadline: Date().addingTimeInterval(10)),
-              let (nodes, _, timedOut) = AXIndexStore.shared.nodes(sessionID: s.id) else {
-            return errorResult("AX_UNAVAILABLE", "could not build the accessibility tree")
-        }
-        if timedOut {
-            return errorResult("AX_TIMEOUT", "the accessibility walk exceeded 10 seconds",
-                               hint: "Retry with a lower depth/maxNodes or use screenshots.")
+        // The tree ax returned, not a fresh walk: an index only means something
+        // in the snapshot it came from. An open menu or a new window renumbers
+        // everything, and walking again here turned a stale index into "title
+        // mismatch at index 11" with nothing to act on.
+        guard let (nodes, _, _) = AXIndexStore.shared.nodes(sessionID: s.id) else {
+            return errorResult("AX_NOT_READ", "press resolves its index against the tree ax returned, and ax has not run",
+                               hint: "Call ax, then press the index it printed.")
         }
         guard idx >= 0, idx < nodes.count else {
-            return errorResult("BAD_INDEX", "index \(idx) is out of range 0...\(max(0, nodes.count - 1))")
+            return errorResult("BAD_INDEX", "index \(idx) is out of range 0...\(max(0, nodes.count - 1))",
+                               hint: "Call ax again; the tree this index came from had \(nodes.count) nodes.")
         }
         let n = nodes[idx]
+        let described = nodeDescription(n)
         if let wantRole = pString(params, "expectRole"), wantRole != n.role {
-            return errorResult("GUARD_ROLE", "index \(idx) is \(n.role), expected \(wantRole)")
+            return errorResult("GUARD_ROLE", "index \(idx) is \(described), not \(wantRole)")
         }
         if let wantTitle = pString(params, "expectTitle"), !n.title.localizedCaseInsensitiveContains(wantTitle) {
-            return errorResult("GUARD_TITLE", "title mismatch at index \(idx)")
+            return errorResult("GUARD_TITLE", "index \(idx) is \(described), not a title containing \"\(wantTitle)\"",
+                               hint: "Call ax again and press the index it prints now.")
         }
         let r = AXUIElementPerformAction(n.ref, kAXPressAction as CFString)
         let payload: [String: Any] = ["ok": r == .success, "index": idx, "role": n.role,

@@ -135,6 +135,41 @@ private func axWalk(_ el: AXUIElement, depth: Int, maxDepth: Int, limit: Int,
     }
 }
 
+/// The element under a screen point, so a click can say what it landed on.
+///
+/// A menu row lives in a window of its own and a posted click there dismisses
+/// the menu without failing, so the point is the only honest report of what
+/// happened.
+func axElementAt(screen: CGPoint) -> (role: String, title: String)? {
+    let system = AXUIElementCreateSystemWide()
+    AXUIElementSetMessagingTimeout(system, 0.5)
+    var element: AXUIElement?
+    guard AXUIElementCopyElementAtPosition(system, Float(screen.x), Float(screen.y), &element) == .success,
+          let element else { return nil }
+    var role: AnyObject?
+    AXUIElementCopyAttributeValue(element, kAXRoleAttribute as CFString, &role)
+    var title = ""
+    for attr in [kAXTitleAttribute, kAXDescriptionAttribute, kAXValueAttribute] as [CFString] {
+        var value: AnyObject?
+        if AXUIElementCopyAttributeValue(element, attr, &value) == .success,
+           let text = value as? String, !text.isEmpty {
+            title = text
+            break
+        }
+    }
+    return ((role as? String) ?? "?", title)
+}
+
+/// One node as data, for a consumer that would otherwise parse the text dump.
+func axNodeJSON(_ n: AXNode) -> [String: Any] {
+    var out: [String: Any] = ["index": n.idx, "role": n.role]
+    if !n.title.isEmpty { out["title"] = String(n.title.prefix(120)) }
+    if let p = n.pos { out["x"] = Double(p.x); out["y"] = Double(p.y) }
+    if let s = n.size { out["width"] = Double(s.width); out["height"] = Double(s.height) }
+    if !n.actions.isEmpty { out["actions"] = n.actions }
+    return out
+}
+
 func axDump(sessionID: String, pid: Int32, wid: UInt32?, maxDepth: Int, limit: Int,
             deadline: Date? = nil) -> (text: String, timedOut: Bool)? {
     guard AXIndexStore.shared.build(sessionID: sessionID, pid: pid, wid: wid, maxDepth: maxDepth,

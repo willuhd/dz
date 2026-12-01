@@ -190,6 +190,9 @@ final class ForegroundCoordinator {
         let startedAt: Date
     }
 
+    /// How long a request waits for someone at the menubar.
+    static let approvalTimeout: TimeInterval = 120
+
     private let lock = NSLock()
     var onChange: (() -> Void)?
     private var pending: Pending?
@@ -235,7 +238,7 @@ final class ForegroundCoordinator {
         lock.unlock()
         onChange?()
 
-        if semaphore.wait(timeout: .now() + 120) == .timedOut {
+        if semaphore.wait(timeout: .now() + Self.approvalTimeout) == .timedOut {
             lock.lock()
             if pending?.requestId == p.requestId {
                 pending = nil
@@ -373,21 +376,27 @@ final class ForegroundCoordinator {
 
     func status() -> [String: Any] {
         lock.lock(); defer { lock.unlock() }
+        var out: [String: Any]
         if let a = active {
             let observation = !hasObservation ? "needs-screenshot"
                 : (observedEpoch == humanEpoch ? "clean" : "stale")
-            let d: [String: Any] = ["mode": "active", "requestId": a.requestId,
-                                    "sessionId": a.sessionID, "agent": a.agent,
-                                    "app": "This Mac", "observation": observation,
-                                    "startedAt": Int(a.startedAt.timeIntervalSince1970 * 1000)]
-            return d
+            out = ["mode": "active", "requestId": a.requestId,
+                   "sessionId": a.sessionID, "agent": a.agent,
+                   "app": "This Mac", "observation": observation,
+                   "startedAt": Int(a.startedAt.timeIntervalSince1970 * 1000)]
+        } else if let p = pending {
+            out = ["mode": "pending", "requestId": p.requestId, "agent": p.agent,
+                   "reason": p.reason, "app": "This Mac",
+                   "requestedAt": Int(p.requestedAt.timeIntervalSince1970 * 1000)]
+        } else {
+            out = ["mode": "idle"]
         }
-        if let p = pending {
-            return ["mode": "pending", "requestId": p.requestId, "agent": p.agent,
-                    "reason": p.reason, "app": "This Mac",
-                    "requestedAt": Int(p.requestedAt.timeIntervalSince1970 * 1000)]
-        }
-        return ["mode": "idle"]
+        // A request is answered by a person at the menubar, or not at all. Saying
+        // so is what keeps an agent from spending a turn on a prompt nobody sees.
+        out["approval"] = "ask"
+        out["requiresHuman"] = true
+        out["timeoutMs"] = Int(Self.approvalTimeout * 1000)
+        return out
     }
 
     private func teardown(_ a: Active) {
