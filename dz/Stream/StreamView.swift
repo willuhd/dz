@@ -72,10 +72,11 @@ final class StreamView: NSView {
         metalLayer.pixelFormat = .bgra8Unorm
         metalLayer.framebufferOnly = true
         metalLayer.isOpaque = true
-        metalLayer.allowsNextDrawableTimeout = false
-        // The drawable fills the layer by default, which stretched a stream
-        // whose shape differs from the window.
-        metalLayer.contentsGravity = .resizeAspect
+        // Left at its default, which lets nextDrawable give up and return nil.
+        // Turning the timeout off makes a window that is not being composited -
+        // a Space switch, a minimised window, a sleeping display - park the main
+        // thread inside Metal, and that is also the thread every key event and
+        // the session event tap run on.
         CVMetalTextureCacheCreate(kCFAllocatorDefault, nil, device, nil, &textureCache)
         buildPipeline(device: device, pixelFormat: metalLayer.pixelFormat)
 
@@ -103,6 +104,7 @@ final class StreamView: NSView {
             return
         }
         tornDown = true
+        NotificationCenter.default.removeObserver(self)
         removeInputTap()
         removeKeyFallback()
         // Never leave the pointer hidden behind us.
@@ -176,6 +178,23 @@ final class StreamView: NSView {
         super.viewDidChangeBackingProperties()
         updateDrawableSize()
         needsDisplay = true
+    }
+
+    /// True while the window is being composited.
+    ///
+    /// AppKit's visible flag is not the same thing: a window is still visible on
+    /// a Space that is not the active one, and the compositor is not handing out
+    /// drawables then.
+    private var isComposited: Bool {
+        guard let window, window.isVisible else { return false }
+        return window.occlusionState.contains(.visible)
+    }
+
+    /// Coming back on screen draws the newest frame, because nothing was drawn
+    /// while it was away.
+    @objc private func windowOcclusionChanged(_ notification: Notification) {
+        guard let window = notification.object as? NSWindow, window == self.window else { return }
+        if window.occlusionState.contains(.visible) { renderNow() }
     }
 
 
@@ -256,6 +275,9 @@ final class StreamView: NSView {
             DispatchQueue.main.async { [weak self] in self?.renderNow() }
             return
         }
+        // Drawing to a window nobody is compositing is what turned a Space
+        // switch into a stall, so it is skipped rather than waited out.
+        guard isComposited else { return }
         // Build first, then look: the guard came before the only constructor,
         // so one failed build left a black window for the rest of the launch.
         setupIfNeeded()
@@ -271,6 +293,7 @@ final class StreamView: NSView {
         stateLock.lock()
         let frame = currentFrame
         stateLock.unlock()
+        let viewport = pictureViewport(drawableSize: metalLayer.drawableSize)
 
         let pass = MTLRenderPassDescriptor()
         pass.colorAttachments[0].texture = drawable.texture
@@ -292,6 +315,7 @@ final class StreamView: NSView {
             if let textureRef, let texture = CVMetalTextureGetTexture(textureRef) {
                 encoder.setRenderPipelineState(pipeline)
                 encoder.setFragmentTexture(texture, index: 0)
+                encoder.setViewport(viewport)
                 encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
             }
         }
@@ -329,6 +353,12 @@ final class StreamView: NSView {
         applyPointerCapture()
         installInputTap()
         installKeyFallback()
+        NotificationCenter.default.removeObserver(self)
+        if let window {
+            NotificationCenter.default.addObserver(self, selector: #selector(windowOcclusionChanged(_:)),
+                                                   name: NSWindow.didChangeOcclusionStateNotification,
+                                                   object: window)
+        }
     }
 
     private var inputTap: InputTap?
@@ -438,6 +468,22 @@ final class StreamView: NSView {
         }
         let height = bounds.width / frameAspect
         return CGRect(x: 0, y: (bounds.height - height) / 2, width: bounds.width, height: height)
+    }
+
+    /// The same rect in the units the render pass understands.
+    ///
+    /// The triangle covers the drawable, so the viewport is what decides the
+    /// picture's shape: aimed at `pictureRect`, the frame is drawn at the
+    /// stream's aspect and the clear colour is left around it. Fullscreen
+    /// therefore letterboxes instead of stretching the picture away from the
+    /// pointer, which is mapped through the same rect.
+    private func pictureViewport(drawableSize: CGSize) -> MTLViewport {
+        let rect = pictureRect
+        let scale = Double(drawableSize.width) / Double(max(bounds.width, 1))
+        func pixels(_ value: CGFloat) -> Double { (Double(value) * scale).rounded() }
+        return MTLViewport(originX: pixels(rect.minX), originY: pixels(rect.minY),
+                           width: max(1, pixels(rect.width)), height: max(1, pixels(rect.height)),
+                           znear: 0, zfar: 1)
     }
 
     /// Position in the session, normalised 0...1 across the picture.
