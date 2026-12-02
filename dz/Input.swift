@@ -16,8 +16,6 @@ enum KeyNames {
         "home": 115, "end": 119, "pageup": 116, "pagedown": 121,
         "f1": 122, "f2": 120, "f3": 99, "f4": 118, "f5": 96, "f6": 97,
         "f7": 98, "f8": 100, "f9": 101, "f10": 109, "f11": 103, "f12": 111,
-        "-": 27, "=": 24, "[": 33, "]": 30, "\\": 42, ";": 41, "'": 39,
-        ",": 43, ".": 47, "/": 44, "`": 50,
     ]
     /// One row per physical key, which is not alphabetical.
     private static let single: [Character: UInt16] = [
@@ -27,11 +25,36 @@ enum KeyNames {
         "j": 38, "k": 40, "n": 45, "m": 46,
         "1": 18, "2": 19, "3": 20, "4": 21, "6": 22, "5": 23, "9": 25,
         "7": 26, "8": 28, "0": 29,
+        " ": 49, "-": 27, "=": 24, "[": 33, "]": 30, "\\": 42, ";": 41,
+        "'": 39, ",": 43, ".": 47, "/": 44, "`": 50,
+    ]
+    /// What those same keys type with shift held.
+    private static let shifted: [Character: UInt16] = [
+        "~": 50, "!": 18, "@": 19, "#": 20, "$": 21, "%": 23, "^": 22,
+        "&": 26, "*": 28, "(": 25, ")": 29, "_": 27, "+": 24, "{": 33,
+        "}": 30, "|": 42, ":": 41, "\"": 39, "<": 43, ">": 47, "?": 44,
     ]
     static func code(for name: String) -> UInt16? {
         let key = name.trimmingCharacters(in: .whitespaces).lowercased()
         if let code = named[key] { return code }
         if key.count == 1, let character = key.first, let code = single[character] { return code }
+        return nil
+    }
+
+    struct TypingKey {
+        let code: UInt16
+        let shift: Bool
+    }
+
+    /// The key that types this character on the ANSI layout.
+    ///
+    /// Typing posts a keycode as well as the text, because an app that reads
+    /// keycodes saw nothing at all in a character-only event.
+    static func typingKey(for character: Character) -> TypingKey? {
+        if let code = single[character] { return TypingKey(code: code, shift: false) }
+        if let code = shifted[character] { return TypingKey(code: code, shift: true) }
+        let lowered = Character(String(character).lowercased())
+        if lowered != character, let code = single[lowered] { return TypingKey(code: code, shift: true) }
         return nil
     }
     static let examples = "return, escape, tab, space, delete, up, down, left, right, home, end, pageup, pagedown, f1-f12, a-z, 0-9"
@@ -57,9 +80,23 @@ func routeMouse(_ e: CGEvent, wid: UInt32, pid: Int32, local: CGPoint, clickStat
         _ = fn(e, local)
     }
     let F = { (v: Int) -> CGEventField in CGEventField(rawValue: UInt32(v))! }
-    e.setIntegerValueField(CGEventField(rawValue: 1)!, value: clickState)
-    e.setIntegerValueField(CGEventField(rawValue: 2)!, value: 0)
-    e.setIntegerValueField(CGEventField(rawValue: 7)!, value: 3)
+    e.setIntegerValueField(.mouseEventClickState, value: clickState)
+    // Pressure is a double, and an integer zero is a press that never
+    // happened, which WebKit will not turn into a click. The subtype is
+    // deliberately left alone: it used to be 3, kCGEventMouseSubtypeTouch, and
+    // a touch-subtype event never becomes a pointer event for page content.
+    // AppKit controls ignored both fields, which is why clicks in chrome
+    // worked and clicks on a web page did nothing.
+    switch e.type {
+    case .leftMouseDown, .rightMouseDown, .otherMouseDown,
+         .leftMouseDragged, .rightMouseDragged, .otherMouseDragged:
+        e.setDoubleValueField(.mouseEventPressure, value: 1)
+    default:
+        e.setDoubleValueField(.mouseEventPressure, value: 0)
+    }
+    // Fields the window server uses and does not document: the window the
+    // event belongs to, the group it arrived in, and the pid it is aimed at.
+    // They are what delivers the event to a window that is not frontmost.
     e.setIntegerValueField(F(51), value: Int64(wid))
     e.setIntegerValueField(F(58), value: group)
     e.setIntegerValueField(F(91), value: Int64(wid))
@@ -119,6 +156,15 @@ func typeText(_ text: String, pid: Int32, bg: Bool) {
     for ch in text {
         if ch == "\n" || ch == "\r" { postKey(36, pid: pid, bg: bg, holdMs: 15); continue }
         if ch == "\t" { postKey(48, pid: pid, bg: bg, holdMs: 15); continue }
+        // A keycode as well as the text: an app that reads keycodes saw nothing
+        // in a character-only event carrying virtualKey 0, which is why typing
+        // into a web page did nothing while its shortcuts worked.
+        if let key = KeyNames.typingKey(for: ch) {
+            postCharacter(key, text: String(ch), pid: pid, bg: bg)
+            usleep(4_000)
+            continue
+        }
+        // Off the ANSI layout, so characters are all a posted event can carry.
         for chunk in utf16Chunks(String(ch)) {
             var u = chunk
             guard let dn = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: true),
@@ -131,5 +177,20 @@ func typeText(_ text: String, pid: Int32, bg: Bool) {
         }
         usleep(4_000)
     }
+}
+
+/// One character, as the key that types it, carrying its text as well.
+private func postCharacter(_ key: KeyNames.TypingKey, text: String, pid: Int32, bg: Bool) {
+    let flags: CGEventFlags = key.shift ? .maskShift : []
+    guard let down = CGEvent(keyboardEventSource: nil, virtualKey: key.code, keyDown: true),
+          let up = CGEvent(keyboardEventSource: nil, virtualKey: key.code, keyDown: false) else { return }
+    tagSynthetic(down); tagSynthetic(up)
+    down.flags = flags
+    up.flags = flags
+    var units = Array(text.utf16)
+    down.keyboardSetUnicodeString(stringLength: units.count, unicodeString: &units)
+    up.keyboardSetUnicodeString(stringLength: units.count, unicodeString: &units)
+    if bg { postToPid(down, pid: pid); postToPid(up, pid: pid) }
+    else { down.post(tap: .cghidEventTap); up.post(tap: .cghidEventTap) }
 }
 
