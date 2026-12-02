@@ -8,6 +8,20 @@ final class Sky {
     var SLEventPostToPid: (@convention(c) (Int32, CGEvent) -> Int32)?
     var CGEventSetWindowLocationFn: (@convention(c) (CGEvent, CGPoint) -> Int32)?
     var AXGetWindowFn: (@convention(c) (AXUIElement, UnsafeMutablePointer<CGWindowID>) -> Int32)?
+    /// The window server activation record and the lookups that name a
+    /// window's process. Private, and the only way to mark a window as the one
+    /// receiving input without moving the user's focus to it.
+    var SLPSPostEventRecordTo: (@convention(c) (UnsafeMutableRawPointer, UnsafeMutableRawPointer) -> Int32)?
+    var getProcessForPID: (@convention(c) (Int32, UnsafeMutableRawPointer) -> Int32)?
+    var mainConnectionID: (@convention(c) () -> UInt32)?
+    var getWindowOwner: (@convention(c) (UInt32, UInt32, UnsafeMutablePointer<UInt32>) -> Int32)?
+    var getConnectionPSN: (@convention(c) (UInt32, UnsafeMutableRawPointer) -> Int32)?
+
+    private struct PSN { var high: UInt32 = 0; var low: UInt32 = 0 }
+    private let activationLock = NSLock()
+    private var lastActivation: [String: Date] = [:]
+    private var deactivationTimer: DispatchSourceTimer?
+
     init() {
         let path = "/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight"
         guard let h = dlopen(path, RTLD_NOW) else { return }
@@ -19,9 +33,111 @@ final class Sky {
         if let p = p {
             CGEventSetWindowLocationFn = unsafeBitCast(p, to: ((@convention(c) (CGEvent, CGPoint) -> Int32)?.self))
         }
-        if let as2 = dlopen("/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices", RTLD_NOW),
-           let q = dlsym(as2, "_AXUIElementGetWindow") {
-            AXGetWindowFn = unsafeBitCast(q, to: ((@convention(c) (AXUIElement, UnsafeMutablePointer<CGWindowID>) -> Int32)?.self))
+        if let as2 = dlopen("/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices", RTLD_NOW) {
+            if let q = dlsym(as2, "_AXUIElementGetWindow") {
+                AXGetWindowFn = unsafeBitCast(q, to: ((@convention(c) (AXUIElement, UnsafeMutablePointer<CGWindowID>) -> Int32)?.self))
+            }
+            if let g = dlsym(as2, "GetProcessForPID") {
+                getProcessForPID = unsafeBitCast(g, to: ((@convention(c) (Int32, UnsafeMutableRawPointer) -> Int32)?.self))
+            }
+        }
+        SLPSPostEventRecordTo = unsafeBitCast(dlsym(h, "SLPSPostEventRecordTo"),
+                                              to: ((@convention(c) (UnsafeMutableRawPointer, UnsafeMutableRawPointer) -> Int32)?.self))
+        mainConnectionID = unsafeBitCast(dlsym(h, "CGSMainConnectionID"), to: ((@convention(c) () -> UInt32)?.self))
+        getWindowOwner = unsafeBitCast(dlsym(h, "SLSGetWindowOwner"),
+                                       to: ((@convention(c) (UInt32, UInt32, UnsafeMutablePointer<UInt32>) -> Int32)?.self))
+        getConnectionPSN = unsafeBitCast(dlsym(h, "SLSGetConnectionPSN"),
+                                         to: ((@convention(c) (UInt32, UnsafeMutableRawPointer) -> Int32)?.self))
+    }
+
+    /// The process serial number that owns a window.
+    ///
+    /// A window is activated through its owner's connection, not through the
+    /// pid: the same app can hold several connections and only one of them is
+    /// the one this window answers to.
+    private func psn(forWindow wid: UInt32, pid: Int32) -> [UInt8]? {
+        var psn = [UInt8](repeating: 0, count: 8)
+        if let connection = mainConnectionID, let owner = getWindowOwner, let getPSN = getConnectionPSN {
+            var ownerConnection: UInt32 = 0
+            if owner(connection(), wid, &ownerConnection) == 0, ownerConnection != 0 {
+                let ok = psn.withUnsafeMutableBytes { getPSN(ownerConnection, $0.baseAddress!) }
+                if ok == 0 { return psn }
+            }
+        }
+        guard let getPSN = getProcessForPID else { return nil }
+        let ok = psn.withUnsafeMutableBytes { getPSN(pid, $0.baseAddress!) }
+        return ok == 0 ? psn : nil
+    }
+
+    /// Posts the activation record, which marks a window as the one receiving
+    /// input without bringing it forward.
+    ///
+    /// Activation is two halves in the window server. This is the first: the
+    /// app believes it is active, its accessibility reports frontmost, and a
+    /// view that refuses a click for an inactive app now accepts it. The
+    /// second half - raising the window and dragging Spaces after it - is
+    /// `SLPSSetFrontProcessWithOptions`, which is deliberately never called.
+    @discardableResult
+    func setActive(_ active: Bool, pid: Int32, wid: UInt32) -> Bool {
+        guard let post = SLPSPostEventRecordTo, wid != 0, let target = psn(forWindow: wid, pid: pid) else {
+            return false
+        }
+        var record = [UInt8](repeating: 0, count: 0xf8)
+        record[0x04] = 0xf8
+        record[0x08] = 0x0d
+        record[0x3c] = UInt8(truncatingIfNeeded: wid)
+        record[0x3d] = UInt8(truncatingIfNeeded: wid >> 8)
+        record[0x3e] = UInt8(truncatingIfNeeded: wid >> 16)
+        record[0x3f] = UInt8(truncatingIfNeeded: wid >> 24)
+        record[0x8a] = active ? 0x01 : 0x02
+        // Only the target is touched. Sending the deactivation record to the
+        // current front process as well makes the user's key window resign,
+        // and reactivating it does not give the key back: their typing is then
+        // dropped until they click the window themselves.
+        let result = target.withUnsafeBytes { post(UnsafeMutableRawPointer(mutating: $0.baseAddress!), &record) }
+        return result == 0
+    }
+
+    /// Holds the activated state for the burst of events that follows.
+    ///
+    /// An app left believing it is active keeps reporting itself frontmost, so
+    /// the state is released once the events stop. A sequence of clicks and
+    /// keys inside a couple of seconds shares one activation.
+    @discardableResult
+    func beginBackgroundInput(pid: Int32, wid: UInt32) -> Bool {
+        let key = "\(pid):\(wid)"
+        activationLock.lock()
+        let stale = Date().timeIntervalSince(lastActivation[key] ?? .distantPast) > 1
+        lastActivation[key] = Date()
+        startDeactivationTimer()
+        activationLock.unlock()
+        guard stale else { return true }
+        return setActive(true, pid: pid, wid: wid)
+    }
+
+    private func startDeactivationTimer() {
+        guard deactivationTimer == nil else { return }
+        let timer = DispatchSource.makeTimerSource(queue: DispatchQueue(label: "dz.sky.activation"))
+        timer.schedule(deadline: .now() + 0.25, repeating: 0.25)
+        timer.setEventHandler { [weak self] in self?.deactivateIdle() }
+        timer.resume()
+        deactivationTimer = timer
+    }
+
+    private func deactivateIdle() {
+        activationLock.lock()
+        let now = Date()
+        let stale = lastActivation.filter { now.timeIntervalSince($0.value) > 1.5 }.map(\.key)
+        for key in stale { lastActivation.removeValue(forKey: key) }
+        if lastActivation.isEmpty {
+            deactivationTimer?.cancel()
+            deactivationTimer = nil
+        }
+        activationLock.unlock()
+        for key in stale {
+            let parts = key.split(separator: ":")
+            guard parts.count == 2, let pid = Int32(parts[0]), let wid = UInt32(parts[1]) else { continue }
+            _ = setActive(false, pid: pid, wid: wid)
         }
     }
 }

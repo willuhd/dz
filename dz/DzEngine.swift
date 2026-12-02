@@ -749,8 +749,39 @@ final class DzEngine {
         let local = CGPoint(x: mapped.screen.x - target.bounds.minX, y: mapped.screen.y - target.bounds.minY)
         let group = Int64(Date().timeIntervalSince1970 * 1000) % 100000
 
+        /// The gesture a real click is preceded by: a move to the point, then a
+        /// press outside every window.
+        ///
+        /// A target that filters synthetic input wants a gesture that started
+        /// before the click arrives, and a press at (-1, -1) opens one without
+        /// hitting any element.
+        func primer() {
+            guard bg else { return }
+            if let move = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved,
+                                  mouseCursorPosition: mapped.screen, mouseButton: .left) {
+                routeMouse(move, wid: target.wid, pid: s.pid, local: local, clickState: 0, phase: 2, group: group)
+                postToPid(move, pid: s.pid)
+            }
+            usleep(10_000)
+            let away = CGPoint(x: -1, y: -1)
+            for (type, phase) in [(CGEventType.leftMouseDown, Int64(1)), (CGEventType.leftMouseUp, Int64(2))] {
+                guard let event = CGEvent(mouseEventSource: nil, mouseType: type,
+                                          mouseCursorPosition: away, mouseButton: .left) else { continue }
+                routeMouse(event, wid: target.wid, pid: s.pid, local: away, clickState: 1, phase: phase, group: group)
+                postToPid(event, pid: s.pid)
+            }
+        }
+
         func send() {
             if foreground { warpCursor(to: mapped.screen) }
+            if bg {
+                // Mark the window as the one receiving input, without raising
+                // it, then open a gesture the way a real click is preceded.
+                // Without the first, a web view treats the click as the
+                // activation click it never got and drops it.
+                Sky.shared.beginBackgroundInput(pid: s.pid, wid: target.wid)
+                primer()
+            }
             let (downType, upType, button): (CGEventType, CGEventType, CGMouseButton) =
                 right ? (.rightMouseDown, .rightMouseUp, .right) : (.leftMouseDown, .leftMouseUp, .left)
             let clicks = dbl ? 2 : 1
@@ -761,8 +792,8 @@ final class DzEngine {
                                        mouseCursorPosition: mapped.screen, mouseButton: button) else { continue }
                 tagSynthetic(down); tagSynthetic(up)
                 if bg {
-                    routeMouse(down, wid: target.wid, pid: s.pid, local: local, clickState: Int64(i + 1), group: group)
-                    routeMouse(up, wid: target.wid, pid: s.pid, local: local, clickState: Int64(i + 1), group: group)
+                    routeMouse(down, wid: target.wid, pid: s.pid, local: local, clickState: Int64(i + 1), phase: 3, group: group)
+                    routeMouse(up, wid: target.wid, pid: s.pid, local: local, clickState: Int64(i + 1), phase: 3, group: group)
                     postToPid(down, pid: s.pid); usleep(30_000); postToPid(up, pid: s.pid)
                 } else {
                     down.post(tap: .cghidEventTap); usleep(30_000); up.post(tap: .cghidEventTap)
@@ -881,7 +912,7 @@ final class DzEngine {
             tagSynthetic(e)
             e.location = mapped.screen
             if bg {
-                routeMouse(e, wid: target.wid, pid: s.pid, local: local, clickState: 0, group: 0)
+                routeMouse(e, wid: target.wid, pid: s.pid, local: local, clickState: 0, phase: 2, group: 0)
                 postToPid(e, pid: s.pid)
             } else {
                 e.post(tap: .cghidEventTap)
@@ -946,7 +977,7 @@ final class DzEngine {
             tagSynthetic(e)
             if bg {
                 let local = CGPoint(x: p.x - target.bounds.minX, y: p.y - target.bounds.minY)
-                routeMouse(e, wid: target.wid, pid: s.pid, local: local, clickState: 1, group: group)
+                routeMouse(e, wid: target.wid, pid: s.pid, local: local, clickState: 1, phase: 3, group: group)
             }
             return e
         }
@@ -955,6 +986,7 @@ final class DzEngine {
         }
         let work = {
             if foreground { warpCursor(to: from.screen) }
+            if bg { Sky.shared.beginBackgroundInput(pid: s.pid, wid: target.wid) }
             if let d = event(.leftMouseDown, from.screen) { send(d) }
             if startHold > 0 { usleep(UInt32(startHold * 1000)) }
             for i in 1...steps {

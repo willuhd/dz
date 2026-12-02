@@ -74,19 +74,27 @@ func postToPid(_ e: CGEvent, pid: Int32) -> Int32 {
     e.postToPid(pid)
     return 0
 }
-func routeMouse(_ e: CGEvent, wid: UInt32, pid: Int32, local: CGPoint, clickState: Int64, group: Int64) {
+/// Stamps an event the way a real click is stamped, for delivery into a window
+/// that is not frontmost.
+///
+/// `phase` marks where the event sits in the gesture: 1 the primer press, 2 the
+/// move and the primer release, 3 the click itself. A click that arrives with
+/// no gesture behind it is dropped by some targets as a synthetic event.
+func routeMouse(_ e: CGEvent, wid: UInt32, pid: Int32, local: CGPoint,
+                clickState: Int64, phase: Int64, group: Int64) {
     tagSynthetic(e)
     if let fn = Sky.shared.CGEventSetWindowLocationFn {
         _ = fn(e, local)
     }
     let F = { (v: Int) -> CGEventField in CGEventField(rawValue: UInt32(v))! }
+    e.setIntegerValueField(F(0), value: phase)
     e.setIntegerValueField(.mouseEventClickState, value: clickState)
-    // Pressure is a double, and an integer zero is a press that never
-    // happened, which WebKit will not turn into a click. The subtype is
-    // deliberately left alone: it used to be 3, kCGEventMouseSubtypeTouch, and
-    // a touch-subtype event never becomes a pointer event for page content.
-    // AppKit controls ignored both fields, which is why clicks in chrome
-    // worked and clicks on a web page did nothing.
+    e.setIntegerValueField(F(3), value: 0)
+    // NSEventSubtypeTouch: this is what makes AppKit read the event's window
+    // number out of field 51 rather than looking for one on the pointer.
+    e.setIntegerValueField(F(7), value: 3)
+    // Pressure is a double: written as an integer zero it is a press that
+    // never happened, and a web view will not turn that into a click.
     switch e.type {
     case .leftMouseDown, .rightMouseDown, .otherMouseDown,
          .leftMouseDragged, .rightMouseDragged, .otherMouseDragged:
@@ -112,7 +120,8 @@ func postMouseMoved(pid: Int32, wid: UInt32, local: CGPoint, screen: CGPoint, bg
                           mouseCursorPosition: screen, mouseButton: .left) else { return }
     tagSynthetic(e)
     if bg {
-        routeMouse(e, wid: wid, pid: pid, local: local, clickState: 0, group: group)
+        Sky.shared.beginBackgroundInput(pid: pid, wid: wid)
+        routeMouse(e, wid: wid, pid: pid, local: local, clickState: 0, phase: 2, group: group)
         postToPid(e, pid: pid)
     } else {
         e.post(tap: .cghidEventTap)
