@@ -176,6 +176,14 @@ final class ControlChannel {
 
     @discardableResult
     func send(_ event: InputEvent) -> Bool { enqueue(.input(event)) }
+
+    /// Sends one event in the packed form, which is where the bytes went.
+    @discardableResult
+    func sendPacked(_ event: InputEvent) -> Bool {
+        let framed = ControlFraming.encode(input: event)
+        writeQueue.async { [weak self] in self?.write(framed) }
+        return true
+    }
     @discardableResult
     func send(stats: SessionStats) -> Bool { enqueue(.stats(stats)) }
     @discardableResult

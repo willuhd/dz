@@ -115,12 +115,14 @@ final class HostSession {
 
     var state: HostSessionState {
         stateLock.lock(); defer { stateLock.unlock() }
-        return HostSessionState(hostName: HostName.current(),
-                                displays: displays,
-                                displayID: displayID,
-                                settings: settings,
-                                configured: configured,
-                                error: configurationError)
+        var state = HostSessionState(hostName: HostName.current(),
+                                     displays: displays,
+                                     displayID: displayID,
+                                     settings: settings,
+                                     configured: configured,
+                                     error: configurationError)
+        state.binaryInput = true
+        return state
     }
 
     private func currentSender() -> VideoSender? {
@@ -482,6 +484,37 @@ final class HostSession {
     }
 }
 
+/// Holds input for one run-loop turn and drops pointer moves a newer one has
+/// replaced.
+///
+/// A mouse move is only worth sending if it is still the newest position when
+/// it leaves: at display rate they are most of the control channel, and the
+/// ones in between describe somewhere the pointer already left.
+final class InputCoalescer {
+    var send: ((InputEvent) -> Void)?
+    private var pending: [InputEvent] = []
+    private var scheduled = false
+
+    func submit(_ event: InputEvent) {
+        let continues = event.kind == .mouseMove || event.kind == .mouseDrag
+        if continues, let last = pending.last, last.kind == event.kind {
+            pending[pending.count - 1] = event
+        } else {
+            pending.append(event)
+        }
+        guard !scheduled else { return }
+        scheduled = true
+        DispatchQueue.main.async { [weak self] in self?.flush() }
+    }
+
+    private func flush() {
+        scheduled = false
+        let events = pending
+        pending.removeAll(keepingCapacity: true)
+        for event in events { send?(event) }
+    }
+}
+
 // MARK: - Client
 
 final class ClientSession {
@@ -494,6 +527,7 @@ final class ClientSession {
     private let receiveQueue = DispatchQueue(label: "dz.receive", qos: .userInteractive)
     private let display = try? DisplayConverter()
     private let clipboard = ClipboardSync()
+    private let coalescer = InputCoalescer()
     private let audioDecoder = try? OpusDecoder()
     private let audioPlayer = AudioPlayer()
     private let loopFinished = DispatchSemaphore(value: 0)
@@ -559,9 +593,10 @@ final class ClientSession {
         self.view = StreamView(frame: NSRect(x: 0, y: 0, width: self.requestedSettings.width,
                                              height: self.requestedSettings.height))
 
-        view.onInput = { [weak control] event in
-            _ = control?.send(event)
+        view.onInput = { [weak self] event in
+            self?.coalescer.submit(event)
         }
+        coalescer.send = { [weak self] event in self?.sendInput(event) }
         control.onMessage = { [weak self] message in
             guard let self else { return }
             switch message {
@@ -585,6 +620,14 @@ final class ClientSession {
         }
         clipboard.start()
         control.startReading()
+    }
+
+    /// Sends one event, packed once the host has said it reads the format.
+    private func sendInput(_ event: InputEvent) {
+        stateLock.lock()
+        let packed = hostState?.binaryInput == true
+        stateLock.unlock()
+        if packed { _ = control.sendPacked(event) } else { _ = control.send(event) }
     }
 
     private static func age(for settings: StreamSettings) -> Double {

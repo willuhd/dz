@@ -58,6 +58,83 @@ struct InputEvent: Codable, Equatable {
     var isMouse: Bool { !isKey && kind != .scroll && kind != .gesture }
 }
 
+// MARK: – packed wire format
+/// The pointer and key events, packed.
+///
+/// A JSON mouse move is 267 bytes and almost all of it is the same key names
+/// over and over; this form is 24 and carries the same fields, byte aligned so
+/// every offset is readable in a hexdump. Positions are u16 across the window,
+/// which is finer than half precision at any size this streams, and deltas are
+/// quarter pixels.
+extension InputEvent {
+    /// Marks a frame as a packed event. JSON always starts with '{'.
+    static let packedMagic: UInt8 = 0xB1
+    /// Magic byte plus the twenty-three bytes an event occupies, padded to a
+    /// multiple of four.
+    static let packedSize = 24
+
+    private static let kinds: [Kind] = [.keyDown, .keyUp, .flagsChanged, .mouseMove,
+                                        .mouseDown, .mouseUp, .mouseDrag, .scroll,
+                                        .magnify, .gesture]
+
+    /// One event, without its magic byte.
+    var packed: [UInt8] {
+        var out = [UInt8](repeating: 0, count: Self.packedSize - 1)
+        out[0] = UInt8(Self.kinds.firstIndex(of: kind) ?? 0)
+        Self.store(UInt16(truncatingIfNeeded: code), into: &out, at: 1)
+        Self.store(UInt32(truncatingIfNeeded: flags) & 0xFF_FF_FF, into: &out, at: 3)
+        Self.store(Self.quantise(x), into: &out, at: 6)
+        Self.store(Self.quantise(y), into: &out, at: 8)
+        Self.store(Int16(clamping: Int((dx * 4).rounded())), into: &out, at: 10)
+        Self.store(Int16(clamping: Int((dy * 4).rounded())), into: &out, at: 12)
+        out[14] = phase
+        out[15] = min(momentumPhase, 3)
+        out[16] = (continuous ? 1 : 0) | (pointerConfined ? 2 : 0) | (isRepeat ? 4 : 0)
+        Self.store(Int16(clamping: Int((magnification * 10_000).rounded())), into: &out, at: 17)
+        Self.store(UInt32(truncatingIfNeeded: timestampMicros / 1000), into: &out, at: 19)
+        return out
+    }
+
+    static func unpack(_ body: ArraySlice<UInt8>) -> InputEvent? {
+        guard body.count >= packedSize - 1 else { return nil }
+        let bytes = Array(body)
+        var out = InputEvent(kind: kinds[Int(bytes[0]) % kinds.count])
+        out.code = load(UInt16.self, from: bytes, at: 1)
+        out.flags = UInt64(load(UInt32.self, from: bytes, at: 3) & 0xFF_FF_FF)
+        out.x = dequantise(load(UInt16.self, from: bytes, at: 6))
+        out.y = dequantise(load(UInt16.self, from: bytes, at: 8))
+        out.dx = Double(load(Int16.self, from: bytes, at: 10)) / 4
+        out.dy = Double(load(Int16.self, from: bytes, at: 12)) / 4
+        out.phase = bytes[14]
+        out.momentumPhase = bytes[15]
+        out.continuous = bytes[16] & 1 != 0
+        out.pointerConfined = bytes[16] & 2 != 0
+        out.isRepeat = bytes[16] & 4 != 0
+        out.magnification = Double(load(Int16.self, from: bytes, at: 17)) / 10_000
+        out.timestampMicros = UInt64(load(UInt32.self, from: bytes, at: 19)) * 1000
+        return out
+    }
+
+    private static func quantise(_ value: Double) -> UInt16 {
+        let scaled = (value * 65_535).rounded()
+        return UInt16(clamping: Int(scaled.isFinite ? scaled : 0))
+    }
+    private static func dequantise(_ value: UInt16) -> Double { Double(value) / 65_535 }
+
+    private static func store<T: FixedWidthInteger>(_ value: T, into bytes: inout [UInt8], at offset: Int) {
+        withUnsafeBytes(of: value.littleEndian) { raw in
+            for index in 0..<raw.count { bytes[offset + index] = raw[index] }
+        }
+    }
+    private static func load<T: FixedWidthInteger>(_ type: T.Type, from bytes: [UInt8], at offset: Int) -> T {
+        var value: T = 0
+        withUnsafeMutableBytes(of: &value) { raw in
+            for index in 0..<MemoryLayout<T>.size { raw[index] = bytes[offset + index] }
+        }
+        return T(littleEndian: value)
+    }
+}
+
 /// How the client hands its pointer to the session.
 enum PointerCapture {
     /// Cursor is hidden, confined and reported with deltas: for games and drags.

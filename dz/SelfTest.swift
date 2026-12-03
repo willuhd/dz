@@ -33,6 +33,7 @@ enum SelfTest {
         if !clipboardTest() { failures += 1 }
         if !orderingTest() { failures += 1 }
         if !audioTest() { failures += 1 }
+        if !inputCodecTest() { failures += 1 }
         if !keyframeTest() { failures += 1 }
         if !renderTest() { failures += 1 }
 
@@ -550,6 +551,35 @@ enum SelfTest {
         }
     }
 
+    // MARK: - input wire format
+
+    /// The packed event has to survive a round trip, or input silently
+    /// changes shape between a client and a host.
+    private static func inputCodecTest() -> Bool {
+        var event = InputEvent(kind: .mouseMove)
+        event.x = 0.51234
+        event.y = 0.41235
+        event.flags = CGEventFlags.maskCommand.rawValue
+        // Uptime in microseconds; milliseconds have to fit in 32 bits.
+        event.timestampMicros = 1_796_198_200_573
+        let body = event.packed
+        guard let back = InputEvent.unpack(body[...]) else {
+            say("  FAIL: packed event did not decode")
+            return false
+        }
+        let same = back.kind == event.kind
+            && abs(back.x - event.x) < 0.0001
+            && abs(back.y - event.y) < 0.0001
+            && back.flags == event.flags
+            && back.timestampMicros / 1000 == event.timestampMicros / 1000
+        let frames = InputEvent.packedSize + 4
+        guard same, frames <= 32 else {
+            say("  FAIL: packed event changed shape")
+            return false
+        }
+        say("  input: " + String(frames) + " bytes on the wire, round trip ok")
+        return true
+    }
     // MARK: - audio
 
     /// A tone has to survive Opus encode and decode, and the frames have to be

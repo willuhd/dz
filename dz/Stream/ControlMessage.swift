@@ -50,6 +50,9 @@ struct HostSessionState: Codable, Equatable {
     var settings: StreamSettings
     var configured: Bool
     var error: String?
+    /// Whether the host packs pointer events. Optional so a host that predates
+    /// the format still decodes, and a client that sees nil keeps sending JSON.
+    var binaryInput: Bool? = nil
 }
 
 extension HostSessionState {
@@ -132,6 +135,24 @@ enum ControlFraming {
     /// corruption and drop the whole session.
     static let maxFrameBytes = 24 * 1024 * 1024
 
+    /// A packed pointer event, framed like every other message.
+    ///
+    /// The body starts with a byte JSON never does, so a peer that does not
+    /// know the format skips the message instead of dropping the session.
+    static func encode(input event: InputEvent) -> Data {
+        var body = Data(capacity: InputEvent.packedSize)
+        body.append(InputEvent.packedMagic)
+        body.append(contentsOf: event.packed)
+        var out = Data(capacity: 4 + body.count)
+        let length = UInt32(body.count)
+        out.append(UInt8(truncatingIfNeeded: length >> 24))
+        out.append(UInt8(truncatingIfNeeded: length >> 16))
+        out.append(UInt8(truncatingIfNeeded: length >> 8))
+        out.append(UInt8(truncatingIfNeeded: length))
+        out.append(body)
+        return out
+    }
+
     static func encode(_ message: ControlMessage) -> Data? {
         guard let body = try? JSONEncoder().encode(message) else { return nil }
         var out = Data(capacity: 4 + body.count)
@@ -165,6 +186,10 @@ enum ControlFraming {
             let start = buffer.startIndex
             let body = buffer.subdata(in: (start + 4)..<(start + 4 + length))
             buffer.removeFirst(4 + length)
+            if body.first == InputEvent.packedMagic {
+                if let event = InputEvent.unpack([UInt8](body.dropFirst())[...]) { messages.append(.input(event)) }
+                continue
+            }
             if let message = try? JSONDecoder().decode(ControlMessage.self, from: body) {
                 messages.append(message)
             }
