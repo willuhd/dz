@@ -282,22 +282,27 @@ final class HostSession {
         source = nil
         encoder = nil
 
-        audioPipe = try? AudioPipe(bitrate: accepted.audioKbps * 1000)
         audioSource?.stop()
-        let nextAudio = AudioSource(displayID: displayID)
-        // Audio rides the control channel: small frames, useless late, and the
-        // channel is already ordered.
-        nextAudio.onAudio = { [weak self] buffer in
-            guard let self, let pipe = self.audioPipe, self.currentSender() != nil else { return }
-            guard let samples = AudioInput.samples(from: buffer), !samples.isEmpty else { return }
-            self.audioQueue.async {
-                for packet in pipe.push(samples) {
-                    _ = self.control?.send(audio: packet)
+        audioSource = nil
+        // Zero kbps is off: no capture stream, no encoder, no messages. Capture
+        // is the expensive half and it runs whether or not anything is audible.
+        audioPipe = accepted.audioKbps > 0 ? try? AudioPipe(bitrate: accepted.audioKbps * 1000) : nil
+        if accepted.audioKbps > 0 {
+            let nextAudio = AudioSource(displayID: displayID)
+            // Audio rides the control channel: small frames, useless late, and
+            // the channel is already ordered.
+            nextAudio.onAudio = { [weak self] buffer in
+                guard let self, let pipe = self.audioPipe, self.currentSender() != nil else { return }
+                guard let samples = AudioInput.samples(from: buffer), !samples.isEmpty else { return }
+                self.audioQueue.async {
+                    for packet in pipe.push(samples) {
+                        _ = self.control?.send(audio: packet)
+                    }
                 }
             }
+            audioSource = nextAudio
+            Task { try? await nextAudio.start() }
         }
-        audioSource = nextAudio
-        Task { try? await nextAudio.start() }
         let nextEncoder = try AV1Encoder(settings: accepted)
         let nextSource = ScreenSource(settings: accepted, displayID: displayID)
         encoder = nextEncoder

@@ -104,10 +104,24 @@ final class AudioPipe {
     private let encoder: OpusEncoder
     private var pending: [Int16] = []
     private let frameSamples = Int(AudioSettings.frameSamples)
+    /// A frame whose loudest sample is under this is silence: 64 of 32768 is
+    /// about -54 dBFS, below anything a speaker, a call or a player produces.
+    private static let silencePeak: Int16 = 64
+    /// How long sound has to be absent before sending stops, so the tail of a
+    /// phrase is not cut off. Frames are 20 ms.
+    private static let silenceHold = 25
+    private var quietFrames = 0
+    private var sending = true
 
     init(bitrate: Int) throws { encoder = try OpusEncoder(bitrate: bitrate) }
 
     /// Returns one packet for every complete 20 ms frame that is now available.
+    ///
+    /// ScreenCaptureKit delivers audio continuously whether or not anything is
+    /// playing, so silence would otherwise be encoded and carried at fifty
+    /// messages a second for the whole session. Nothing is sent while the
+    /// system is quiet; the receiver simply plays what arrives, and the first
+    /// packet after a pause resumes it.
     func push(_ samples: [Int16]) -> [Data] {
         pending.append(contentsOf: samples)
         let perFrame = frameSamples * Int(AudioSettings.channels)
@@ -115,6 +129,18 @@ final class AudioPipe {
         while pending.count >= perFrame {
             let frame = Array(pending.prefix(perFrame))
             pending.removeFirst(perFrame)
+            let peak = frame.reduce(Int16(0)) { loudest, sample in
+                let magnitude = sample == Int16.min ? Int16.max : abs(sample)
+                return magnitude > loudest ? magnitude : loudest
+            }
+            if peak < Self.silencePeak {
+                quietFrames += 1
+                if quietFrames > Self.silenceHold { sending = false }
+            } else {
+                quietFrames = 0
+                sending = true
+            }
+            guard sending else { continue }
             if let packet = try? frame.withUnsafeBufferPointer({ try encoder.encode($0.baseAddress!) }) {
                 packets.append(packet)
             }

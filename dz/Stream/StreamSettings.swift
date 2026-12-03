@@ -53,7 +53,8 @@ struct StreamSettings: Codable, Equatable {
         s.preset = max(0, min(preset, 13))
         s.fecOverhead = max(0, min(fecOverhead, 1))
         s.jitterFrames = max(1, min(jitterFrames, 30))
-        s.audioKbps = max(32, min(audioKbps, 512))
+        // 0 is off: nothing is captured, encoded or sent.
+        s.audioKbps = max(0, min(audioKbps, 512))
         s.packetSize = max(576, min(packetSize, 1_400))
         // AV1 encodes 4:2:0, so both axes must be even.
         s.width -= s.width % 2
