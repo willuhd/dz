@@ -156,7 +156,7 @@ function isTyping(){
 // measuring it does not depend on what it was measured in.
 function contentHeight(){
   const app = document.querySelector('.app');
-  return Math.ceil(app ? app.getBoundingClientRect().height : 0) + 2;
+  return Math.ceil(app ? app.getBoundingClientRect().height : 0);
 }
 function postHeight(){
   if (!window.webkit || !window.webkit.messageHandlers || !window.webkit.messageHandlers.dzHeight) return;
@@ -236,20 +236,41 @@ function ago(ms){
 }
 function renderAgents(s){
   const P = $('panel-agents'); P.replaceChildren();
-  const apps = s.apps || [];
-  if (!apps.length) P.append(el('div','empty','No apps held. An agent appears here when it takes one.'));
-  for (const a of apps) {
+  const sessions = s.sessions || [];
+  if (!sessions.length) P.append(el('div','empty','No apps held. An agent appears here when it takes one.'));
+  const byApp = new Map();
+  for (const lease of sessions) {
+    if (!byApp.has(lease.pid)) byApp.set(lease.pid, []);
+    byApp.get(lease.pid).push(lease);
+  }
+  for (const [pid, leases] of byApp) {
+    const app = leases[0];
     const row = el('div','row');
     const glyph = el('div','glyph');
-    if (a.icon) { const img = el('img'); img.src='data:image/png;base64,'+a.icon; img.style.width='28px'; img.style.height='28px'; img.style.borderRadius='7px'; glyph.append(img); }
-    else glyph.textContent = a.app ? a.app.charAt(0).toUpperCase() : '?';
+    if (app.icon) { const img = el('img'); img.src='data:image/png;base64,'+app.icon; img.style.width='28px'; img.style.height='28px'; img.style.borderRadius='7px'; glyph.append(img); }
+    else glyph.textContent = app.app ? app.app.charAt(0).toUpperCase() : '?';
     const copy = el('div','copy');
-    copy.append(el('div','title', a.app));
-    copy.append(el('div','sub', ago(a.lastActivity)));
+    const names = leases.map(l => l.scope === 'app' ? (l.app + ' (app)') : (l.windowTitle || ('window ' + l.wid)));
+    copy.append(el('div','title', app.app));
+    copy.append(el('div','sub', names.join(', ')));
+    copy.append(el('div','sub', 'token ' + leases.map(l=>l.token).join(', ')));
+    copy.append(el('div','sub', ago(app.lastActivity)));
     const actions = el('div','row-actions');
-    actions.append(button('Stop','small',()=>postJSON('/api/free',{pid:a.pid}).then(refresh)));
+    actions.append(button('Stop','small',()=>postJSON('/api/free',{pid}).then(refresh)));
     row.append(glyph, copy, actions);
     P.append(row);
+    // One row per held window. A lease on the app already covers every window,
+    // so it gets a single row; a window lease stops on its own.
+    for (const lease of leases) {
+      if (lease.scope === 'app') continue;
+      const sub = el('div','row lease');
+      const label = el('div','copy');
+      label.append(el('div','sub', (lease.windowTitle || 'Untitled') + ' — wid ' + lease.wid));
+      label.append(el('div','sub', 'token ' + lease.token));
+      const stop = button('Stop','small',()=>postJSON('/api/free',{pid,wid:lease.wid}).then(refresh));
+      sub.append(label, stop);
+      P.append(sub);
+    }
   }
   const fg = s.foreground || {mode:'idle'};
   if (fg.mode === 'pending') {
@@ -298,7 +319,7 @@ function renderRemote(s){
   const row = el('div','actions-row');
 
   const thisMac = hosting
-    ? button('Stop Hosting','destructive', () => postJSON('/api/session',{action:'stop'}).then(()=>refresh(true)))
+    ? button('Stop Sharing','destructive', () => postJSON('/api/session',{action:'stop'}).then(()=>refresh(true)))
     : button('This Mac','primary', async (ev) => {
         ev.target.disabled = true;
         const r = await postJSON('/api/session',{action:'host'});
@@ -463,8 +484,24 @@ function renderSettings(s){
     P.append(slider('Bitrate', 0.5, 10, 0.5, 'bitrate', bitrate, 200, ()=>{}));
     fps = stream.frameRate || 60;
     P.append(slider('Frame rate', 5, 60, 1, 'frameRate', fps, 240, ()=>{}));
-    audio = stream.audioKbps || 96;
-    P.append(slider('Audio rate', 96, 448, 16, 'audioKbps', audio, 512, ()=>{}));
+    const audioRow = el('div','field');
+    audio = stream.audioKbps === 0 ? 0 : (stream.audioKbps || 96);
+    const arange = el('input'); arange.type='range'; arange.min='0'; arange.max='448'; arange.step='16';
+    arange.value=String(audio);
+    const avalue = el('div','value', audio === 0 ? 'off' : (audio + ' kbps'));
+    arange.addEventListener('input', ()=>{
+      const n = Number(arange.value);
+      audio = n;
+      avalue.textContent = n === 0 ? 'off' : (n + ' kbps');
+      draft.settings.audioKbps = n;
+    });
+    audioRow.append(el('div','label','Audio rate'), arange, avalue);
+    P.append(audioRow);
+    const loss = lossPercent(sess);
+    const fec = el('div','field');
+    const fvalue = el('div','value', 'auto · ' + Math.round((sess.effectiveFec || stream.fecOverhead || 0.05)*100) + '%');
+    fec.append(el('div','label','Parity'), el('div','sub', 'lost ' + loss + ' · resets ' + (sess.videoResets || 0)), fvalue);
+    P.append(fec);
   }
 
   // The port is part of the same panel, so it is part of the same Apply.
