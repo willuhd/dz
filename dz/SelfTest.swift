@@ -621,10 +621,10 @@ enum SelfTest {
     /// Frames must come out in order, a lost frame must not stall the stream,
     /// and joining mid-stream must not wait for frame zero.
     private static func orderingTest() -> Bool {
-        func frame(_ index: UInt32, size: Int = 400) -> [VideoPacket] {
+        func frame(_ index: UInt32, keyframe: Bool = false, size: Int = 400) -> [VideoPacket] {
             let payload = Data(repeating: UInt8(index & 0xFF), count: size)
             return VideoFragmenter.fragments(for: payload, frameIndex: index,
-                                             timestampMicros: 0, keyframe: index == 0,
+                                             timestampMicros: 0, keyframe: keyframe,
                                              mtu: VideoPacket.defaultMTU, parityOverhead: 0)
         }
 
@@ -635,7 +635,7 @@ enum SelfTest {
             while let data = a.pull() { produced.append(UInt32(data[data.startIndex])) }
         }
         for index in [UInt32(2), 0, 1] {
-            for part in frame(index) {
+            for part in frame(index, keyframe: index == 0) {
                 if let data = assembler.ingest(part) { produced.append(UInt32(data[data.startIndex])) }
                 drain(assembler)
             }
@@ -649,7 +649,7 @@ enum SelfTest {
         let gapAssembler = FrameAssembler(maxAgeSeconds: 0.05)
         var afterGap: [UInt32] = []
         for index in [UInt32(0), 2, 3, 4] {
-            for part in frame(index) {
+            for part in frame(index, keyframe: index == 0) {
                 if let data = gapAssembler.ingest(part) { afterGap.append(UInt32(data[data.startIndex])) }
                 while let data = gapAssembler.pull() { afterGap.append(UInt32(data[data.startIndex])) }
             }
@@ -662,11 +662,10 @@ enum SelfTest {
             return false
         }
 
-        // a reset accepts whatever comes next, which is what a video
-        // re-request has to guarantee
+        // a reset starts at the next keyframe, then continues with deltas
         let resetAssembler = FrameAssembler(maxAgeSeconds: 0.2)
         var beforeReset: UInt32?
-        for part in frame(3) {
+        for part in frame(3, keyframe: true) {
             if let data = resetAssembler.ingest(part) { beforeReset = UInt32(data[data.startIndex]) }
         }
         resetAssembler.reset()
@@ -674,21 +673,42 @@ enum SelfTest {
         for part in frame(120) {
             if let data = resetAssembler.ingest(part) { afterReset = UInt32(data[data.startIndex]) }
         }
-        guard afterReset == 120 else {
+        guard afterReset == nil else {
+            say("  FAIL: a delta after a reset was emitted: " + String(describing: afterReset))
+            return false
+        }
+        for part in frame(121, keyframe: true) {
+            if let data = resetAssembler.ingest(part) { afterReset = UInt32(data[data.startIndex]) }
+        }
+        guard afterReset == 121 else {
             say("  FAIL: after a reset the stream did not restart: " + String(describing: afterReset))
             return false
         }
         _ = beforeReset
 
-        // joining mid-stream takes the first frame it sees. The payload carries
-        // the index in its first byte, so the index has to fit in one.
+        // joining mid-stream waits for a keyframe, then takes everything after
         let late = FrameAssembler(maxAgeSeconds: 0.2)
         var lateSeen: UInt32?
         for part in frame(200) {
             if let data = late.ingest(part) { lateSeen = UInt32(data[data.startIndex]) }
         }
-        guard lateSeen == 200 else {
+        guard lateSeen == nil else {
             say("  FAIL: joining mid stream produced " + String(describing: lateSeen))
+            return false
+        }
+        for part in frame(201, keyframe: true) {
+            if let data = late.ingest(part) { lateSeen = UInt32(data[data.startIndex]) }
+        }
+        guard lateSeen == 201 else {
+            say("  FAIL: the keyframe was not accepted: " + String(describing: lateSeen))
+            return false
+        }
+        var afterKeyframe: UInt32?
+        for part in frame(202) {
+            if let data = late.ingest(part) { afterKeyframe = UInt32(data[data.startIndex]) }
+        }
+        guard afterKeyframe == 202 else {
+            say("  FAIL: a keyframe did not resume the stream: " + String(describing: afterKeyframe))
             return false
         }
         say("  order: in order, gaps skipped, late join, reset ok")

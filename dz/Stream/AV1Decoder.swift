@@ -61,6 +61,22 @@ final class AV1Decoder {
         context = ctx
     }
 
+    /// Forgets every reference frame.
+    ///
+    /// A stream that lost a frame cannot be decoded past it: the pictures
+    /// after the gap are valid bitstream and decode into blocks and gradients
+    /// without an error. That is what makes a torn picture last until the
+    /// session is restarted rather than until the next keyframe.
+    func reset() {
+        guard let context else { return }
+        dav1d_flush(context)
+        if carry != nil {
+            var held = carry!
+            dav1d_data_unref(&held)
+            carry = nil
+        }
+    }
+
     /// Pushes one packet and returns a decoded frame if one came out.
     func decode(_ packet: Data) throws -> CVPixelBuffer? {
         guard let context else { return nil }

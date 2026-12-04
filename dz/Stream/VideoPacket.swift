@@ -145,6 +145,7 @@ final class FrameAssembler {
         var count: UInt16
         var totalBytes: UInt32
         var first: UInt64
+        var keyframe: Bool
     }
     private var pending: [UInt32: Entry] = [:]
     /// Completed frame indexes, so a late fragment is recognised in
@@ -164,6 +165,17 @@ final class FrameAssembler {
     private var readySince: [UInt32: UInt64] = [:]
     /// When the frame currently being waited for was first noticed missing.
     private var gapSince: UInt64?
+    /// True until a self-contained frame has been released.
+    ///
+    /// A delta frame is only valid after the frame it references. Releasing one
+    /// after a gap decodes into blocks and gradients rather than into an error,
+    /// so the picture stays wrong until something throws the decoder away.
+    /// Every packet carries the keyframe flag, so the stream can start where it
+    /// actually starts.
+    private var needsKeyframe = true
+
+    /// True while the stream cannot be decoded as it stands.
+    var waitingForKeyframe: Bool { needsKeyframe }
 
     private(set) var received = 0
     private(set) var duplicates = 0
@@ -196,13 +208,22 @@ final class FrameAssembler {
         // Joining a stream that is already running. The threshold matters: a
         // frame that is merely a little ahead is ordinary reordering and must
         // wait, only a jump this far means the sequence started long ago.
+        //
+        // While a keyframe is owed, only a keyframe may set the starting point.
+        // Moving to a delta here is what used to leave a complete keyframe
+        // already behind us, waiting for a keyframe that could never arrive.
         if pending.isEmpty, ready.isEmpty, packet.frameIndex > nextExpected + 30 {
+            if !needsKeyframe { nextExpected = packet.frameIndex }
+            if needsKeyframe, packet.isKeyframe { nextExpected = packet.frameIndex }
+        }
+        if needsKeyframe, packet.isKeyframe {
             nextExpected = packet.frameIndex
         }
 
         var entry = pending[packet.frameIndex] ?? Entry(data: [:], parity: [:],
                                                        count: packet.fragmentCount,
-                                                       totalBytes: packet.totalBytes, first: now)
+                                                       totalBytes: packet.totalBytes, first: now,
+                                                       keyframe: packet.isKeyframe)
 
         if packet.isParity {
             // A parity index below the data count is not a parity index at all.
@@ -218,13 +239,13 @@ final class FrameAssembler {
 
         if entry.data.count == Int(entry.count) {
             if let frame = complete(packet.frameIndex, entry, neededRecovery: false) {
-                hold(packet.frameIndex, frame, now: now)
+                hold(packet.frameIndex, frame, keyframe: entry.keyframe, now: now)
             }
         } else {
             let missing = Int(entry.count) - entry.data.count
             if missing > 0, entry.parity.count >= missing,
                let frame = recover(packet.frameIndex, entry, missing: missing) {
-                hold(packet.frameIndex, frame, now: now)
+                hold(packet.frameIndex, frame, keyframe: entry.keyframe, now: now)
             }
         }
         return take()
@@ -233,10 +254,17 @@ final class FrameAssembler {
     /// The next frame that is allowed out, if one is waiting.
     func pull() -> Data? { take() }
 
-    private func hold(_ index: UInt32, _ frame: Data, now: UInt64) {
+    private func hold(_ index: UInt32, _ frame: Data, keyframe: Bool, now: UInt64) {
         guard ready[index] == nil else { return }
         ready[index] = frame
         readySince[index] = now
+        // A keyframe is the only frame a decoder can start from. Skip the deltas
+        // ahead of it, which are complete but belong to a reference that never
+        // arrived, and start there.
+        if keyframe {
+            needsKeyframe = false
+            if index > nextExpected { nextExpected = index }
+        }
         // A frame waiting behind a missing one starts the gap timer now, so the
         // wait is measured from when it became ready rather than from the first
         // time something happened to ask.
@@ -244,7 +272,10 @@ final class FrameAssembler {
     }
 
     private func take() -> Data? {
-        guard let frame = ready[nextExpected] else { return nil }
+        // The next frame is only releasable once a keyframe has been seen.
+        // After a gap the decoder has no reference, and a delta handed to it is
+        // valid bitstream that decodes into garbage instead of an error.
+        guard !needsKeyframe, let frame = ready[nextExpected] else { return nil }
         ready.removeValue(forKey: nextExpected)
         readySince.removeValue(forKey: nextExpected)
         nextExpected &+= 1
@@ -301,6 +332,7 @@ final class FrameAssembler {
         completionOrder.removeAll()
         nextExpected = 0
         gapSince = nil
+        needsKeyframe = true
     }
 
     /// Gives up on frames that will never complete, and on frames that are
@@ -316,7 +348,7 @@ final class FrameAssembler {
             // The frame being waited for may be the one that never arrives. If
             // the counter does not move past it, every later frame stays held
             // and the stream stops even though frames are arriving.
-            if index == nextExpected { nextExpected &+= 1 }
+            if index == nextExpected { nextExpected &+= 1; needsKeyframe = true }
         }
         for (index, since) in readySince where now &- since > maxAgeNanos {
             if index == nextExpected {

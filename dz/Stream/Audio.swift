@@ -157,6 +157,8 @@ final class AudioPlayer {
     private let player = AVAudioPlayerNode()
     private let format: AVAudioFormat?
     private var started = false
+    private let queue = DispatchQueue(label: "dz.audio.play")
+    private var queuedFrames = 0
 
     init() {
         // Float, not Int16: the engine's mixer is happiest with the standard
@@ -172,7 +174,13 @@ final class AudioPlayer {
     }
 
     func play(_ samples: [Int16]) {
-        guard let format, !samples.isEmpty else { return }
+        queue.sync {
+            guard let format, !samples.isEmpty else { return }
+            playLocked(samples, format: format)
+        }
+    }
+
+    private func playLocked(_ samples: [Int16], format: AVAudioFormat) {
         if !started {
             do { try engine.start() } catch {
                 NSLog("dz: could not start audio output: %@", String(describing: error))
@@ -190,12 +198,29 @@ final class AudioPlayer {
             channels[index % Int(AudioSettings.channels)][index / Int(AudioSettings.channels)] =
                 Float(samples[index]) / 32768
         }
-        player.scheduleBuffer(buffer, completionHandler: nil)
+        // A burst that arrives late is better dropped than played. Without a
+        // bound, a stalled stream queues seconds of stale sound and resumes
+        // into a queue that replays the past.
+        queuedFrames += Int(frames)
+        player.scheduleBuffer(buffer) { [weak self] in
+            guard let self else { return }
+            self.queue.async {
+                self.queuedFrames -= Int(frames)
+            }
+        }
+        if queuedFrames > Int(AudioSettings.frameSamples) * 20 {
+            queuedFrames = 0
+            player.stop()
+            player.play()
+        }
     }
 
     func stop() {
         player.stop()
         engine.stop()
+        queue.sync {
+            queuedFrames = 0
+        }
         started = false
     }
 }

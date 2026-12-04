@@ -33,7 +33,7 @@ struct StreamSettings: Codable, Equatable {
 
     /// Fraction of the stream spent on parity, 0...1. Fixed, not adaptive:
     /// size it for the link you expect and leave it.
-    var fecOverhead: Double = 0.2
+    var fecOverhead: Double = 0.05
     /// Frames the client may buffer before it starts dropping. Higher absorbs
     /// jitter at the cost of input latency.
     var jitterFrames: Int = 3

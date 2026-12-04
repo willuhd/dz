@@ -196,6 +196,8 @@ final class ControlChannel {
     func sendRequestKeyframe() -> Bool { enqueue(.requestKeyframe) }
     @discardableResult
     func send(audio: Data) -> Bool { enqueue(.audio(audio)) }
+    @discardableResult
+    func send(link: LinkReport) -> Bool { enqueue(.link(link)) }
 
     private func enqueue(_ message: ControlMessage) -> Bool {
         guard let framed = ControlFraming.encode(message) else { return false }
@@ -206,13 +208,14 @@ final class ControlChannel {
     private func write(_ framed: Data) {
         let bytes = [UInt8](framed)
         lock.lock()
-        defer { lock.unlock() }
-        guard connFd >= 0 else { return }
+        let fd = connFd
+        lock.unlock()
+        guard fd >= 0 else { return }
         var sent = 0
         var retries = 0
         while sent < bytes.count {
             let n = bytes.withUnsafeBufferPointer { ptr in
-                Darwin.send(connFd, ptr.baseAddress! + sent, bytes.count - sent, 0)
+                Darwin.send(fd, ptr.baseAddress! + sent, bytes.count - sent, 0)
             }
             if n > 0 { sent += n; retries = 0; continue }
             if n < 0 && errno == EINTR { continue }
@@ -226,7 +229,9 @@ final class ControlChannel {
             // the tail of this one and drop the session as corrupt, so the
             // connection ends here instead.
             NSLog("dz: control write stopped after %d of %d bytes", sent, bytes.count)
+            lock.lock()
             closeLocked()
+            lock.unlock()
             return
         }
     }

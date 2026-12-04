@@ -27,6 +27,10 @@ struct SessionStats: Codable, Equatable {
     var framesSkipped: Int
     /// The ceiling the user pinned, echoed back so the client can show both.
     var targetFps: Int
+    /// The parity being sent right now, which is adaptive, and the floor the
+    /// user pinned. A client showing the setting would otherwise claim a number
+    /// the stream is not running at.
+    var fecOverhead: Double?
     var timestampMicros: UInt64
 }
 
@@ -72,6 +76,20 @@ extension HostSessionState {
     }
 }
 
+/// What the client actually received in the last window.
+///
+/// The host can only measure what it sent. A frame's worth of parity is only
+/// worth paying while the link drops datagrams, and the only place that is
+/// visible is the receive side, so it reports once a second and the host
+/// adjusts its parity against these counters.
+struct LinkReport: Codable, Equatable {
+    var received: UInt32
+    var recovered: UInt32
+    var dropped: UInt32
+    var malformed: UInt32
+    var resets: UInt32
+}
+
 enum ControlMessage: Codable {
     case input(InputEvent)
     case stats(SessionStats)
@@ -81,10 +99,12 @@ enum ControlMessage: Codable {
     case requestKeyframe
     /// One Opus frame of the host's system audio.
     case audio(Data)
+    /// The client's received counters, once a second.
+    case link(LinkReport)
     case hostState(HostSessionState)
 
-    private enum CodingKeys: String, CodingKey { case kind, input, stats, clipboard, configure, hostState, requestKeyframe, audio }
-    private enum Kind: String, Codable { case input, stats, clipboard, configure, hostState, requestKeyframe, audio }
+    private enum CodingKeys: String, CodingKey { case kind, input, stats, clipboard, configure, hostState, requestKeyframe, audio, link }
+    private enum Kind: String, Codable { case input, stats, clipboard, configure, hostState, requestKeyframe, audio, link }
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
@@ -96,6 +116,7 @@ enum ControlMessage: Codable {
         case .hostState: self = .hostState(try container.decode(HostSessionState.self, forKey: .hostState))
         case .requestKeyframe: self = .requestKeyframe
         case .audio: self = .audio(try container.decode(Data.self, forKey: .audio))
+        case .link: self = .link(try container.decode(LinkReport.self, forKey: .link))
         }
     }
 
@@ -122,6 +143,9 @@ enum ControlMessage: Codable {
         case .audio(let packet):
             try container.encode(Kind.audio, forKey: .kind)
             try container.encode(packet, forKey: .audio)
+        case .link(let report):
+            try container.encode(Kind.link, forKey: .kind)
+            try container.encode(report, forKey: .link)
         }
     }
 }

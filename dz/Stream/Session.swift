@@ -68,6 +68,10 @@ final class HostSession {
     var onStateChange: (() -> Void)?
 
     private var lastEncodeMicros: UInt64 = 0
+    /// The parity actually being sent, which may be above the profile's floor
+    /// when the link is lossy and below it once the link is clean.
+    private var effectiveFEC: Double = 0
+    private var cleanLinkWindows = 0
     private var windowFrames = 0
     private var lastBytesSent = 0
     private var lastFrameSignature: UInt64 = 0
@@ -113,6 +117,12 @@ final class HostSession {
         return settings
     }
 
+    /// The parity being sent right now, for the readout.
+    var currentFEC: Double {
+        stateLock.lock(); defer { stateLock.unlock() }
+        return effectiveFEC > 0 ? effectiveFEC : settings.fecOverhead
+    }
+
     var state: HostSessionState {
         stateLock.lock(); defer { stateLock.unlock() }
         var state = HostSessionState(hostName: HostName.current(),
@@ -148,6 +158,8 @@ final class HostSession {
                 self.encodeQueue.async { self.encoder?.requestKeyframe() }
             case .audio:
                 break
+            case .link(let report):
+                self.acceptLinkReport(report)
             case .stats, .hostState:
                 break
             }
@@ -200,7 +212,7 @@ final class HostSession {
             self.lastBytesSent = self.bytesSent
             let mbps = Double(byteDelta) * 8 / 1_000_000
             self.measuredMbps = mbps
-            let stats = SessionStats(role: "host",
+            var stats = SessionStats(role: "host",
                                      fps: fps,
                                      mbps: mbps,
                                      framesSent: self.framesSent,
@@ -209,6 +221,7 @@ final class HostSession {
                                      framesSkipped: self.framesSkipped,
                                      targetFps: self.settings.frameRate,
                                      timestampMicros: DispatchTime.now().uptimeNanoseconds / 1000)
+            stats.fecOverhead = self.effectiveFEC > 0 ? self.effectiveFEC : self.settings.fecOverhead
             self.stateLock.unlock()
             _ = channel.send(stats: stats)
         }
@@ -238,8 +251,28 @@ final class HostSession {
         stateLock.unlock()
     }
 
-    /// The client is authoritative. The host only clamps the request to what
-    /// the selected display can actually produce.
+    /// The client says what actually arrived. The host has no other way to
+    /// know: it can see what it sent, not what the link dropped.
+    private func acceptLinkReport(_ report: LinkReport) {
+        stateLock.lock()
+        let floor = settings.fecOverhead
+        var next = effectiveFEC > 0 ? effectiveFEC : floor
+        if report.dropped > 0 || report.resets > 0 || report.malformed > 0 {
+            next = min(0.5, max(next * 2, floor))
+            cleanLinkWindows = 0
+        } else {
+            cleanLinkWindows += 1
+            if cleanLinkWindows >= 12 {
+                next = max(floor, next / 2)
+                cleanLinkWindows = 0
+            }
+        }
+        effectiveFEC = next
+        stateLock.unlock()
+        NSLog("dz: link received=%d recovered=%d dropped=%d resets=%d -> fec %.2f",
+              report.received, report.recovered, report.dropped, report.resets, next)
+    }
+
     private func acceptConfiguration(_ requested: StreamSettings) {
         encodeQueue.async { [weak self] in
             guard let self else { return }
@@ -250,6 +283,9 @@ final class HostSession {
                 self.settings = accepted
                 self.configured = true
                 self.configurationError = nil
+                self.stateLock.unlock()
+                self.stateLock.lock()
+                self.effectiveFEC = accepted.fecOverhead
                 self.stateLock.unlock()
                 _ = self.control?.send(hostState: self.state)
                 self.onStateChange?()
@@ -442,9 +478,13 @@ final class HostSession {
                 // it is the frame that restores a broken picture, so it is
                 // protected harder than the rest. Losing it costs the client a
                 // whole round of asking again.
+                let baseFEC = currentSettings.fecOverhead
+                stateLock.lock()
+                let parityFloor = max(baseFEC, effectiveFEC)
+                stateLock.unlock()
                 let parity = keyframe
-                    ? min(1.0, currentSettings.fecOverhead * 2)
-                    : currentSettings.fecOverhead
+                    ? min(1.0, parityFloor * 2)
+                    : parityFloor
                 let fragments = VideoFragmenter.fragments(for: packet,
                                                           frameIndex: frameIndex,
                                                           timestampMicros: stamp,
@@ -535,6 +575,10 @@ final class ClientSession {
     private var lastKeyframeRequest = Date.distantPast
     /// When a whole frame last came out, used to notice a stall.
     private var lastFrameAt = Date()
+    private var linkReportTimer: DispatchSourceTimer?
+    /// Last counters sent to the host.
+    private var reportedCounters: (received: Int, recovered: Int, dropped: Int, malformed: Int, resets: Int)?
+
     /// The frame waiting for the main thread, and whether a dispatch is out.
     private var pendingDisplay: CVPixelBuffer?
     private var displayDispatchPending = false
@@ -549,6 +593,8 @@ final class ClientSession {
     private var framesAtLastSecond = 0
     /// True between deciding the video path is silent and a frame arriving.
     private(set) var videoStalled = false
+    /// Whether the decoder is waiting for a clean reference.
+    var waitingForKeyframe: Bool { assembler.waitingForKeyframe }
     private var lastExpireMicros: UInt64 = 0
     private var latencySum: Double = 0
     private var latencyCount = 0
@@ -611,7 +657,7 @@ final class ClientSession {
                 if let samples = try? self.audioDecoder?.decode(packet) {
                     self.audioPlayer.play(samples)
                 }
-            case .input, .configure, .requestKeyframe:
+            case .input, .configure, .requestKeyframe, .link:
                 break
             }
         }
@@ -620,6 +666,43 @@ final class ClientSession {
         }
         clipboard.start()
         control.startReading()
+        startLinkReport()
+    }
+
+    /// Once a second, reports what arrived so the host can size its parity.
+    ///
+    /// The counters wrap in their deltas, so the report is an increment from a
+    /// known zero, and a lost report costs one second of data at most. It is
+    /// forty bytes a second on a path whose alternative is losing a frame.
+    private func startLinkReport() {
+        let timer = DispatchSource.makeTimerSource(queue: DispatchQueue(label: "dz.link.report"))
+        timer.schedule(deadline: .now() + 1, repeating: 1)
+        timer.setEventHandler { [weak self] in
+            guard let self else { return }
+            let received = self.assembler.received
+            let recovered = self.assembler.recovered
+            let dropped = self.assembler.dropped
+            let malformed = self.assembler.malformed
+            let resets = self.videoResets
+            guard let last = self.reportedCounters else {
+                self.reportedCounters = (received, recovered, dropped, malformed, resets)
+                return
+            }
+            let report = LinkReport(received: UInt32(truncatingIfNeeded: received - last.received),
+                                    recovered: UInt32(truncatingIfNeeded: recovered - last.recovered),
+                                    dropped: UInt32(truncatingIfNeeded: dropped - last.dropped),
+                                    malformed: UInt32(truncatingIfNeeded: malformed - last.malformed),
+                                    resets: UInt32(truncatingIfNeeded: resets - last.resets))
+            self.reportedCounters = (received, recovered, dropped, malformed, resets)
+            self.stateLock.lock()
+            let hostStats = self.hostStats
+            self.stateLock.unlock()
+            // A report is only meaningful once the host has told us what it is
+            // sending; before that there is nothing to compare it against.
+            if hostStats != nil { _ = self.control.send(link: report) }
+        }
+        timer.resume()
+        linkReportTimer = timer
     }
 
     /// Sends one event, packed once the host has said it reads the format.
@@ -803,8 +886,10 @@ final class ClientSession {
         stateLock.unlock()
         if let newAge {
             assembler = FrameAssembler(maxAgeSeconds: newAge)
+            decoder.reset()
         } else if reset {
             assembler.reset()
+            decoder.reset()
         }
     }
 
@@ -840,11 +925,12 @@ final class ClientSession {
             stateLock.lock()
             framesShown += 1
             lastFrameAt = Date()
-            // A frame arrived, so recovery worked and the next stall starts
-            // from a short wait again.
+            // A frame that can actually be decoded arrived. A delta after a
+            // gap is not that: it decodes into garbage against references that
+            // were never received.
             recoveryBackoff = 0.4
             nextRecoveryAt = .distantPast
-            videoStalled = false
+            if !assembler.waitingForKeyframe { videoStalled = false }
             stateLock.unlock()
         } catch {
             stateLock.lock(); framesDropped += 1; stateLock.unlock()
@@ -855,6 +941,8 @@ final class ClientSession {
 
     func stop() {
         clipboard.stop()
+        linkReportTimer?.cancel()
+        linkReportTimer = nil
         stateLock.lock(); running = false; let wasRunning = loopRunning; loopRunning = false
         stateLock.unlock()
         control.close()
