@@ -67,6 +67,18 @@
   .editor-inputs{display:flex;flex-direction:column;gap:6px}
   .editor-buttons{display:flex;flex-direction:column;gap:6px;justify-content:center}
 
+  .displays{border:.5px solid var(--hairline);border-radius:8px;overflow:hidden;margin:2px 0 8px}
+  .display{display:flex;align-items:center;gap:9px;width:100%;height:auto;padding:7px 9px;border-radius:0;background:transparent;text-align:left}
+  .display+.display{border-top:.5px solid var(--hairline)}
+  .display:hover{background:var(--field)}
+  .display[aria-checked="true"]{background:var(--fill)}
+  .display .art{width:26px;height:26px;border-radius:6px;background:var(--fill);display:flex;align-items:center;justify-content:center;flex:0 0 auto;font-size:13px;color:var(--muted)}
+  .display .copy{flex:1;min-width:0;display:flex;flex-direction:column;gap:1px}
+  .display .title{font-size:12.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .display .sub{font-size:10.5px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .display .check{width:14px;flex:0 0 auto;color:#0a84ff;opacity:0;font-size:12px}
+  .display[aria-checked="true"] .check{opacity:1}
+
   .field{display:grid;grid-template-columns:78px 1fr 92px;align-items:center;gap:8px;padding:3px 0}
   .field .label{font-size:12px;color:var(--muted)}
   .field input.narrow{width:78px}
@@ -223,6 +235,31 @@ function renderPerms(s){
                  button('Grant','small',()=>postJSON('/api/grant',{}).then(()=>setTimeout(refresh,900))));
   P.append(actions);
   requestAnimationFrame(()=>{ if (s.appIcon) sendPermRect(true, iconWrap.getBoundingClientRect()); else sendPermRect(false); });
+}
+
+// A display chooser: one row per panel, the current one marked. Rows are radio
+// buttons because that is what they are - exactly one display is shared.
+function displaysCard(displays, activeId, onPick){
+  const box = el('div','displays');
+  box.setAttribute('role','radiogroup');
+  box.setAttribute('aria-label','Displays');
+  for (const d of displays) {
+    const selected = activeId !== null && d.id === activeId;
+    const row = el('button','display');
+    row.type = 'button';
+    row.setAttribute('role','radio');
+    row.setAttribute('aria-checked', selected ? 'true' : 'false');
+    const art = el('span','art', d.main ? '▣' : '▢');
+    const copy = el('span','copy');
+    copy.append(el('span','title', d.name || ('Display ' + d.id)));
+    const detail = Math.round(d.width) + ' × ' + Math.round(d.height)
+      + (d.scale && d.scale !== 1 ? '  ·  ' + d.scale + '×' : '');
+    copy.append(el('span','sub', detail));
+    row.append(art, copy, el('span','check','✓'));
+    row.onclick = () => onPick(d.id);
+    box.append(row);
+  }
+  return box;
 }
 
 function ago(ms){
@@ -386,13 +423,21 @@ function renderRemote(s){
     if (editor && !editor.host) P.append(hostEditor(null));
   }
 
+  // Which display is being shared, and which one could be. The same rows serve
+  // both ends: choosing at share time starts a session, choosing later asks the
+  // host to switch without reconnecting.
+  const localDisplays = s.displays || [];
+  const remoteDisplays = (sess.hostState && sess.hostState.displays) || [];
+  const activeId = (sess.hostState && sess.hostState.displayID) || null;
   if (shareDisplays.length) {
-    for (const d of shareDisplays) {
-      P.append(button(d.name + '  ' + d.width + 'x' + d.height,'small',async()=>{
-        await postJSON('/api/session',{action:'host',displayId:d.id});
-        shareDisplays = []; await refresh(true);
-      }));
-    }
+    P.append(displaysCard(shareDisplays, null, async (id) => {
+      await postJSON('/api/session',{action:'host',displayId:id});
+      shareDisplays = []; await refresh(true);
+    }));
+  } else if (hosting && localDisplays.length) {
+    P.append(displaysCard(localDisplays, activeId, (id) => postJSON('/api/display',{id}).then(refresh)));
+  } else if (remoting && remoteDisplays.length > 1) {
+    P.append(displaysCard(remoteDisplays, activeId, (id) => postJSON('/api/display',{id}).then(refresh)));
   }
 
   if (hosting || remoting) {
@@ -503,7 +548,12 @@ function renderSettings(s){
     const loss = lossPercent(sess);
     const fec = el('div','field');
     const fvalue = el('div','value', 'auto · ' + Math.round((sess.effectiveFec || stream.fecOverhead || 0.05)*100) + '%');
-    fec.append(el('div','label','Parity'), el('div','sub', 'lost ' + loss + ' · resets ' + (sess.videoResets || 0)), fvalue);
+    const link = 'lost ' + loss
+      + ' · dropped ' + (sess.dropped || 0)
+      + ' · repaired ' + (sess.repaired || 0)
+      + ' · gated ' + (sess.gated || 0)
+      + ' · resets ' + (sess.videoResets || 0);
+    fec.append(el('div','label','Parity'), el('div','sub', link), fvalue);
     P.append(fec);
   }
 

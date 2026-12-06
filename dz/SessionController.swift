@@ -78,6 +78,12 @@ final class SessionController: NSObject {
             out["latencyPeakMs"] = client?.latencyPeak ?? 0
             out["videoResets"] = client?.videoResets ?? 0
             out["receivedFps"] = client?.receivedFps ?? 0
+            if let counters = client?.linkCounters {
+                out["dropped"] = counters.dropped
+                out["repaired"] = counters.recovered
+                out["gated"] = counters.gated
+                out["gaps"] = counters.gaps
+            }
             if let stats = client?.hostStats {
                 out["sent"] = stats.packetsSent
                 out["mbps"] = stats.mbps
