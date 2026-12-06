@@ -80,9 +80,10 @@
   .sub{font-size:10.5px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
   .row-actions{display:flex;align-items:center;gap:2px;flex:0 0 auto}
 
-  .editor{display:grid;grid-template-columns:1fr auto;gap:6px;padding:8px;border:1px solid var(--hairline);border-radius:8px;background:var(--field);margin:6px 0}
+  .editor{display:flex;flex-direction:column;gap:7px;padding:8px;border:.5px solid var(--hairline);border-radius:8px;background:var(--field);margin:6px 0}
   .editor-inputs{display:flex;flex-direction:column;gap:6px}
-  .editor-buttons{display:flex;flex-direction:column;gap:6px;justify-content:center}
+  .editor-buttons{display:flex;gap:6px;justify-content:flex-end}
+  .row.confirming .glyph,.row.confirming .copy{opacity:.45}
 
   .displays{border:.5px solid var(--hairline);border-radius:8px;overflow:hidden;margin:2px 0 8px}
   .display{display:flex;align-items:center;gap:9px;width:100%;height:auto;padding:7px 9px;border-radius:0;background:transparent;text-align:left}
@@ -156,6 +157,7 @@ let pendingRefresh = false;
 let tab = "agents";
 let shareDisplays = [];
 let editor = null;
+let deleting = null;
 let advancedOpen = false;
 const draft = { settings: {} };
 const $ = id => document.getElementById(id);
@@ -460,14 +462,28 @@ function hostEditor(host){
   const address = el('input'); address.placeholder='Host or 100.x address'; address.value = host ? host.address : '';
   inputs.append(alias, address);
   const buttons = el('div','editor-buttons');
-  buttons.append(button('Cancel','small', ()=>{ editor = null; render(state); }),
-                 button(host ? 'Save' : 'Add','small primary', async () => {
-    const body = {alias: alias.value, address: address.value};
+  const cancel = button('Cancel','small', ()=>{ editor = null; render(state); });
+  const commit = button(host ? 'Save' : 'Add','small primary', async (ev) => {
+    ev.target.disabled = true;
+    const body = {alias: alias.value.trim(), address: address.value.trim()};
     if (host) { body.action = 'update'; body.id = host.id; } else { body.action = 'add'; }
     const r = await postJSON('/api/hosts', body);
-    if (r.ok) { editor = null; await refresh(true); }
-  }));
+    if (r.ok) { editor = null; await refresh(true); } else { ev.target.disabled = false; }
+  });
+  // A form whose primary action cannot do anything should say so by being
+  // unavailable, rather than by accepting a click and failing quietly.
+  const usable = () => {
+    const a = alias.value.trim(), d = address.value.trim();
+    if (!a || !d) return false;
+    if (!host) return true;
+    return a !== (host.alias || '').trim() || d !== (host.address || '').trim();
+  };
+  const refreshCommit = () => { commit.disabled = !usable(); };
+  alias.addEventListener('input', refreshCommit);
+  address.addEventListener('input', refreshCommit);
+  buttons.append(cancel, commit);
   box.append(inputs, buttons);
+  refreshCommit();
   return box;
 }
 
@@ -556,9 +572,20 @@ function renderRemote(s){
       copy.append(el('div','title', h.alias));
       copy.append(el('div','sub', h.address));
       const actions = el('div','row-actions');
-      actions.append(button('\u22ef','icon',()=>{ editor = {host: JSON.parse(JSON.stringify(h))}; render(state); }),
-                     button('\u00d7','icon',()=>postJSON('/api/hosts',{action:'delete',id:h.id}).then(()=>refresh(true))),
-                     button('Connect','small',()=>postJSON('/api/session',{action:'client',hostId:h.id}).then(()=>refresh(true))));
+      if (deleting === h.id) {
+        // The row asks for the confirmation itself. A destructive action does
+        // not get to look like the others until it is the only one left.
+        item.classList.add('confirming');
+        actions.append(button('Cancel','small',()=>{ deleting = null; render(state); }),
+                       button('Delete','small destructive',async()=>{
+                         await postJSON('/api/hosts',{action:'delete',id:h.id});
+                         deleting = null; await refresh(true);
+                       }));
+      } else {
+        actions.append(button('\u22ef','icon',()=>{ editor = {host: JSON.parse(JSON.stringify(h))}; render(state); }),
+                       button('\u00d7','icon',()=>{ deleting = h.id; render(state); }),
+                       button('Connect','small',()=>postJSON('/api/session',{action:'client',hostId:h.id}).then(()=>refresh(true))));
+      }
       item.append(glyph, copy, actions);
       P.append(item);
     }
