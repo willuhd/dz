@@ -29,13 +29,17 @@
   .mark.back{font-size:19px;padding:1px 7px;color:var(--muted)}
   body.about .tabs,body.about #quit{display:none}
   body.about .panel:not(#panel-about){display:none}
-  .about{display:flex;flex-direction:column;gap:12px;padding:6px 0 2px}
-  .about-head{display:flex;align-items:center;gap:12px}
-  .about-icon{width:44px;height:44px;border-radius:10px;flex:0 0 auto;background:var(--fill);display:flex;
-              align-items:center;justify-content:center;font-size:16px;color:var(--muted)}
-  .about-name{font-size:15px;font-weight:500;letter-spacing:.1px}
-  .about-sub{font-size:11.5px;color:var(--muted);margin-top:2px}
-  .about-actions{display:flex;gap:8px}
+  .about{display:flex;flex-direction:column;align-items:center;text-align:center;gap:9px;padding:16px 0 10px}
+  .about-icon{width:58px;height:58px;border-radius:13px;background:var(--fill);display:flex;align-items:center;
+              justify-content:center;font-size:20px;color:var(--muted);-webkit-user-drag:none;user-select:none}
+  .about-name{font:300 31px/1 -apple-system,BlinkMacSystemFont,"SF Pro Text",sans-serif;letter-spacing:.3px}
+  .about-meta{display:flex;align-items:center;gap:7px;font-size:11.5px;color:var(--muted)}
+  .about-meta .dot{opacity:.45}
+  .about-link{height:auto;padding:0;background:transparent;font-size:11.5px;color:var(--muted);
+              border-bottom:.5px solid transparent;border-radius:0}
+  .about-link:hover{color:CanvasText;border-bottom-color:var(--hairline)}
+  .fly{position:fixed;z-index:9;margin:0;pointer-events:none;transform-origin:0 0;
+       font:350 23px/1 -apple-system,BlinkMacSystemFont,"SF Pro Text",sans-serif;letter-spacing:.2px}
   .tabs{display:flex;gap:1px;padding:2px;border-radius:7px;background:var(--fill)}
   .tabs button{height:23px;padding:0 10px;font-size:12px;border-radius:5px;background:transparent;color:var(--muted)}
   .tabs button[aria-selected="true"]{background:Canvas;color:CanvasText}
@@ -291,51 +295,69 @@ function renderAbout(s){
   const P = $('panel-about');
   P.replaceChildren();
   const box = el('div','about');
-  const head = el('div','about-head');
   const art = el(s.appIcon ? 'img' : 'div', 'about-icon');
   art.id = 'about-icon';
-  if (s.appIcon) art.src = 'data:image/png;base64,' + s.appIcon;
+  if (s.appIcon) { art.src = 'data:image/png;base64,' + s.appIcon; art.draggable = false; }
   else art.textContent = 'dz';
-  const copy = el('div','copy');
-  copy.append(el('div','about-name','dz'));
-  copy.append(el('div','about-sub','Version ' + (s.version || '0.1') + ' \u00b7 Remote desktop and computer use'));
-  head.append(art, copy);
-  const actions = el('div','about-actions');
-  actions.append(button('GitHub','small',()=>postJSON('/api/open',{url:'https://github.com/willuhd/dz'})));
-  box.append(head, actions);
+  const name = el('div','about-name','dz');
+  name.id = 'about-name';
+  const meta = el('div','about-meta');
+  meta.append(el('span','', s.version || '0.1'), el('span','dot','\u00b7'));
+  const gh = el('button','about-link','GitHub');
+  gh.type = 'button';
+  gh.title = 'Open the repository';
+  gh.onclick = () => postJSON('/api/open',{url:'https://github.com/willuhd/dz'});
+  meta.append(gh);
+  box.append(art, name, meta);
   P.append(box);
 }
 
-// The icon flies between the wordmark's box and its place in the panel, so the
-// two views read as one thing unfolding rather than two panels swapping.
-function flyIcon(target, from){
-  if (!target || !from) return;
-  const to = target.getBoundingClientRect();
-  if (!to.height || !from.height) return;
-  const dx = from.left - to.left;
-  const dy = from.top - to.top;
-  const scale = Math.max(0.18, from.height / to.height);
-  target.style.transition = 'none';
-  target.style.transformOrigin = '0 0';
-  target.style.transform = 'translate(' + dx + 'px,' + dy + 'px) scale(' + scale + ')';
-  target.style.opacity = '0';
+// The wordmark itself travels between the corner and its place in the panel, so
+// the panel reads as the same thing unfolding rather than two views swapping.
+let flying = null;
+function flyMark(from, to, done){
+  if (!from || !to || !from.width || !to.width) { if (done) done(); return; }
+  if (flying) { flying.remove(); flying = null; }
+  const ghost = el('div','fly','dz');
+  ghost.style.left = from.left + 'px';
+  ghost.style.top = from.top + 'px';
+  document.body.append(ghost);
+  flying = ghost;
+  const scale = to.width / Math.max(from.width, 1);
   requestAnimationFrame(()=>{
-    target.style.transition = 'transform .34s cubic-bezier(.2,.75,.2,1), opacity .2s ease-out';
-    target.style.transform = 'none';
-    target.style.opacity = '1';
+    ghost.style.transition = 'transform .34s cubic-bezier(.2,.75,.2,1)';
+    ghost.style.transform = 'translate(' + (to.left - from.left) + 'px,' + (to.top - from.top)
+      + 'px) scale(' + scale + ')';
+    const clear = () => { if (flying === ghost) flying = null; ghost.remove(); if (done) done(); };
+    ghost.addEventListener('transitionend', clear, {once:true});
+    setTimeout(clear, 420);
   });
 }
 
 function toggleAbout(){
   const mark = $('about');
-  const from = mark.getBoundingClientRect();
+  const markRect = mark.getBoundingClientRect();
+  const start = aboutOpen ? ($('about-name') || mark).getBoundingClientRect() : markRect;
   aboutOpen = !aboutOpen;
   document.body.classList.toggle('about', aboutOpen);
   mark.textContent = aboutOpen ? '\u2039' : 'dz';
   mark.classList.toggle('back', aboutOpen);
   mark.setAttribute('aria-label', aboutOpen ? 'Back' : 'About dz');
   render(state);
-  if (aboutOpen) flyIcon($('about-icon'), from);
+  if (aboutOpen) {
+    const name = $('about-name');
+    if (name) {
+      // Hide the real wordmark until the flight lands, or the two overlap.
+      name.style.opacity = '0';
+      const target = name.getBoundingClientRect();
+      flyMark(markRect, target, () => {
+        name.style.transition = 'opacity .12s ease-out';
+        name.style.opacity = '1';
+      });
+    }
+  } else {
+    flyMark(start, $('about').getBoundingClientRect());
+  }
 }
 
 function renderAgents(s){
@@ -496,12 +518,15 @@ function renderRemote(s){
   const localDisplays = s.displays || [];
   const remoteDisplays = (sess.hostState && sess.hostState.displays) || [];
   const activeId = (sess.hostState && sess.hostState.displayID) || null;
-  if (shareDisplays.length) {
+  // One display is not a choice. The picker only appears when there is
+  // actually something to pick, and its list is the live one, so a display
+  // attached mid-session turns up on the next refresh.
+  if (shareDisplays.length > 1) {
     P.append(displaysCard(shareDisplays, null, async (id) => {
       await postJSON('/api/session',{action:'host',displayId:id});
       shareDisplays = []; await refresh(true);
     }));
-  } else if (hosting && localDisplays.length) {
+  } else if (hosting && localDisplays.length > 1) {
     P.append(displaysCard(localDisplays, activeId, (id) => postJSON('/api/display',{id}).then(refresh)));
   } else if (remoting && remoteDisplays.length > 1) {
     P.append(displaysCard(remoteDisplays, activeId, (id) => postJSON('/api/display',{id}).then(refresh)));
@@ -517,13 +542,15 @@ function renderRemote(s){
          ['Received', Math.round(sess.receivedFps||0) + ' fps'],
          ['Packet loss', lossPercent(sess)],
          ['Video resets', String(sess.videoResets||0)]];
-    const card = el('div','card live');
-    const identity = el('div','copy');
-    identity.append(el('div','title', hosting ? 'This Mac' : (sess.profileName || 'Connected')));
-    const machine = sess.hostState && sess.hostState.hostName ? sess.hostState.hostName : '';
-    if (machine) identity.append(el('div','sub', machine));
-    card.append(identity);
-    P.append(card);
+    if (!hosting) {
+      const card = el('div','card live');
+      const identity = el('div','copy');
+      identity.append(el('div','title', sess.profileName || 'Connected'));
+      const machine = sess.hostState && sess.hostState.hostName ? sess.hostState.hostName : '';
+      if (machine) identity.append(el('div','sub', machine));
+      card.append(identity);
+      P.append(card);
+    }
     for (const [k,v] of stats) {
       const line = el('div','stat');
       const value = el('div','v', v);
