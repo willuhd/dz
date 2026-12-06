@@ -20,9 +20,9 @@
   }
   html,body{min-height:0;height:auto;margin:0;padding:0;background:transparent;overflow:hidden}
   body{font:13px -apple-system,BlinkMacSystemFont,"SF Pro Text",sans-serif;color:CanvasText;user-select:none;-webkit-user-select:none;cursor:default}
-  .app{width:100%;padding:10px 14px 17px;box-sizing:border-box}
+  .app{width:100%;padding:9px 14px 6px;box-sizing:border-box}
 
-  .head{display:flex;align-items:center;gap:6px;min-height:34px}
+  .head{display:flex;align-items:center;gap:6px;min-height:40px;position:relative}
   .mark{height:28px;min-width:28px;padding:0 4px;display:flex;align-items:center;justify-content:center;
         font:350 23px/1 -apple-system,BlinkMacSystemFont,"SF Pro Text",sans-serif;letter-spacing:.2px;
         margin:0 auto 0 0;border-radius:7px;background:transparent;color:CanvasText}
@@ -30,16 +30,26 @@
   .mark.back{color:var(--muted)}
   .mark .chev{width:9px;height:9px;border-left:1.6px solid currentColor;
               border-bottom:1.6px solid currentColor;transform:rotate(45deg);margin:2px 0 0 3px}
+  .tabs,#quit{transition:opacity .16s ease-out}
+  body.about .panel{display:none}
+  /* The row centres in the popover body, so the head must stop being its
+     containing block and the app must become one. */
+  body.about .app{position:relative}
+  body.about .head{position:static}
   body.about .tabs,body.about #quit{display:none}
-  body.about .panel:not(#panel-about){display:none}
-  /* A fixed height of its own: the panel is a place, not an extension of
-     whatever was above it a moment ago. */
-  body.about #panel-about{display:flex;align-items:center;justify-content:center;min-height:168px}
-  .about{display:flex;align-items:center;gap:12px;padding:0}
-  .about-icon{width:52px;height:52px;flex:0 0 auto;background:transparent}
-  .about-copy{display:flex;flex-direction:column;gap:2px;min-width:0}
-  .about-name{font:300 26px/1.05 -apple-system,BlinkMacSystemFont,"SF Pro Text",sans-serif;letter-spacing:.3px}
-  .about-meta{display:flex;align-items:center;gap:7px;font-size:11.5px;color:var(--muted)}
+  /* The about row is centred across the head, so the wordmark's auto right
+     margin has to go while it is open. */
+  body.about .mark{margin-right:0}
+  #about-inline{position:absolute;left:0;right:0;top:0;bottom:0;display:flex;
+                align-items:center;justify-content:center;pointer-events:none}
+  #about-inline[hidden]{display:none}
+  #about-inline .about-row{display:flex;align-items:center;gap:9px;pointer-events:auto}
+  /* The version rides on the wordmark's baseline, but its box must not make the
+     block taller or the wordmark stops being centred against the icon. */
+  #about-inline .about-text{display:inline-flex;align-items:baseline;gap:6px}
+  .about-icon{width:38px;height:38px;flex:0 0 auto;background:transparent;align-self:center}
+  .about-name{font:300 24px/1 -apple-system,BlinkMacSystemFont,"SF Pro Text",sans-serif;letter-spacing:.2px}
+  .about-meta{display:inline-flex;align-items:baseline;gap:6px;line-height:1;font-size:11.5px;color:var(--muted)}
   .about-meta .dot{opacity:.45}
   .linkish{height:auto;padding:0;background:transparent;font-size:11.5px;color:var(--muted);
               border-bottom:.5px solid transparent;border-radius:0}
@@ -68,20 +78,32 @@
   input[type=range]{height:18px;padding:0;border:0;background:transparent;accent-color:#0a84ff}
 
   section[hidden]{display:none}
-  .panel{margin-top:8px;overflow:visible}
-  .stack{display:flex;flex-direction:column;gap:6px}
+  /* Height, in three rules and nothing else:
+       1. the page measures the app and reports it - no other owner of a measurement
+       2. the window keeps a floor and remembers the last height it was given
+       3. the panel owns its own bottom edge, and its children never contribute
+          trailing space
+     Rule 3 is the one that was missing: a list row ends with 6 points of padding,
+     a form row 3, a centred paragraph 8, an actions grid a 6 point margin. Three
+     tabs, three different feet, and the difference showed up as a hairline that
+     moved every time a panel's last element changed shape. */
+  .panel{margin-top:8px;padding-bottom:8px;overflow:visible}
+  .panel > :last-child{margin-bottom:0;padding-bottom:0}
   .hint{font-size:11px;color:var(--muted);line-height:1.35;margin:2px 0 0}
-  .empty{font-size:12px;color:var(--muted);padding:8px 0}
-  .divider{height:1px;background:var(--hairline);margin:10px 0}
+  .empty{font-size:12px;color:var(--muted);padding:4px 0 2px}
+  .empty.center{text-align:center;padding:10px 0 8px}
+  .empty .copyable{color:var(--muted)}
+  .empty .copyable:hover{color:CanvasText}
 
   .actions-row{display:grid;grid-template-columns:1fr 1fr 1fr;gap:6px;margin-bottom:6px}
 
-  .row{display:flex;align-items:center;gap:9px;padding:7px 0;min-width:0}
+  .row{display:flex;align-items:center;gap:9px;padding:6px 0;min-width:0}
   .row+.row{border-top:.5px solid var(--hairline)}
   .glyph{width:28px;height:28px;border-radius:7px;background:var(--fill);display:flex;align-items:center;justify-content:center;font-size:15px;flex:0 0 auto}
   .copy{flex:1;min-width:0;display:flex;flex-direction:column;gap:1px}
   .title{font-size:13px;display:flex;align-items:baseline;gap:5px;min-width:0}
   .title .app{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .title .bullet{flex:0 0 auto;color:var(--muted)}
   .title .token{flex:0 0 auto;font-size:11px;color:var(--muted);font-variant-numeric:tabular-nums}
   .sub{font-size:10.5px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
   .row-actions{display:flex;align-items:center;gap:2px;flex:0 0 auto}
@@ -106,7 +128,6 @@
   .field{display:grid;grid-template-columns:78px 1fr 92px;align-items:center;gap:8px;padding:3px 0}
   .field .label{font-size:12px;color:var(--muted)}
   .field input.narrow{width:78px}
-  .apply-row{display:flex;justify-content:flex-end;align-items:center;gap:8px;margin-top:2px}
   .field input[type=range]{width:100%}
   .field input[type=number],.field select,.field .value{width:100%;box-sizing:border-box}
   .field.inline{grid-template-columns:78px auto 1fr}
@@ -115,18 +136,20 @@
   .field .value.selectable{user-select:text;-webkit-user-select:text;cursor:text;text-align:left;
                            font-variant-numeric:tabular-nums;overflow:hidden;text-overflow:ellipsis}
   .mcp-line{display:flex;flex-wrap:wrap;align-items:baseline;gap:5px;font-size:11.5px;line-height:1.5}
+  /* A value that copies on click keeps its width: the confirmation sits over it,
+     so nothing on the row moves to say that it worked. */
+  .copyable{position:relative;border-radius:4px;padding:0 3px;margin:0 -3px;
+            transition:background .12s ease-out}
+  .copyable:hover{background:var(--fill)}
+  .copyable.copied .text{visibility:hidden}
+  .copyable .overlay{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;
+                     border-radius:4px;background:var(--fill);color:CanvasText;pointer-events:none}
   .mcp-line .name{color:var(--muted)}
-  .mcp-line .value{color:CanvasText;font-variant-numeric:tabular-nums;user-select:text;-webkit-user-select:text;cursor:text}
+  .mcp-line .value{color:var(--muted);font-variant-numeric:tabular-nums}
+  .mcp-line .value:hover{color:CanvasText}
   .mcp-line .sep{color:var(--muted);opacity:.45}
 
-  .segmented{display:flex;gap:1px;padding:2px;border-radius:6px;background:var(--fill)}
-  .segmented button{height:20px;padding:0 9px;font-size:11.5px;border-radius:4px;background:transparent;color:var(--muted)}
-  .segmented button[aria-pressed="true"]{background:Canvas;color:CanvasText}
 
-  .disclosure{display:flex;align-items:center;gap:7px;height:26px;padding:0;background:transparent;color:var(--muted);font-size:12.5px}
-  .chevron{width:10px;display:inline-block;transition:transform .15s ease-out;font-size:9px}
-  .chevron.open{transform:rotate(90deg)}
-  .advanced{padding:2px 0 0 17px}
 
   .stat{display:grid;grid-template-columns:7em 1fr;align-items:baseline;gap:10px;font-size:12px;padding:3px 0}
   .stat .k{color:var(--muted)}
@@ -145,6 +168,7 @@
 <main class="app">
   <div class="head">
     <button id="about" class="mark" type="button" aria-label="About dz">dz</button>
+    <div id="about-inline" hidden></div>
     <nav class="tabs" role="tablist" aria-label="dz">
       <button role="tab" data-tab="agents" aria-selected="true">Agents</button>
       <button role="tab" data-tab="remote" aria-selected="false">Remote</button>
@@ -156,7 +180,6 @@
   <section class="panel" id="panel-agents" role="tabpanel"></section>
   <section class="panel" id="panel-remote" role="tabpanel" hidden></section>
   <section class="panel" id="panel-settings" role="tabpanel" hidden></section>
-  <section class="panel" id="panel-about" role="tabpanel" hidden></section>
 </main>
 <script>
 let state = null;
@@ -165,10 +188,10 @@ let lastHeight = 0;
 let inFlight = false;
 let pendingRefresh = false;
 let tab = "agents";
+// The tallest tab measured for the current state, in points.
 let shareDisplays = [];
 let editor = null;
 let deleting = null;
-let advancedOpen = false;
 const draft = { settings: {} };
 const $ = id => document.getElementById(id);
 
@@ -200,6 +223,26 @@ async function copyText(text){
   try { await navigator.clipboard.writeText(text); return true; } catch (e) { return false; }
 }
 
+// A value that copies itself on click. The overlay keeps the element's size, so
+// a row of facts does not jump because one of them was copied.
+function copyable(text, cls, copyValue){
+  const span = el('span', 'copyable' + (cls ? ' ' + cls : ''));
+  span.append(el('span','text', text));
+  span.title = 'Copy';
+  span.onclick = async () => {
+    if (!(await copyText(copyValue === undefined ? text : copyValue))) return;
+    if (span.querySelector('.overlay')) return;
+    span.classList.add('copied');
+    span.append(el('span','overlay','Copied'));
+    setTimeout(() => {
+      span.classList.remove('copied');
+      const overlay = span.querySelector('.overlay');
+      if (overlay) overlay.remove();
+    }, 900);
+  };
+  return span;
+}
+
 function isTyping(){
   const a = document.activeElement;
   return !!a && (a.tagName === 'INPUT' || a.tagName === 'SELECT' || a.tagName === 'TEXTAREA');
@@ -215,7 +258,7 @@ function contentHeight(){
 }
 function postHeight(){
   if (!window.webkit || !window.webkit.messageHandlers || !window.webkit.messageHandlers.dzHeight) return;
-  const h = Math.max(150, Math.min(720, contentHeight()));
+  const h = Math.ceil(contentHeight());
   if (Math.abs(h - lastHeight) < 1) return;
   lastHeight = h;
   window.webkit.messageHandlers.dzHeight.postMessage(h);
@@ -230,19 +273,6 @@ function switchTab(name){
   for (const b of document.querySelectorAll('.tabs [data-tab]')) b.setAttribute('aria-selected', String(b.dataset.tab === name));
   for (const id of ['agents','remote','settings']) $('panel-' + id).hidden = id !== name;
   if (state) render(state);
-}
-function segmented(options, current, onPick){
-  const box = el('div','segmented');
-  for (const option of options) {
-    const b = button(option.label, '', () => {
-      for (const other of box.children) other.setAttribute('aria-pressed', 'false');
-      b.setAttribute('aria-pressed', 'true');
-      onPick(option.value);
-    });
-    b.setAttribute('aria-pressed', String(option.value === current));
-    box.append(b);
-  }
-  return box;
 }
 
 function renderPerms(s){
@@ -305,41 +335,46 @@ function displaysCard(displays, activeId, onPick){
   return box;
 }
 
-function ago(ms){
-  if (!ms) return 'never used';
-  const m = Math.floor((Date.now()-ms)/60000);
-  if (m < 1) return 'just now';
-  if (m < 60) return m + 'm ago';
-  const h = Math.floor(m/60);
-  if (h < 24) return h + 'h ago';
-  return Math.floor(h/24) + 'd ago';
-}
 let aboutOpen = false;
 
 function renderAbout(s){
   s = s || {};
-  const P = $('panel-about');
+  const P = $('about-inline');
   P.replaceChildren();
-  const box = el('div','about');
-  // The icon itself is a native view laid over this hole: the page only has a
-  // forty-pixel PNG, which is soft at this size and whose corners break up.
+  // One horizontal row: the icon, the wordmark, then the version and GitHub
+  // beside them as the same quiet weight, centred across the head.
+  const box = el('div','about-row');
   const art = el('div','about-icon');
   art.id = 'about-icon';
-  const copy = el('div','about-copy');
   const name = el('div','about-name','dz');
   name.id = 'about-name';
   const meta = el('div','about-meta');
   meta.id = 'about-meta';
   meta.append(el('span','', s.version || '0.1'), el('span','dot','\u00b7'));
-  const gh = el('button','about-link','GitHub');
+  const gh = el('button','linkish','GitHub');
   gh.type = 'button';
   gh.title = 'Open the repository';
   gh.onclick = () => postJSON('/api/open',{url:'https://github.com/willuhd/dz'});
   meta.append(gh);
-  copy.append(name, meta);
-  box.append(art, copy);
+  const text = el('div','about-text');
+  text.append(name, meta);
+  box.append(art, text);
   P.append(box);
   requestAnimationFrame(postAboutIcon);
+}
+
+// The icon and the version fade as the wordmark travels; the wordmark itself
+// never fades, because a fade is what makes it look like two of them.
+function fadeAboutContent(show, duration){
+  const box = document.querySelector('#about-inline .about-row');
+  if (!box) return;
+  // The wordmark is the thing that travels, so it is the one thing that never
+  // fades.
+  for (const node of [box.querySelector('.about-icon'), box.querySelector('.about-meta')]) {
+    if (!node) continue;
+    node.style.transition = 'opacity ' + (duration || 200) + 'ms ease-out';
+    node.style.opacity = show ? '1' : '0';
+  }
 }
 
 // Tells the window where the icon's hole is, in the page's own coordinates.
@@ -384,60 +419,128 @@ function settleInto(node, from){
   node.style.transition = 'none';
   node.style.transform = 'translate(' + (from.left - laid.left) + 'px,' + (from.top - laid.top)
     + 'px) scale(' + (from.height / laid.height) + ')';
+  void node.offsetWidth;
   requestAnimationFrame(()=>{
-    node.style.transition = 'transform .36s cubic-bezier(.16,1,.3,1)';
+    node.style.transition = 'transform .24s cubic-bezier(.16,1,.3,1)';
     node.style.transform = 'none';
   });
 }
+// The chrome goes with the wordmark: fading the tabs in after the flight had
+// finished read as two separate events.
+function fadeChrome(show){
+  for (const node of [document.querySelector('.tabs'), $('quit')]) {
+    if (!node) continue;
+    if (show) {
+      // They are display:none in about mode, so they have to be laid out again
+      // at zero before they can fade up.
+      node.style.transition = 'none';
+      node.style.opacity = '0';
+      node.style.pointerEvents = '';
+      void node.offsetWidth;
+      requestAnimationFrame(() => {
+        node.style.transition = 'opacity .2s ease-out';
+        node.style.opacity = '1';
+      });
+    } else {
+      node.style.transition = 'opacity .12s ease-out';
+      node.style.opacity = '0';
+      node.style.pointerEvents = 'none';
+    }
+  }
+}
+
 function toggleAbout(){
   const mark = $('about');
   if (!aboutOpen) {
     const from = textRect(mark);
     aboutOpen = true;
     document.body.classList.add('about');
-    mark.innerHTML = '<span class="chev"></span>';
-    mark.classList.add('back');
+    // The corner is empty while the wordmark is away; the back button arrives
+    // once it has left, in the spot it left from.
+    mark.style.visibility = 'hidden';
     mark.setAttribute('aria-label','Back');
+    setTimeout(() => {
+      mark.innerHTML = '<span class="chev"></span>';
+      mark.classList.add('back');
+      mark.style.visibility = '';
+    }, 150);
+    fadeChrome(false);
     render(state);
     aboutAnimating = true;
     const name = $('about-name');
     if (name && from) settleInto(name, from);
+    fadeAboutContent(false, 0);
+    requestAnimationFrame(() => fadeAboutContent(true, 220));
     requestAnimationFrame(postAboutIcon);
     setTimeout(()=>{ aboutAnimating = false; }, 400);
     return;
   }
-  // Closing: the dz flies back to the corner, and the chevron only becomes a dz
-  // once it has landed, so the two never exist at the same time.
+  // Out: the back button goes first, then the wordmark slides home. Everything
+  // else fades across the same window, in both directions.
   const name = $('about-name');
   const laid = name ? textRect(name) : null;
   const to = cornerTextRect();
   aboutOpen = false;
   aboutClosing = true;
   postAboutIcon();
+  mark.style.transition = 'opacity .1s linear';
+  mark.style.opacity = '0';
+  document.body.classList.remove('about');
+  fadeChrome(true);
+  fadeAboutContent(false, 180);
+  render(state);
+  const incoming = $('panel-' + tab);
+  if (incoming) {
+    incoming.style.opacity = '0';
+    requestAnimationFrame(() => {
+      incoming.style.transition = 'opacity .2s ease-out';
+      incoming.style.opacity = '1';
+    });
+  }
   const land = () => {
     aboutClosing = false;
-    document.body.classList.remove('about');
+    $('about-inline').hidden = true;
+    if (incoming) { incoming.style.transition = ''; incoming.style.opacity = ''; }
     mark.innerHTML = 'dz';
     mark.classList.remove('back');
+    mark.style.transition = '';
+    mark.style.opacity = '1';
+    mark.style.visibility = '';
     mark.setAttribute('aria-label','About dz');
     render(state);
   };
   if (name && laid && to) {
     requestAnimationFrame(()=>{
-      name.style.transition = 'transform .34s cubic-bezier(.16,1,.3,1)';
+      name.style.transition = 'transform .24s cubic-bezier(.16,1,.3,1)';
       name.style.transform = 'translate(' + (to.left - laid.left) + 'px,' + (to.top - laid.top)
         + 'px) scale(' + (to.height / laid.height) + ')';
     });
-    setTimeout(land, 350);
+    setTimeout(land, 250);
   } else {
     land();
   }
 }
 
+// The prompt a person hands their agent so it can finish the job itself.
+function setupPrompt(s){
+  const url = s.url || ('http://127.0.0.1:' + (s.port || 3060) + '/mcp');
+  return '<dz>This is the setup prompt copied from dz, a computer use tool with MCP available at ' + url
+    + '. Help the user set it up the way they want. You can ask questions if available and if additional'
+    + " context isn't given, like what their harness of choice is (this harness, others, their own loop?)"
+    + ' or how they prefer agents to access this tool (MCP, skill, http?).</dz>';
+}
+
 function renderAgents(s){
   const P = $('panel-agents'); P.replaceChildren();
   const leases = s.sessions || [];
-  if (!leases.length) P.append(el('div','empty','No apps held. An agent appears here when it takes one.'));
+  if (!leases.length) {
+    // Nothing held is also the moment to hand someone what they need to get an
+    // agent connected. One line: the state, a slash, and the way out of it.
+    const line = el('div','empty center');
+    line.append(document.createTextNode('No apps owned / '));
+    line.append(copyable('copy setup prompt','prompt', setupPrompt(s)));
+    P.append(line);
+  }
   // One entry per lease, not per app: two agents can hold two windows of the
   // same app, and each is its own thing to stop.
   for (const lease of leases) {
@@ -453,7 +556,8 @@ function renderAgents(s){
     const copy = el('div','copy');
     const title = el('div','title');
     title.append(el('span','app', lease.app || 'App'));
-    title.append(el('span','token','• ' + (lease.token || '')));
+    title.append(el('span','bullet','•'));
+    title.append(copyable(lease.token || '', 'token'));
     copy.append(title);
     // An app lease covers whatever the app opens; a window lease names the one
     // window, which is the only case where a title is true.
@@ -572,19 +676,10 @@ function renderRemote(s){
 
   if (sharing) {
     const card = el('div','card');
-    card.append(el('div','label','Remote computer use'));
     const line = el('div','mcp-line');
     const pair = (name, value) => {
       line.append(el('span','name', name));
-      line.append(el('span','value', value));
-      const copy = button('linkish','Copy');
-      copy.type = 'button';
-      copy.onclick = async (ev) => {
-        const done = await copyText(value);
-        ev.target.textContent = done ? 'Copied' : 'Copy';
-        setTimeout(() => { ev.target.textContent = 'Copy'; }, 1200);
-      };
-      line.append(copy);
+      line.append(copyable(value, 'value'));
     };
     pair('Address', (remote.address || 'no tailnet address') + ':' + (s.port || 3060) + '/mcp');
     line.append(el('span','sep','\u2022'));
@@ -856,14 +951,30 @@ function signature(s){
   });
 }
 function render(s){
-  // Mid-flight the panel is the animation; rebuilding it underneath loses the
-  // element that is moving.
-  if (aboutAnimating || aboutClosing) return;
+  // On the way in the panel is the animation; rebuilding it underneath loses the
+  // element that is moving. On the way out the element that moves is in the head,
+  // so the tab underneath is laid out immediately - which is what lets the
+  // popover resize while the wordmark travels, the same way it does going in.
+  if (aboutAnimating) return;
   // The about panel is a mode, not a tab: while it is open nothing else is
   // laid out, so the morph has a stable target to land on.
-  if (aboutOpen) { renderAbout(s); $('panel-about').hidden = false; return; }
-  $('panel-about').hidden = true;
+  if (aboutOpen) {
+    renderAbout(s);
+    $('about-inline').hidden = false;
+    requestAnimationFrame(postHeight);
+    return;
+  }
+  if (!aboutClosing) $('about-inline').hidden = true;
   renderPerms(s);
+  // Without permissions there is nothing any tab could show, so the tabs are
+  // greyed and no tab content is built: the panel is the permission card.
+  const permsOk = !!(s.ax && s.scr);
+  for (const button of document.querySelectorAll('.tabs button')) button.disabled = !permsOk;
+  if (!permsOk) {
+    for (const name of ['agents','remote','settings']) $('panel-' + name).hidden = true;
+    requestAnimationFrame(postHeight);
+    return;
+  }
   if (tab === 'agents') renderAgents(s);
   if (tab === 'remote') renderRemote(s);
   if (tab === 'settings') renderSettings(s);

@@ -205,7 +205,7 @@ final class MCPServer: NSObject {
     let connGate = DispatchSemaphore(value: 8)
     var onStateChange: (() -> Void)?
     private let iconLock = NSLock()
-    private var iconCache: [Int32: (String, Date)] = [:]
+    private var iconCache: [String: (String, Date)] = [:]
 
     /// Queues are made for leases that exist. An unknown id used to create one
     /// and nothing ever removed it, so a caller could leak a queue per made-up
@@ -509,25 +509,28 @@ final class MCPServer: NSObject {
             i = start + size + 2
         }
     }
-    func iconBase64Cached(pid: Int32) -> String {
+    /// The icon at the size the caller will draw it. Two sizes of one app are two
+    /// entries: a forty-pixel copy stretched into a fifty-two point slot is the
+    /// reason the panel's icons looked soft.
+    func iconBase64Cached(pid: Int32, size: Int = 40) -> String {
+        let key = "\(pid):\(size)"
         iconLock.lock()
-        if let cached = iconCache[pid], Date().timeIntervalSince(cached.1) < 60 {
+        if let cached = iconCache[key], Date().timeIntervalSince(cached.1) < 60 {
             iconLock.unlock()
             return cached.0
         }
         iconLock.unlock()
-        let value = Self.iconBase64(pid: pid)
+        let value = Self.iconBase64(pid: pid, size: size)
         iconLock.lock()
         iconCache = iconCache.filter { Date().timeIntervalSince($0.value.1) < 60 }
-        iconCache[pid] = (value, Date())
+        iconCache[key] = (value, Date())
         iconLock.unlock()
         return value
     }
 
-    static func iconBase64(pid: Int32) -> String {
+    static func iconBase64(pid: Int32, size: Int = 40) -> String {
         guard let app = NSWorkspace.shared.runningApplications.first(where: { $0.processIdentifier == pid }),
               let icon = app.icon else { return "" }
-        let size = 40
         let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: size, pixelsHigh: size, bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)
         guard let r = rep else { return "" }
         r.size = NSSize(width: size, height: size)
@@ -576,7 +579,7 @@ final class MCPServer: NSObject {
                 var d: [String: Any] = ["pid": Int(s.pid), "app": s.appName, "agent": s.agent ?? "unknown",
                                          "id": s.id, "acquisitionId": s.id, "token": s.token,
                                          "scope": s.scope.rawValue,
-                                         "coordSpace": s.coordSpace.rawValue, "icon": iconBase64Cached(pid: s.pid)]
+                                         "coordSpace": s.coordSpace.rawValue, "icon": iconBase64Cached(pid: s.pid, size: 96)]
                 if let wid = s.wid { d["wid"] = Int(wid) }
                 if let title = s.windowTitle { d["windowTitle"] = title }
                 return d
@@ -596,7 +599,7 @@ final class MCPServer: NSObject {
                 }
                 seen.insert(s.pid)
                 var a: [String: Any] = ["pid": Int(s.pid), "app": s.appName,
-                                        "icon": iconBase64Cached(pid: s.pid), "token": s.token]
+                                        "icon": iconBase64Cached(pid: s.pid, size: 96), "token": s.token]
                 if let touched = SessionStore.shared.lastActivity(pid: s.pid) {
                     a["lastActivity"] = Int(touched.timeIntervalSince1970 * 1000)
                 }
@@ -620,7 +623,7 @@ final class MCPServer: NSObject {
                                           },
                                           "port": Int(port), "url": "http://127.0.0.1:\(port)/mcp", "perms": perms,
                                           "ax": ax, "scr": scr, "sessions": sessions, "apps": apps,
-                                          "appIcon": iconBase64Cached(pid: getpid()),
+                                          "appIcon": iconBase64Cached(pid: getpid(), size: 96),
                                           "appPath": Bundle.main.bundleURL.path,
                                           "foreground": ForegroundCoordinator.shared.status(),
                                           "share": shareSnapshot,

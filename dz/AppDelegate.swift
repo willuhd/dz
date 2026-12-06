@@ -38,7 +38,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         popover.contentViewController = popVC
         popover.behavior = .transient
         popover.animates = true
-        popover.contentSize = NSSize(width: 380, height: 360)
+        // Sized from what the controller already knows, not from a constant: the
+        // controller only reports a height when it changes, so a constant here is
+        // what the window shows whenever the first report matches the last.
+        _ = popVC.view
+        popover.contentSize = popVC.preferredContentSize
         // The controller animates; the popover is told each frame's height so
         // it follows the same curve rather than imposing one of its own.
         popVC.onHeight = { [weak self] h in
@@ -154,7 +158,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc func togglePopover() {
         guard let btn = statusItem.button else { return }
         if popover.isShown { popover.close() }
-        else { popVC.refresh(); popover.show(relativeTo: btn.bounds, of: btn, preferredEdge: .minY) }
+        else {
+            popVC.refresh()
+            // A height reported while the popover was closed applies here.
+            popover.contentSize = popVC.preferredContentSize
+            popover.show(relativeTo: btn.bounds, of: btn, preferredEdge: .minY)
+        }
     }
     /// The window is a session, not the app. Closing it leaves dz running in
     /// the menubar, which is the only way to reconnect.

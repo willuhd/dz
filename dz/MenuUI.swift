@@ -98,7 +98,16 @@ final class PopoverVC: NSViewController, WKNavigationDelegate, WKScriptMessageHa
     private var heightConstraint: NSLayoutConstraint!
     private var heightTimer: Timer?
     /// Last height handed to the popover, so a repeat is ignored.
-    private var lastHeight: CGFloat = 360
+    /// The height the page last asked for, kept across appearances so the
+    /// popover opens at the size it was rather than at a guess.
+    private static let rememberedHeightKey = "panelHeight"
+    private var lastHeight: CGFloat = PopoverVC.rememberedHeight()
+    private var revealed = false
+
+    private static func rememberedHeight() -> CGFloat {
+        let stored = UserDefaults.standard.double(forKey: rememberedHeightKey)
+        return stored > 0 ? CGFloat(stored) : 320
+    }
     private var permDrag: AppDragView?
     private var aboutIcon: AppIconView?
 
@@ -153,14 +162,25 @@ final class PopoverVC: NSViewController, WKNavigationDelegate, WKScriptMessageHa
         // The content view needs a defined height for layout, and the popover
         // sizes itself from preferredContentSize. Both are driven by the same
         // animation so there is never a second opinion about how tall it is.
-        heightConstraint = fx.heightAnchor.constraint(equalToConstant: 360)
+        let opening = lastHeight
+        heightConstraint = fx.heightAnchor.constraint(equalToConstant: opening)
         NSLayoutConstraint.activate([
             fx.widthAnchor.constraint(equalToConstant: 380),
             heightConstraint,
         ])
         fx.pageView = webView
-        fx.pageHeight = 360
-        preferredContentSize = NSSize(width: 380, height: 360)
+        fx.pageHeight = opening
+        preferredContentSize = NSSize(width: 380, height: opening)
+        // Hidden until the page has measured itself: the first frame of a cold
+        // open should not be the guess above.
+        webView.isHidden = true
+        // A page that never reports would leave the panel invisible, so the
+        // view is shown anyway after a moment; the height then corrects itself.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+            guard let self, !self.revealed else { return }
+            self.revealed = true
+            self.webView.isHidden = false
+        }
         webView.navigationDelegate = self
         webView.load(URLRequest(url: url()))
     }
@@ -171,12 +191,22 @@ final class PopoverVC: NSViewController, WKNavigationDelegate, WKScriptMessageHa
             if let n = message.body as? NSNumber { raw = CGFloat(truncating: n) }
             else if let d = message.body as? Double { raw = CGFloat(d) }
             else { return }
-            let height = max(150, min(720, raw))
-            guard abs(height - lastHeight) > 0.5 else { return }
+            // The page measures its own height and the page is the only thing
+            // that clamps it. This window owns one number: the smallest it is
+            // willing to be, which is a row of controls plus the arrow.
+            let height = max(58, min(720, raw))
+            if !revealed {
+                revealed = true
+                webView.isHidden = false
+            }
+            UserDefaults.standard.set(Double(height), forKey: Self.rememberedHeightKey)
+            guard abs(height - lastHeight) > 0.5 else {
+                // Nothing to animate, but the popover still has to agree with
+                // the view - silently, in one step, or not at all.
+                settle(to: height)
+                return
+            }
             lastHeight = height
-            // The page takes its final height first and stays anchored to the
-            // top, then the popover is told how tall to be. The page is never
-            // resized afterwards, so nothing in it moves.
             // The page takes its final height once and is anchored at the top,
             // then the panel animates to match. preferredContentSize and the
             // height constraint are stepped together so the popover and its
@@ -234,10 +264,21 @@ final class PopoverVC: NSViewController, WKNavigationDelegate, WKScriptMessageHa
 
     /// Steps the height at the display rate, keeping preferredContentSize and
     /// the layout constraint at the same value on every frame.
+    /// Brings the window and the view to one height when there is nothing to
+    /// animate between them. Both move in the same call, so the page never sees a
+    /// window taller or shorter than itself.
+    private func settle(to height: CGFloat) {
+        guard abs(heightConstraint.constant - height) > 0.01
+                || abs(preferredContentSize.height - height) > 0.01 else { return }
+        heightConstraint.constant = height
+        preferredContentSize = NSSize(width: 380, height: height)
+        onHeight?(height)
+    }
+
     private func animate(to height: CGFloat) {
         heightTimer?.invalidate()
         let from = heightConstraint.constant
-        guard abs(from - height) > 0.5 else { return }
+        guard abs(from - height) > 0.5 else { settle(to: height); return }
         let steps = 10
         var step = 0
         heightTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 60.0, repeats: true) { [weak self] timer in
