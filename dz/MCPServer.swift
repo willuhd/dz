@@ -903,6 +903,24 @@ final class MCPServer: NSObject {
             send(fd, status: "200 OK", body: Data("{\"ok\":true}".utf8), extraHeaders: [:])
             return
         }
+        if pathOnly == "/api/copy" && req.method == "POST" {
+            guard isJSON else { send(fd, status: "415 Unsupported Media Type", body: Data("{\"error\":\"application/json required\"}".utf8)); return }
+            let obj = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any] ?? [:]
+            guard let text = obj["text"] as? String, !text.isEmpty else {
+                send(fd, status: "400 Bad Request", body: Data("{\"error\":\"nothing to copy\"}".utf8), extraHeaders: [:])
+                return
+            }
+            // On the main thread: the pasteboard is shared with the user and the
+            // write is a single call, but NSPasteboard is not documented as
+            // thread safe.
+            DispatchQueue.main.async {
+                let pasteboard = NSPasteboard.general
+                pasteboard.clearContents()
+                pasteboard.setString(text, forType: .string)
+            }
+            send(fd, status: "200 OK", body: Data("{\"ok\":true}".utf8), extraHeaders: [:])
+            return
+        }
         if pathOnly == "/api/quit" && req.method == "POST" {
             guard isJSON else { send(fd, status: "415 Unsupported Media Type", body: Data("{\"error\":\"application/json required\"}".utf8)); return }
             send(fd, status: "200 OK", body: "{\"ok\":true}".data(using: .utf8)!, extraHeaders: [:])

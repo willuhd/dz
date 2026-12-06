@@ -105,6 +105,8 @@
   .field.inline{grid-template-columns:78px auto 1fr}
   .value{font-size:11px;color:var(--muted);text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
   .field .value{height:24px;line-height:24px}
+  .field .value.selectable{user-select:text;-webkit-user-select:text;cursor:text;text-align:left;
+                           font-variant-numeric:tabular-nums;overflow:hidden;text-overflow:ellipsis}
 
   .segmented{display:flex;gap:1px;padding:2px;border-radius:6px;background:var(--fill)}
   .segmented button{height:20px;padding:0 9px;font-size:11.5px;border-radius:4px;background:transparent;color:var(--muted)}
@@ -175,6 +177,17 @@ function button(label, cls, onClick){
   if (onClick) b.onclick = onClick;
   return b;
 }
+// Copy goes through the app: navigator.clipboard needs a user activation, and in
+// a popover it can refuse without saying so, which makes a copy button a lie.
+async function copyText(text){
+  if (!text) return false;
+  try {
+    const r = await postJSON('/api/copy', {text});
+    if (r.ok) return true;
+  } catch (e) {}
+  try { await navigator.clipboard.writeText(text); return true; } catch (e) { return false; }
+}
+
 function isTyping(){
   const a = document.activeElement;
   return !!a && (a.tagName === 'INPUT' || a.tagName === 'SELECT' || a.tagName === 'TEXTAREA');
@@ -469,19 +482,24 @@ function renderRemote(s){
   // One row, always the same three slots. Whichever mode is active turns the
   // button that started it into the way out of it.
   const row = el('div','actions-row');
+  // Picking a display is a mode of its own: the list is a question, and the
+  // button that asked it is the way to withdraw it.
+  const choosing = shareDisplays.length > 0;
 
-  const thisMac = hosting
-    ? button('Stop Sharing','destructive', () => postJSON('/api/session',{action:'stop'}).then(()=>refresh(true)))
-    : button('This Mac','primary', async (ev) => {
-        ev.target.disabled = true;
-        const r = await postJSON('/api/session',{action:'host'});
-        ev.target.disabled = false;
-        if (r.ok) {
-          const body = await r.json();
-          if (body.needsDisplaySelection) { shareDisplays = body.displays || []; render(state); }
-          else await refresh(true);
-        }
-      });
+  const thisMac = choosing
+    ? button('Cancel','secondary', () => { shareDisplays = []; render(state); })
+    : hosting
+      ? button('Stop Sharing','destructive', () => postJSON('/api/session',{action:'stop'}).then(()=>refresh(true)))
+      : button('This Mac','primary', async (ev) => {
+          ev.target.disabled = true;
+          const r = await postJSON('/api/session',{action:'host'});
+          ev.target.disabled = false;
+          if (r.ok) {
+            const body = await r.json();
+            if (body.needsDisplaySelection) { shareDisplays = body.displays || []; render(state); }
+            else await refresh(true);
+          }
+        });
 
   const computer = sharing
     ? button('Stop MCP','destructive', async (ev) => {
@@ -499,21 +517,30 @@ function renderRemote(s){
     ? button('Stop Remote','destructive', () => postJSON('/api/session',{action:'stop'}).then(()=>refresh(true)))
     : button('Add Host','secondary', () => { editor = {host:null}; render(state); });
 
-  if (hosting || remoting || sharing) {
-    if (!hosting) thisMac.disabled = true;
-    if (!sharing) computer.disabled = true;
-    if (!remoting) addHost.disabled = true;
-  }
+  // Hosting and remoting are exclusive; serving MCP is not a session at all and
+  // runs alongside either. A foreground grant takes the pointer, so the session
+  // buttons stand aside while one is pending or held.
+  const foregroundBusy = (s.foreground && s.foreground.mode !== 'idle');
+  if (!hosting) thisMac.disabled = remoting || choosing || foregroundBusy;
+  if (!remoting) addHost.disabled = hosting || choosing || foregroundBusy;
+  if (choosing) thisMac.disabled = false;
   row.append(thisMac, computer, addHost);
   P.append(row);
 
   if (sharing) {
     const card = el('div','card');
-    const where = (remote.address || 'no tailnet address') + ':' + (s.port || 3060) + '/mcp';
-    const address = el('div','sub', where);
-    const token = el('div','sub', 'Token ' + (remote.token || ''));
-    for (const n of [address, token]) { n.style.userSelect = 'text'; n.style.cursor = 'text'; }
-    card.append(el('div','title','Serving this Mac'), address, token);
+    const where = el('div','field inline');
+    const url = el('div','value selectable', (remote.address || 'no tailnet address') + ':' + (s.port || 3060) + '/mcp');
+    where.append(el('div','label','Address'), url);
+    const row = el('div','field inline');
+    const token = el('div','value selectable', remote.token || '');
+    const copy = button('Copy','small', async (ev) => {
+      const done = await copyText(remote.token || '');
+      ev.target.textContent = done ? 'Copied' : 'Copy';
+      setTimeout(() => { ev.target.textContent = 'Copy'; }, 1200);
+    });
+    row.append(el('div','label','Token'), token, copy);
+    card.append(where, row);
     P.append(card);
   }
 
