@@ -46,6 +46,22 @@ final class AppDragView: NSView, NSDraggingSource {
     func draggingSession(_ session: NSDraggingSession, endedAt screenPoint: NSPoint, operation: NSDragOperation) {}
 }
 
+/// The app's own icon, drawn by AppKit at whatever size the page asks for.
+///
+/// The page could draw the icon as a base64 PNG, but the only copy it has is 40
+/// pixels wide: scaled to a 52 point slot on a Retina display it is visibly soft
+/// and its rounded corners break up. `NSWorkspace` hands back the real image and
+/// draws it crisply at any size, which is the same source the drag-to-Settings
+/// view uses - this one simply does not drag.
+final class AppIconView: NSImageView {
+    init(fileURL: URL) {
+        super.init(frame: .zero)
+        image = NSWorkspace.shared.icon(forFile: fileURL.path)
+        imageScaling = .scaleProportionallyUpOrDown
+    }
+    required init?(coder: NSCoder) { fatalError("not used") }
+}
+
 /// A container whose origin is its top-left.
 ///
 /// AppKit's default origin is the bottom-left, so a subview placed at y = 0
@@ -84,6 +100,7 @@ final class PopoverVC: NSViewController, WKNavigationDelegate, WKScriptMessageHa
     /// Last height handed to the popover, so a repeat is ignored.
     private var lastHeight: CGFloat = 360
     private var permDrag: AppDragView?
+    private var aboutIcon: AppIconView?
 
     func url() -> URL { URL(string: "http://127.0.0.1:\(MCPServer.shared.port)/")! }
 
@@ -105,6 +122,7 @@ final class PopoverVC: NSViewController, WKNavigationDelegate, WKScriptMessageHa
         wm.websiteDataStore = .nonPersistent()
         wm.userContentController.add(self, name: "dzHeight")
         wm.userContentController.add(self, name: "dzPermRect")
+        wm.userContentController.add(self, name: "dzAboutIcon")
         let token = MCPServer.shared.uiToken.replacingOccurrences(of: "\\", with: "\\\\")
             .replacingOccurrences(of: "\"", with: "\\\"")
         let tokenScript = WKUserScript(source: "window.__DZ_UI_TOKEN = \"\(token)\"",
@@ -166,6 +184,29 @@ final class PopoverVC: NSViewController, WKNavigationDelegate, WKScriptMessageHa
             container.pageHeight = height
             container.layoutSubtreeIfNeeded()
             animate(to: height)
+            return
+        }
+        if message.name == "dzAboutIcon" {
+            guard let dict = message.body as? [String: Any] else { return }
+            let show = (dict["show"] as? Bool) ?? ((dict["show"] as? NSNumber)?.boolValue ?? false)
+            guard show,
+                  let x = (dict["x"] as? NSNumber)?.doubleValue,
+                  let y = (dict["y"] as? NSNumber)?.doubleValue,
+                  let w = (dict["width"] as? NSNumber)?.doubleValue,
+                  let h = (dict["height"] as? NSNumber)?.doubleValue,
+                  w > 0, h > 0 else {
+                aboutIcon?.isHidden = true
+                return
+            }
+            if aboutIcon == nil {
+                let icon = AppIconView(fileURL: Bundle.main.bundleURL)
+                icon.autoresizingMask = []
+                view.addSubview(icon, positioned: .above, relativeTo: webView)
+                aboutIcon = icon
+            }
+            // The container is flipped, so the page's coordinates are its own.
+            aboutIcon?.frame = NSRect(x: CGFloat(x), y: CGFloat(y), width: CGFloat(w), height: CGFloat(h))
+            aboutIcon?.isHidden = false
             return
         }
         guard message.name == "dzPermRect", let dict = message.body as? [String: Any] else { return }

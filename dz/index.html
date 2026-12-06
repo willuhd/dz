@@ -23,16 +23,17 @@
   .app{width:100%;padding:10px 14px 17px;box-sizing:border-box}
 
   .head{display:flex;align-items:center;gap:6px;min-height:34px}
-  .mark{font:350 23px/1 -apple-system,BlinkMacSystemFont,"SF Pro Text",sans-serif;letter-spacing:.2px;
-        height:auto;padding:1px 4px;margin:0 auto 0 0;border-radius:7px;background:transparent;color:CanvasText}
+  .mark{height:28px;min-width:28px;padding:0 4px;display:flex;align-items:center;justify-content:center;
+        font:350 23px/1 -apple-system,BlinkMacSystemFont,"SF Pro Text",sans-serif;letter-spacing:.2px;
+        margin:0 auto 0 0;border-radius:7px;background:transparent;color:CanvasText}
   .mark:hover{background:var(--field)}
-  .mark.back{font-size:19px;padding:1px 7px;color:var(--muted)}
+  .mark.back{font-size:18px;color:var(--muted)}
   body.about .tabs,body.about #quit{display:none}
   body.about .panel:not(#panel-about){display:none}
-  .about{display:flex;flex-direction:column;align-items:center;text-align:center;gap:9px;padding:16px 0 10px}
-  .about-icon{width:58px;height:58px;border-radius:13px;background:var(--fill);display:flex;align-items:center;
-              justify-content:center;font-size:20px;color:var(--muted);-webkit-user-drag:none;user-select:none}
-  .about-name{font:300 31px/1 -apple-system,BlinkMacSystemFont,"SF Pro Text",sans-serif;letter-spacing:.3px}
+  .about{display:flex;align-items:center;gap:12px;padding:12px 2px 6px}
+  .about-icon{width:52px;height:52px;flex:0 0 auto;background:transparent}
+  .about-copy{display:flex;flex-direction:column;gap:2px;min-width:0}
+  .about-name{font:300 26px/1.05 -apple-system,BlinkMacSystemFont,"SF Pro Text",sans-serif;letter-spacing:.3px}
   .about-meta{display:flex;align-items:center;gap:7px;font-size:11.5px;color:var(--muted)}
   .about-meta .dot{opacity:.45}
   .about-link{height:auto;padding:0;background:transparent;font-size:11.5px;color:var(--muted);
@@ -295,49 +296,75 @@ function renderAbout(s){
   const P = $('panel-about');
   P.replaceChildren();
   const box = el('div','about');
-  const art = el(s.appIcon ? 'img' : 'div', 'about-icon');
+  // The icon itself is a native view laid over this hole: the page only has a
+  // forty-pixel PNG, which is soft at this size and whose corners break up.
+  const art = el('div','about-icon');
   art.id = 'about-icon';
-  if (s.appIcon) { art.src = 'data:image/png;base64,' + s.appIcon; art.draggable = false; }
-  else art.textContent = 'dz';
+  const copy = el('div','about-copy');
   const name = el('div','about-name','dz');
   name.id = 'about-name';
   const meta = el('div','about-meta');
+  meta.id = 'about-meta';
   meta.append(el('span','', s.version || '0.1'), el('span','dot','\u00b7'));
   const gh = el('button','about-link','GitHub');
   gh.type = 'button';
   gh.title = 'Open the repository';
   gh.onclick = () => postJSON('/api/open',{url:'https://github.com/willuhd/dz'});
   meta.append(gh);
-  box.append(art, name, meta);
+  copy.append(name, meta);
+  box.append(art, copy);
   P.append(box);
+  requestAnimationFrame(postAboutIcon);
+}
+
+// Tells the window where the icon's hole is, in the page's own coordinates.
+function postAboutIcon(){
+  if (!window.webkit || !window.webkit.messageHandlers || !window.webkit.messageHandlers.dzAboutIcon) return;
+  const slot = $('about-icon');
+  if (!aboutOpen || !slot) { window.webkit.messageHandlers.dzAboutIcon.postMessage({show:false}); return; }
+  const r = slot.getBoundingClientRect();
+  if (r.width < 1 || r.height < 1) { window.webkit.messageHandlers.dzAboutIcon.postMessage({show:false}); return; }
+  window.webkit.messageHandlers.dzAboutIcon.postMessage({show:true, x:r.left, y:r.top, width:r.width, height:r.height});
 }
 
 // The wordmark itself travels between the corner and its place in the panel, so
 // the panel reads as the same thing unfolding rather than two views swapping.
+//
+// The box measured is the text's own, not the button's: a button carries
+// padding, and scaling by its width lands the glyph at the wrong size and then
+// snaps on the last frame.
 let flying = null;
+function textRect(node){
+  if (!node) return null;
+  const range = document.createRange();
+  range.selectNodeContents(node);
+  const rect = range.getBoundingClientRect();
+  return rect.height > 0 ? rect : node.getBoundingClientRect();
+}
 function flyMark(from, to, done){
-  if (!from || !to || !from.width || !to.width) { if (done) done(); return; }
+  if (!from || !to || !from.height || !to.height) { if (done) done(); return; }
   if (flying) { flying.remove(); flying = null; }
   const ghost = el('div','fly','dz');
   ghost.style.left = from.left + 'px';
   ghost.style.top = from.top + 'px';
+  ghost.style.fontSize = from.height + 'px';
   document.body.append(ghost);
   flying = ghost;
-  const scale = to.width / Math.max(from.width, 1);
+  const scale = to.height / Math.max(from.height, 1);
   requestAnimationFrame(()=>{
-    ghost.style.transition = 'transform .34s cubic-bezier(.2,.75,.2,1)';
+    // Expo out: quick to leave, long settle, no overshoot.
+    ghost.style.transition = 'transform .36s cubic-bezier(.16,1,.3,1)';
     ghost.style.transform = 'translate(' + (to.left - from.left) + 'px,' + (to.top - from.top)
       + 'px) scale(' + scale + ')';
     const clear = () => { if (flying === ghost) flying = null; ghost.remove(); if (done) done(); };
     ghost.addEventListener('transitionend', clear, {once:true});
-    setTimeout(clear, 420);
+    setTimeout(clear, 440);
   });
 }
 
 function toggleAbout(){
   const mark = $('about');
-  const markRect = mark.getBoundingClientRect();
-  const start = aboutOpen ? ($('about-name') || mark).getBoundingClientRect() : markRect;
+  const from = aboutOpen ? textRect($('about-name')) : textRect(mark);
   aboutOpen = !aboutOpen;
   document.body.classList.toggle('about', aboutOpen);
   mark.textContent = aboutOpen ? '\u2039' : 'dz';
@@ -347,16 +374,15 @@ function toggleAbout(){
   if (aboutOpen) {
     const name = $('about-name');
     if (name) {
-      // Hide the real wordmark until the flight lands, or the two overlap.
       name.style.opacity = '0';
-      const target = name.getBoundingClientRect();
-      flyMark(markRect, target, () => {
-        name.style.transition = 'opacity .12s ease-out';
+      flyMark(from, textRect(name), () => {
+        name.style.transition = 'opacity .14s ease-out';
         name.style.opacity = '1';
       });
     }
   } else {
-    flyMark(start, $('about').getBoundingClientRect());
+    postAboutIcon();
+    flyMark(from, textRect($('about')));
   }
 }
 
