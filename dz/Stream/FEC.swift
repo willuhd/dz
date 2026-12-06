@@ -90,9 +90,16 @@ enum FECError: Error, CustomStringConvertible {
 
 /// Systematic Reed-Solomon over the fragments of one frame.
 struct FEC {
+    /// Parity blocks for a frame.
+    ///
+    /// The ratio alone hides a cliff: at 5% a twenty-fragment frame gets one
+    /// block, which repairs a single lost datagram and nothing more, so a
+    /// burst that used to be covered is suddenly fatal. Two blocks is the
+    /// floor that makes a small ratio mean anything.
     static func parityCount(for dataBlocks: Int, overhead: Double) -> Int {
         guard dataBlocks > 0, overhead > 0 else { return 0 }
-        return max(0, Int((Double(dataBlocks) * overhead).rounded(.up)))
+        let scaled = Int((Double(dataBlocks) * overhead).rounded(.up))
+        return min(255, max(0, max(2, scaled)))
     }
 
     static func pad(_ block: Data, to length: Int) -> [UInt8] {

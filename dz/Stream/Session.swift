@@ -257,12 +257,18 @@ final class HostSession {
         stateLock.lock()
         let floor = settings.fecOverhead
         var next = effectiveFEC > 0 ? effectiveFEC : floor
-        if report.dropped > 0 || report.resets > 0 || report.malformed > 0 {
-            next = min(0.5, max(next * 2, floor))
+        // Only a frame the link actually lost counts. Resets are the client
+        // recovering, not the link dropping: feeding them back here made the
+        // loop chase its own symptom up to the ceiling and stay there.
+        if report.dropped > 0 {
+            next = min(0.2, max(next * 2, floor))
+            cleanLinkWindows = 0
+        } else if report.recovered > 0 {
+            // Parity is doing work, so the floor is about right: hold it.
             cleanLinkWindows = 0
         } else {
             cleanLinkWindows += 1
-            if cleanLinkWindows >= 12 {
+            if cleanLinkWindows >= 10 {
                 next = max(floor, next / 2)
                 cleanLinkWindows = 0
             }
@@ -699,11 +705,17 @@ final class ClientSession {
                 self.reportedCounters = (received, recovered, dropped, malformed, resets)
                 return
             }
-            let report = LinkReport(received: UInt32(truncatingIfNeeded: received - last.received),
-                                    recovered: UInt32(truncatingIfNeeded: recovered - last.recovered),
-                                    dropped: UInt32(truncatingIfNeeded: dropped - last.dropped),
-                                    malformed: UInt32(truncatingIfNeeded: malformed - last.malformed),
-                                    resets: UInt32(truncatingIfNeeded: resets - last.resets))
+            // A rebuild replaces the assembler, so its counters restart at
+            // zero. Subtracting across that turns into four billion frames
+            // dropped and slams parity to the ceiling.
+            func delta(_ now: Int, _ before: Int) -> UInt32 {
+                now >= before ? UInt32(truncatingIfNeeded: now - before) : 0
+            }
+            let report = LinkReport(received: delta(received, last.received),
+                                    recovered: delta(recovered, last.recovered),
+                                    dropped: delta(dropped, last.dropped),
+                                    malformed: delta(malformed, last.malformed),
+                                    resets: delta(resets, last.resets))
             self.reportedCounters = (received, recovered, dropped, malformed, resets)
             self.stateLock.lock()
             let hostStats = self.hostStats

@@ -40,7 +40,7 @@ enum StreamProfile {
         s.bitrate = 8_000_000
         s.preset = 10
         s.rateControl = .cbr
-        s.fecOverhead = 0.05
+        s.fecOverhead = 0.1
         s.jitterFrames = 3
         return s
     }
