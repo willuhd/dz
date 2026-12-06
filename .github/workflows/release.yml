@@ -11,9 +11,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Marketing version (CFBundleShortVersionString)"
+        description: "Marketing version (CFBundleShortVersionString), or auto for 0.1.<run number>"
         required: true
-        default: "0.1"
+        default: "auto"
 
 permissions:
   contents: write
@@ -39,6 +39,9 @@ jobs:
             VERSION="${GITHUB_REF_NAME#v}"
           else
             VERSION="${{ inputs.version }}"
+            # The last component is the run number, so releases count
+            # themselves instead of being numbered by hand.
+            [[ "$VERSION" == "auto" ]] && VERSION="0.1.${GITHUB_RUN_NUMBER}"
           fi
           test -n "$VERSION" || { echo "::error::empty version"; exit 1; }
           echo "VERSION=$VERSION" >> "$GITHUB_ENV"

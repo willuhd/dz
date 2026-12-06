@@ -889,6 +889,20 @@ final class MCPServer: NSObject {
             send(fd, status: "200 OK", body: "{\"ok\":true}".data(using: .utf8)!, extraHeaders: [:])
             return
         }
+        if pathOnly == "/api/open" && req.method == "POST" {
+            guard isJSON else { send(fd, status: "415 Unsupported Media Type", body: Data("{\"error\":\"application/json required\"}".utf8)); return }
+            let obj = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any] ?? [:]
+            // An allowlist, not a URL opener: this endpoint is reachable from the
+            // page, and a page is the one place a URL should not come from freely.
+            let allowed = ["https://github.com/willuhd/dz"]
+            guard let url = (obj["url"] as? String), allowed.contains(url), let target = URL(string: url) else {
+                send(fd, status: "400 Bad Request", body: Data("{\"error\":\"url not allowed\"}".utf8), extraHeaders: [:])
+                return
+            }
+            DispatchQueue.main.async { NSWorkspace.shared.open(target) }
+            send(fd, status: "200 OK", body: Data("{\"ok\":true}".utf8), extraHeaders: [:])
+            return
+        }
         if pathOnly == "/api/quit" && req.method == "POST" {
             guard isJSON else { send(fd, status: "415 Unsupported Media Type", body: Data("{\"error\":\"application/json required\"}".utf8)); return }
             send(fd, status: "200 OK", body: "{\"ok\":true}".data(using: .utf8)!, extraHeaders: [:])

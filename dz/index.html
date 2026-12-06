@@ -23,7 +23,19 @@
   .app{width:100%;padding:10px 14px 17px;box-sizing:border-box}
 
   .head{display:flex;align-items:center;gap:6px;min-height:34px}
-  h1{font-size:23px;font-weight:350;letter-spacing:.2px;margin:0 auto 0 0}
+  .mark{font:350 23px/1 -apple-system,BlinkMacSystemFont,"SF Pro Text",sans-serif;letter-spacing:.2px;
+        height:auto;padding:1px 4px;margin:0 auto 0 0;border-radius:7px;background:transparent;color:CanvasText}
+  .mark:hover{background:var(--field)}
+  .mark.back{font-size:19px;padding:1px 7px;color:var(--muted)}
+  body.about .tabs,body.about #quit{display:none}
+  body.about .panel:not(#panel-about){display:none}
+  .about{display:flex;flex-direction:column;gap:12px;padding:6px 0 2px}
+  .about-head{display:flex;align-items:center;gap:12px}
+  .about-icon{width:44px;height:44px;border-radius:10px;flex:0 0 auto;background:var(--fill);display:flex;
+              align-items:center;justify-content:center;font-size:16px;color:var(--muted)}
+  .about-name{font-size:15px;font-weight:500;letter-spacing:.1px}
+  .about-sub{font-size:11.5px;color:var(--muted);margin-top:2px}
+  .about-actions{display:flex;gap:8px}
   .tabs{display:flex;gap:1px;padding:2px;border-radius:7px;background:var(--fill)}
   .tabs button{height:23px;padding:0 10px;font-size:12px;border-radius:5px;background:transparent;color:var(--muted)}
   .tabs button[aria-selected="true"]{background:Canvas;color:CanvasText}
@@ -114,7 +126,7 @@
 </style></head><body>
 <main class="app">
   <div class="head">
-    <h1>dz</h1>
+    <button id="about" class="mark" type="button" aria-label="About dz">dz</button>
     <nav class="tabs" role="tablist" aria-label="dz">
       <button role="tab" data-tab="agents" aria-selected="true">Agents</button>
       <button role="tab" data-tab="remote" aria-selected="false">Remote</button>
@@ -126,6 +138,7 @@
   <section class="panel" id="panel-agents" role="tabpanel"></section>
   <section class="panel" id="panel-remote" role="tabpanel" hidden></section>
   <section class="panel" id="panel-settings" role="tabpanel" hidden></section>
+  <section class="panel" id="panel-about" role="tabpanel" hidden></section>
 </main>
 <script>
 let state = null;
@@ -271,6 +284,60 @@ function ago(ms){
   if (h < 24) return h + 'h ago';
   return Math.floor(h/24) + 'd ago';
 }
+let aboutOpen = false;
+
+function renderAbout(s){
+  s = s || {};
+  const P = $('panel-about');
+  P.replaceChildren();
+  const box = el('div','about');
+  const head = el('div','about-head');
+  const art = el(s.appIcon ? 'img' : 'div', 'about-icon');
+  art.id = 'about-icon';
+  if (s.appIcon) art.src = 'data:image/png;base64,' + s.appIcon;
+  else art.textContent = 'dz';
+  const copy = el('div','copy');
+  copy.append(el('div','about-name','dz'));
+  copy.append(el('div','about-sub','Version ' + (s.version || '0.1') + ' \u00b7 Remote desktop and computer use'));
+  head.append(art, copy);
+  const actions = el('div','about-actions');
+  actions.append(button('GitHub','small',()=>postJSON('/api/open',{url:'https://github.com/willuhd/dz'})));
+  box.append(head, actions);
+  P.append(box);
+}
+
+// The icon flies between the wordmark's box and its place in the panel, so the
+// two views read as one thing unfolding rather than two panels swapping.
+function flyIcon(target, from){
+  if (!target || !from) return;
+  const to = target.getBoundingClientRect();
+  if (!to.height || !from.height) return;
+  const dx = from.left - to.left;
+  const dy = from.top - to.top;
+  const scale = Math.max(0.18, from.height / to.height);
+  target.style.transition = 'none';
+  target.style.transformOrigin = '0 0';
+  target.style.transform = 'translate(' + dx + 'px,' + dy + 'px) scale(' + scale + ')';
+  target.style.opacity = '0';
+  requestAnimationFrame(()=>{
+    target.style.transition = 'transform .34s cubic-bezier(.2,.75,.2,1), opacity .2s ease-out';
+    target.style.transform = 'none';
+    target.style.opacity = '1';
+  });
+}
+
+function toggleAbout(){
+  const mark = $('about');
+  const from = mark.getBoundingClientRect();
+  aboutOpen = !aboutOpen;
+  document.body.classList.toggle('about', aboutOpen);
+  mark.textContent = aboutOpen ? '\u2039' : 'dz';
+  mark.classList.toggle('back', aboutOpen);
+  mark.setAttribute('aria-label', aboutOpen ? 'Back' : 'About dz');
+  render(state);
+  if (aboutOpen) flyIcon($('about-icon'), from);
+}
+
 function renderAgents(s){
   const P = $('panel-agents'); P.replaceChildren();
   const sessions = s.sessions || [];
@@ -649,6 +716,10 @@ function signature(s){
   });
 }
 function render(s){
+  // The about panel is a mode, not a tab: while it is open nothing else is
+  // laid out, so the morph has a stable target to land on.
+  if (aboutOpen) { renderAbout(s); $('panel-about').hidden = false; return; }
+  $('panel-about').hidden = true;
   renderPerms(s);
   if (tab === 'agents') renderAgents(s);
   if (tab === 'remote') renderRemote(s);
@@ -680,6 +751,7 @@ async function refresh(force){
 }
 
 for (const b of document.querySelectorAll('.tabs [data-tab]')) b.onclick = () => switchTab(b.dataset.tab);
+$('about').onclick = () => toggleAbout();
 $('quit').onclick = () => postJSON('/api/quit', {});
 window.addEventListener('focus', () => refresh(true));
 document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(true); });
