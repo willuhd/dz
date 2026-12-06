@@ -24,7 +24,7 @@ final class HostSession {
     private let videoPort: UInt16
     private let controlPort: UInt16
     private let displays: [HostDisplay]
-    private let displayID: CGDirectDisplayID
+    private var displayID: CGDirectDisplayID
 
     private var settings: StreamSettings
     private var source: ScreenSource?
@@ -66,6 +66,9 @@ final class HostSession {
     private(set) var measuredMbps: Double = 0
     var onInput: ((InputEvent) -> Void)?
     var onStateChange: (() -> Void)?
+    /// Called on the main queue when the stream's shape changes, which is what
+    /// a display switch looks like from here.
+    var onVideoSizeChange: ((NSSize) -> Void)?
 
     private var lastEncodeMicros: UInt64 = 0
     /// The parity actually being sent, which may be above the profile's floor
@@ -160,6 +163,8 @@ final class HostSession {
                 break
             case .link(let report):
                 self.acceptLinkReport(report)
+            case .display(let id):
+                self.switchDisplay(to: CGDirectDisplayID(id))
             case .stats, .hostState:
                 break
             }
@@ -279,14 +284,31 @@ final class HostSession {
               report.received, report.recovered, report.dropped, report.resets, next)
     }
 
-    private func acceptConfiguration(_ requested: StreamSettings) {
+    /// Switches which display is shared, rebuilding capture for it.
+    ///
+    /// The client is authoritative about the size, so the settings it asked
+    /// for are re-applied against the new display's native resolution rather
+    /// than carried across as a pixel count.
+    func switchDisplay(to id: CGDirectDisplayID) {
+        guard displays.contains(where: { $0.id == id }) else { return }
+        stateLock.lock()
+        let current = settings
+        stateLock.unlock()
+        acceptConfiguration(current, on: id)
+    }
+
+    private func acceptConfiguration(_ requested: StreamSettings, on target: CGDirectDisplayID? = nil) {
+        stateLock.lock()
+        let display = target ?? displayID
+        stateLock.unlock()
         encodeQueue.async { [weak self] in
             guard let self else { return }
             do {
-                let accepted = try self.settingsForDisplay(requested)
-                try self.rebuild(with: accepted)
+                let accepted = try self.settingsForDisplay(requested, display: display)
+                try self.rebuild(with: accepted, display: display)
                 self.stateLock.lock()
                 self.settings = accepted
+                self.displayID = display
                 self.configured = true
                 self.configurationError = nil
                 self.stateLock.unlock()
@@ -303,9 +325,10 @@ final class HostSession {
         }
     }
 
-    private func settingsForDisplay(_ requested: StreamSettings) throws -> StreamSettings {
+    private func settingsForDisplay(_ requested: StreamSettings,
+                                    display wanted: CGDirectDisplayID) throws -> StreamSettings {
         var accepted = try requested.validated()
-        guard let display = displays.first(where: { $0.id == displayID }) ?? displays.first else {
+        guard let display = displays.first(where: { $0.id == wanted }) ?? displays.first else {
             throw CaptureError.noDisplay
         }
         // The display decides the size. Whatever pixel count the profile
@@ -320,7 +343,7 @@ final class HostSession {
         return accepted
     }
 
-    private func rebuild(with accepted: StreamSettings) throws {
+    private func rebuild(with accepted: StreamSettings, display: CGDirectDisplayID) throws {
         stateLock.lock(); captureGeneration &+= 1; let generation = captureGeneration; stateLock.unlock()
         source?.stop()
         source = nil
@@ -332,7 +355,7 @@ final class HostSession {
         // is the expensive half and it runs whether or not anything is audible.
         audioPipe = accepted.audioKbps > 0 ? try? AudioPipe(bitrate: accepted.audioKbps * 1000) : nil
         if accepted.audioKbps > 0 {
-            let nextAudio = AudioSource(displayID: displayID)
+            let nextAudio = AudioSource(displayID: display)
             // Audio rides the control channel: small frames, useless late, and
             // the channel is already ordered.
             nextAudio.onAudio = { [weak self] buffer in
@@ -348,7 +371,7 @@ final class HostSession {
             Task { try? await nextAudio.start() }
         }
         let nextEncoder = try AV1Encoder(settings: accepted)
-        let nextSource = ScreenSource(settings: accepted, displayID: displayID)
+        let nextSource = ScreenSource(settings: accepted, displayID: display)
         encoder = nextEncoder
         source = nextSource
         lastEncodeMicros = 0
@@ -628,6 +651,9 @@ final class ClientSession {
     private(set) var hostStats: SessionStats?
     private(set) var hostState: HostSessionState?
     var onStateChange: (() -> Void)?
+    /// Called on the main queue when the stream's shape changes, which is what
+    /// a display switch looks like from here.
+    var onVideoSizeChange: ((NSSize) -> Void)?
 
     var currentSettings: StreamSettings {
         stateLock.lock(); defer { stateLock.unlock() }
@@ -674,7 +700,7 @@ final class ClientSession {
                 if let samples = try? self.audioDecoder?.decode(packet) {
                     self.audioPlayer.play(samples)
                 }
-            case .input, .configure, .requestKeyframe, .link:
+            case .input, .configure, .requestKeyframe, .link, .display:
                 break
             }
         }
@@ -757,6 +783,8 @@ final class ClientSession {
             stateLock.lock()
             pendingAssemblerAge = Self.age(for: state.settings)
             stateLock.unlock()
+            let size = NSSize(width: state.settings.width, height: state.settings.height)
+            DispatchQueue.main.async { [weak self] in self?.onVideoSizeChange?(size) }
         }
         if let error = state.error {
             DispatchQueue.main.async { [weak view] in view?.setStatus(error) }
@@ -777,6 +805,11 @@ final class ClientSession {
         } catch {
             DispatchQueue.main.async { [weak view] in view?.setStatus(String(describing: error)) }
         }
+    }
+
+    /// Asks the host for a different display, without reconnecting.
+    func selectDisplay(_ id: UInt32) {
+        _ = control.send(display: id)
     }
 
     /// Releases the pointer, for a user who needs out of a fullscreen session.

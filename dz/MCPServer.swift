@@ -690,6 +690,18 @@ final class MCPServer: NSObject {
             send(fd, status: ok ? "200 OK" : "409 Conflict", body: jsonData(payload), extraHeaders: [:])
             return
         }
+        if pathOnly == "/api/display" && req.method == "POST" {
+            guard isJSON else { send(fd, status: "415 Unsupported Media Type", body: Data("{\"error\":\"application/json required\"}".utf8)); return }
+            let obj = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any] ?? [:]
+            let raw = (obj["id"] as? Int) ?? (obj["id"] as? Double).flatMap { Int(exactly: $0) }
+            guard let raw, raw >= 0, raw <= Int(UInt32.max) else {
+                send(fd, status: "400 Bad Request", body: Data("{\"error\":\"invalid display id\"}".utf8), extraHeaders: [:])
+                return
+            }
+            DispatchQueue.main.async { SessionController.shared.selectDisplay(CGDirectDisplayID(raw)) }
+            send(fd, status: "200 OK", body: Data("{\"ok\":true}".utf8), extraHeaders: [:])
+            return
+        }
         if pathOnly == "/api/settings" && req.method == "POST" {
             guard isJSON else { send(fd, status: "415 Unsupported Media Type", body: Data("{\"error\":\"application/json required\"}".utf8)); return }
             let obj = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any] ?? [:]

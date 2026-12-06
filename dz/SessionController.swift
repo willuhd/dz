@@ -188,6 +188,11 @@ final class SessionController: NSObject {
                     self?.onChange?()
                 }
             }
+            session.onVideoSizeChange = { [weak self] size in
+                // A display switch changes the shape of the stream, so the
+                // window has to follow it or everything letterboxes.
+                self?.window?.contentAspectRatio = size
+            }
             client = session
             role = .client
             startStallWatch()
@@ -198,6 +203,15 @@ final class SessionController: NSObject {
             channel.close()
             present(error, title: "Could not connect")
         }
+    }
+
+    /// Switches which display is being shared, from either end.
+    ///
+    /// On the client it asks the host; on the host it changes what this Mac
+    /// shares. Both rebuild capture against the new display's native size.
+    func selectDisplay(_ id: CGDirectDisplayID) {
+        if let client { client.selectDisplay(UInt32(id)) }
+        else if let host { host.switchDisplay(to: id) }
     }
 
     /// Applies a profile on the client. The host acknowledges the effective

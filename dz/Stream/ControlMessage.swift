@@ -101,10 +101,12 @@ enum ControlMessage: Codable {
     case audio(Data)
     /// The client's received counters, once a second.
     case link(LinkReport)
+    /// The client, or the user at the menubar, choosing which display is shared.
+    case display(UInt32)
     case hostState(HostSessionState)
 
-    private enum CodingKeys: String, CodingKey { case kind, input, stats, clipboard, configure, hostState, requestKeyframe, audio, link }
-    private enum Kind: String, Codable { case input, stats, clipboard, configure, hostState, requestKeyframe, audio, link }
+    private enum CodingKeys: String, CodingKey { case kind, input, stats, clipboard, configure, hostState, requestKeyframe, audio, link, display }
+    private enum Kind: String, Codable { case input, stats, clipboard, configure, hostState, requestKeyframe, audio, link, display }
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
@@ -117,6 +119,7 @@ enum ControlMessage: Codable {
         case .requestKeyframe: self = .requestKeyframe
         case .audio: self = .audio(try container.decode(Data.self, forKey: .audio))
         case .link: self = .link(try container.decode(LinkReport.self, forKey: .link))
+        case .display: self = .display(try container.decode(UInt32.self, forKey: .display))
         }
     }
 
@@ -146,6 +149,9 @@ enum ControlMessage: Codable {
         case .link(let report):
             try container.encode(Kind.link, forKey: .kind)
             try container.encode(report, forKey: .link)
+        case .display(let id):
+            try container.encode(Kind.display, forKey: .kind)
+            try container.encode(id, forKey: .display)
         }
     }
 }

@@ -198,6 +198,8 @@ final class ControlChannel {
     func send(audio: Data) -> Bool { enqueue(.audio(audio)) }
     @discardableResult
     func send(link: LinkReport) -> Bool { enqueue(.link(link)) }
+    @discardableResult
+    func send(display id: UInt32) -> Bool { enqueue(.display(id)) }
 
     private func enqueue(_ message: ControlMessage) -> Bool {
         guard let framed = ControlFraming.encode(message) else { return false }
