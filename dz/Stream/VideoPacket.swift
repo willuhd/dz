@@ -163,6 +163,7 @@ final class FrameAssembler {
     private var nextExpected: UInt32 = 0
     private var ready: [UInt32: Data] = [:]
     private var readySince: [UInt32: UInt64] = [:]
+    private var readyKeyframe: [UInt32: Bool] = [:]
     /// When the frame currently being waited for was first noticed missing.
     private var gapSince: UInt64?
     /// True until a self-contained frame has been released.
@@ -176,6 +177,12 @@ final class FrameAssembler {
 
     /// True while the stream cannot be decoded as it stands.
     var waitingForKeyframe: Bool { needsKeyframe }
+    /// How many times a frame was given up on. The client watches this so it
+    /// knows the reference chain is broken without the assembler holding
+    /// frames back, which made a lost frame look like a dead stream.
+    private(set) var gaps = 0
+    /// Whether the frame returned by the last call can start a decode.
+    private(set) var lastReleasedKeyframe = false
 
     private(set) var received = 0
     private(set) var duplicates = 0
@@ -258,12 +265,20 @@ final class FrameAssembler {
         guard ready[index] == nil else { return }
         ready[index] = frame
         readySince[index] = now
+        readyKeyframe[index] = keyframe
         // A keyframe is the only frame a decoder can start from. Skip the deltas
         // ahead of it, which are complete but belong to a reference that never
         // arrived, and start there.
         if keyframe {
             needsKeyframe = false
-            if index > nextExpected { nextExpected = index }
+            if index > nextExpected {
+                nextExpected = index
+                for stale in ready.keys where stale < index {
+                    ready.removeValue(forKey: stale)
+                    readySince.removeValue(forKey: stale)
+                    readyKeyframe.removeValue(forKey: stale)
+                }
+            }
         }
         // A frame waiting behind a missing one starts the gap timer now, so the
         // wait is measured from when it became ready rather than from the first
@@ -272,10 +287,12 @@ final class FrameAssembler {
     }
 
     private func take() -> Data? {
-        // The next frame is only releasable once a keyframe has been seen.
-        // After a gap the decoder has no reference, and a delta handed to it is
-        // valid bitstream that decodes into garbage instead of an error.
-        guard !needsKeyframe, let frame = ready[nextExpected] else { return nil }
+        // Everything the sequence has reached is handed over. Holding frames
+        // back here made a lost frame look like a dead stream: nothing was
+        // released, the client's stall timer fired, and every loss became a
+        // counted reset.
+        guard let frame = ready[nextExpected] else { return nil }
+        lastReleasedKeyframe = readyKeyframe.removeValue(forKey: nextExpected) ?? false
         ready.removeValue(forKey: nextExpected)
         readySince.removeValue(forKey: nextExpected)
         nextExpected &+= 1
@@ -328,6 +345,7 @@ final class FrameAssembler {
         pending.removeAll()
         ready.removeAll()
         readySince.removeAll()
+        readyKeyframe.removeAll()
         recentlyCompleted.removeAll()
         completionOrder.removeAll()
         nextExpected = 0
@@ -348,14 +366,16 @@ final class FrameAssembler {
             // The frame being waited for may be the one that never arrives. If
             // the counter does not move past it, every later frame stays held
             // and the stream stops even though frames are arriving.
-            if index == nextExpected { nextExpected &+= 1; needsKeyframe = true }
+            if index == nextExpected { nextExpected &+= 1; needsKeyframe = true; gaps += 1 }
         }
         for (index, since) in readySince where now &- since > maxAgeNanos {
             if index == nextExpected {
                 ready.removeValue(forKey: index)
                 readySince.removeValue(forKey: index)
+                readyKeyframe.removeValue(forKey: index)
                 expired.append(index)
                 dropped += 1
+                gaps += 1
                 nextExpected &+= 1
             }
         }
@@ -366,8 +386,13 @@ final class FrameAssembler {
            let lowest = lowestSeen, lowest > nextExpected {
             if let since = gapSince {
                 if now &- since > maxAgeNanos {
+                    // A frame given up on breaks the chain just as surely as
+                    // one that expired part-way through: the next decodable
+                    // picture has to be a keyframe.
                     nextExpected = lowest
                     gapSince = nil
+                    needsKeyframe = true
+                    gaps += 1
                 }
             } else {
                 gapSince = now

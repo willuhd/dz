@@ -593,8 +593,19 @@ final class ClientSession {
     private var framesAtLastSecond = 0
     /// True between deciding the video path is silent and a frame arriving.
     private(set) var videoStalled = false
-    /// Whether the decoder is waiting for a clean reference.
-    var waitingForKeyframe: Bool { assembler.waitingForKeyframe }
+    /// Frames discarded because the picture they reference never arrived.
+    private(set) var gatedFrames = 0
+    /// Last gap count seen from the assembler, so a new gap arms the gate.
+    private var seenGaps = 0
+    /// True until a keyframe has been decoded after the last gap.
+    private var awaitingKeyframe = true
+    /// When the gate closed, for the watchdog that gives up on a keyframe.
+    private var awaitingSince: Date?
+    private var nextKeyframeRequestAt = Date.distantPast
+    /// The receive-side counters, for the panel: what the link actually did.
+    var linkCounters: (dropped: Int, recovered: Int, gated: Int, gaps: Int) {
+        (assembler.dropped, assembler.recovered, gatedFrames, assembler.gaps)
+    }
     private var lastExpireMicros: UInt64 = 0
     private var latencySum: Double = 0
     private var latencyCount = 0
@@ -856,7 +867,10 @@ final class ClientSession {
         // cannot mean "nothing changed". The allowance grows with the measured
         // round trip, since a slow link legitimately takes longer.
         let patience = 1.6 + min(2.0, Double(lastLatencyMs) / 1000 * 2)
-        let silent = idle > patience
+        // A gate that never opens is a dead stream with a polite mask: it is
+        // still worth one real reset if the keyframe never comes.
+        let gatedFor = awaitingSince.map { now.timeIntervalSince($0) } ?? 0
+        let silent = idle > patience || gatedFor > 2
         let producing = (hostStats?.fps ?? 0) > 0.5
         if silent, due, producing {
             nextRecoveryAt = now.addingTimeInterval(recoveryBackoff)
@@ -876,6 +890,17 @@ final class ClientSession {
         NSLog("dz: video silent for %.1fs, asking for a fresh start", idle)
     }
 
+    /// Asks the host for a keyframe, at most four times a second.
+    private func requestFreshFrame() {
+        let now = Date()
+        stateLock.lock()
+        let due = now >= nextKeyframeRequestAt
+        if due { nextKeyframeRequestAt = now.addingTimeInterval(0.25) }
+        stateLock.unlock()
+        guard due else { return }
+        _ = control.sendRequestKeyframe()
+    }
+
     /// Rebuilds or resets the assembler, on the queue that owns it.
     private func applyPendingAssemblerWork() {
         stateLock.lock()
@@ -887,15 +912,46 @@ final class ClientSession {
         if let newAge {
             assembler = FrameAssembler(maxAgeSeconds: newAge)
             decoder.reset()
+            seenGaps = 0
+            awaitingKeyframe = true
+            awaitingSince = Date()
         } else if reset {
             assembler.reset()
             decoder.reset()
+            seenGaps = 0
+            awaitingKeyframe = true
+            awaitingSince = Date()
         }
     }
 
     /// One frame, in the order the assembler released it.
     private func decodeInOrder(_ whole: Data?) {
         guard let whole else { return }
+        let keyframe = assembler.lastReleasedKeyframe
+        // A frame given up on breaks the chain: everything after it references
+        // a picture the decoder never had, and decodes into blocks instead of
+        // an error. Those frames are dropped here, not in the assembler, so
+        // the stream keeps flowing and the stall timer is not fooled into
+        // resetting the pipeline.
+        if assembler.gaps != seenGaps {
+            seenGaps = assembler.gaps
+            awaitingKeyframe = true
+            if awaitingSince == nil { awaitingSince = Date() }
+        }
+        if awaitingKeyframe {
+            if !keyframe {
+                stateLock.lock()
+                gatedFrames += 1
+                // Data is flowing, so this is not a dead stream: the stall
+                // timer must not read it as one.
+                lastFrameAt = Date()
+                stateLock.unlock()
+                requestFreshFrame()
+                return
+            }
+            awaitingKeyframe = false
+            awaitingSince = nil
+        }
         do {
             guard let frame = try decoder.decode(whole) else { return }
             if let bgra = try display?.convert(frame) {
@@ -925,12 +981,10 @@ final class ClientSession {
             stateLock.lock()
             framesShown += 1
             lastFrameAt = Date()
-            // A frame that can actually be decoded arrived. A delta after a
-            // gap is not that: it decodes into garbage against references that
-            // were never received.
+            // A frame that can actually be decoded arrived.
             recoveryBackoff = 0.4
             nextRecoveryAt = .distantPast
-            if !assembler.waitingForKeyframe { videoStalled = false }
+            videoStalled = false
             stateLock.unlock()
         } catch {
             stateLock.lock(); framesDropped += 1; stateLock.unlock()
