@@ -27,20 +27,24 @@
         font:350 23px/1 -apple-system,BlinkMacSystemFont,"SF Pro Text",sans-serif;letter-spacing:.2px;
         margin:0 auto 0 0;border-radius:7px;background:transparent;color:CanvasText}
   .mark:hover{background:var(--field)}
-  .mark.back{font-size:18px;color:var(--muted)}
+  .mark.back{color:var(--muted)}
+  .mark .chev{width:9px;height:9px;border-left:1.6px solid currentColor;
+              border-bottom:1.6px solid currentColor;transform:rotate(45deg);margin:2px 0 0 3px}
   body.about .tabs,body.about #quit{display:none}
   body.about .panel:not(#panel-about){display:none}
-  .about{display:flex;align-items:center;gap:12px;padding:12px 2px 6px}
+  /* A fixed height of its own: the panel is a place, not an extension of
+     whatever was above it a moment ago. */
+  body.about #panel-about{display:flex;align-items:center;justify-content:center;min-height:168px}
+  .about{display:flex;align-items:center;gap:12px;padding:0}
   .about-icon{width:52px;height:52px;flex:0 0 auto;background:transparent}
   .about-copy{display:flex;flex-direction:column;gap:2px;min-width:0}
   .about-name{font:300 26px/1.05 -apple-system,BlinkMacSystemFont,"SF Pro Text",sans-serif;letter-spacing:.3px}
   .about-meta{display:flex;align-items:center;gap:7px;font-size:11.5px;color:var(--muted)}
   .about-meta .dot{opacity:.45}
-  .about-link{height:auto;padding:0;background:transparent;font-size:11.5px;color:var(--muted);
+  .linkish{height:auto;padding:0;background:transparent;font-size:11.5px;color:var(--muted);
               border-bottom:.5px solid transparent;border-radius:0}
-  .about-link:hover{color:CanvasText;border-bottom-color:var(--hairline)}
-  .fly{position:fixed;z-index:9;margin:0;pointer-events:none;transform-origin:0 0;
-       font:350 23px/1 -apple-system,BlinkMacSystemFont,"SF Pro Text",sans-serif;letter-spacing:.2px}
+  .linkish:hover{color:CanvasText;border-bottom-color:var(--hairline)}
+  .about-name{transform-origin:0 0}
   .tabs{display:flex;gap:1px;padding:2px;border-radius:7px;background:var(--fill)}
   .tabs button{height:23px;padding:0 10px;font-size:12px;border-radius:5px;background:transparent;color:var(--muted)}
   .tabs button[aria-selected="true"]{background:Canvas;color:CanvasText}
@@ -82,9 +86,9 @@
   .sub{font-size:10.5px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
   .row-actions{display:flex;align-items:center;gap:2px;flex:0 0 auto}
 
-  .editor{display:flex;flex-direction:column;gap:7px;padding:8px;border:.5px solid var(--hairline);border-radius:8px;background:var(--field);margin:6px 0}
+  .editor{display:grid;grid-template-columns:1fr auto;gap:6px;padding:8px;border:.5px solid var(--hairline);border-radius:8px;background:var(--field);margin:6px 0}
   .editor-inputs{display:flex;flex-direction:column;gap:6px}
-  .editor-buttons{display:flex;gap:6px;justify-content:flex-end}
+  .editor-buttons{display:flex;flex-direction:column;gap:6px;justify-content:center}
   .row.confirming .glyph,.row.confirming .copy{opacity:.45}
 
   .displays{border:.5px solid var(--hairline);border-radius:8px;overflow:hidden;margin:2px 0 8px}
@@ -110,6 +114,10 @@
   .field .value{height:24px;line-height:24px}
   .field .value.selectable{user-select:text;-webkit-user-select:text;cursor:text;text-align:left;
                            font-variant-numeric:tabular-nums;overflow:hidden;text-overflow:ellipsis}
+  .mcp-line{display:flex;flex-wrap:wrap;align-items:baseline;gap:5px;font-size:11.5px;line-height:1.5}
+  .mcp-line .name{color:var(--muted)}
+  .mcp-line .value{color:CanvasText;font-variant-numeric:tabular-nums;user-select:text;-webkit-user-select:text;cursor:text}
+  .mcp-line .sep{color:var(--muted);opacity:.45}
 
   .segmented{display:flex;gap:1px;padding:2px;border-radius:6px;background:var(--fill)}
   .segmented button{height:20px;padding:0 9px;font-size:11.5px;border-radius:4px;background:transparent;color:var(--muted)}
@@ -344,13 +352,15 @@ function postAboutIcon(){
   window.webkit.messageHandlers.dzAboutIcon.postMessage({show:true, x:r.left, y:r.top, width:r.width, height:r.height});
 }
 
-// The wordmark itself travels between the corner and its place in the panel, so
-// the panel reads as the same thing unfolding rather than two views swapping.
+// The wordmark is the thing that travels.
 //
-// The box measured is the text's own, not the button's: a button carries
-// padding, and scaling by its width lands the glyph at the wrong size and then
-// snaps on the last frame.
-let flying = null;
+// The dz in the panel starts in the corner's place and settles into its own,
+// so there is only ever one dz on screen: the corner shows a chevron while it
+// is away, and the chevron becomes the dz again when it lands. The box measured
+// is the glyphs' own, because a button carries padding and a typed chevron sits
+// above the box centre, both of which put the flight at the wrong size.
+let aboutAnimating = false;
+let aboutClosing = false;
 function textRect(node){
   if (!node) return null;
   const range = document.createRange();
@@ -358,48 +368,69 @@ function textRect(node){
   const rect = range.getBoundingClientRect();
   return rect.height > 0 ? rect : node.getBoundingClientRect();
 }
-function flyMark(from, to, done){
-  if (!from || !to || !from.height || !to.height) { if (done) done(); return; }
-  if (flying) { flying.remove(); flying = null; }
-  const ghost = el('div','fly','dz');
-  ghost.style.left = from.left + 'px';
-  ghost.style.top = from.top + 'px';
-  ghost.style.fontSize = from.height + 'px';
-  document.body.append(ghost);
-  flying = ghost;
-  const scale = to.height / Math.max(from.height, 1);
+// Where the corner's glyphs would sit if it were showing dz rather than a
+// chevron: the two have different ink, and the flight should land on the dz.
+function cornerTextRect(){
+  const mark = $('about');
+  const saved = mark.innerHTML;
+  mark.innerHTML = 'dz';
+  const rect = textRect(mark);
+  mark.innerHTML = saved;
+  return rect;
+}
+function settleInto(node, from){
+  const laid = node.getBoundingClientRect();
+  if (!laid.height || !from || !from.height) return;
+  node.style.transition = 'none';
+  node.style.transform = 'translate(' + (from.left - laid.left) + 'px,' + (from.top - laid.top)
+    + 'px) scale(' + (from.height / laid.height) + ')';
   requestAnimationFrame(()=>{
-    // Expo out: quick to leave, long settle, no overshoot.
-    ghost.style.transition = 'transform .36s cubic-bezier(.16,1,.3,1)';
-    ghost.style.transform = 'translate(' + (to.left - from.left) + 'px,' + (to.top - from.top)
-      + 'px) scale(' + scale + ')';
-    const clear = () => { if (flying === ghost) flying = null; ghost.remove(); if (done) done(); };
-    ghost.addEventListener('transitionend', clear, {once:true});
-    setTimeout(clear, 440);
+    node.style.transition = 'transform .36s cubic-bezier(.16,1,.3,1)';
+    node.style.transform = 'none';
   });
 }
-
 function toggleAbout(){
   const mark = $('about');
-  const from = aboutOpen ? textRect($('about-name')) : textRect(mark);
-  aboutOpen = !aboutOpen;
-  document.body.classList.toggle('about', aboutOpen);
-  mark.textContent = aboutOpen ? '\u2039' : 'dz';
-  mark.classList.toggle('back', aboutOpen);
-  mark.setAttribute('aria-label', aboutOpen ? 'Back' : 'About dz');
-  render(state);
-  if (aboutOpen) {
+  if (!aboutOpen) {
+    const from = textRect(mark);
+    aboutOpen = true;
+    document.body.classList.add('about');
+    mark.innerHTML = '<span class="chev"></span>';
+    mark.classList.add('back');
+    mark.setAttribute('aria-label','Back');
+    render(state);
+    aboutAnimating = true;
     const name = $('about-name');
-    if (name) {
-      name.style.opacity = '0';
-      flyMark(from, textRect(name), () => {
-        name.style.transition = 'opacity .14s ease-out';
-        name.style.opacity = '1';
-      });
-    }
+    if (name && from) settleInto(name, from);
+    requestAnimationFrame(postAboutIcon);
+    setTimeout(()=>{ aboutAnimating = false; }, 400);
+    return;
+  }
+  // Closing: the dz flies back to the corner, and the chevron only becomes a dz
+  // once it has landed, so the two never exist at the same time.
+  const name = $('about-name');
+  const laid = name ? textRect(name) : null;
+  const to = cornerTextRect();
+  aboutOpen = false;
+  aboutClosing = true;
+  postAboutIcon();
+  const land = () => {
+    aboutClosing = false;
+    document.body.classList.remove('about');
+    mark.innerHTML = 'dz';
+    mark.classList.remove('back');
+    mark.setAttribute('aria-label','About dz');
+    render(state);
+  };
+  if (name && laid && to) {
+    requestAnimationFrame(()=>{
+      name.style.transition = 'transform .34s cubic-bezier(.16,1,.3,1)';
+      name.style.transform = 'translate(' + (to.left - laid.left) + 'px,' + (to.top - laid.top)
+        + 'px) scale(' + (to.height / laid.height) + ')';
+    });
+    setTimeout(land, 350);
   } else {
-    postAboutIcon();
-    flyMark(from, textRect($('about')));
+    land();
   }
 }
 
@@ -541,18 +572,24 @@ function renderRemote(s){
 
   if (sharing) {
     const card = el('div','card');
-    const where = el('div','field inline');
-    const url = el('div','value selectable', (remote.address || 'no tailnet address') + ':' + (s.port || 3060) + '/mcp');
-    where.append(el('div','label','Address'), url);
-    const row = el('div','field inline');
-    const token = el('div','value selectable', remote.token || '');
-    const copy = button('Copy','small', async (ev) => {
-      const done = await copyText(remote.token || '');
-      ev.target.textContent = done ? 'Copied' : 'Copy';
-      setTimeout(() => { ev.target.textContent = 'Copy'; }, 1200);
-    });
-    row.append(el('div','label','Token'), token, copy);
-    card.append(where, row);
+    card.append(el('div','label','Remote computer use'));
+    const line = el('div','mcp-line');
+    const pair = (name, value) => {
+      line.append(el('span','name', name));
+      line.append(el('span','value', value));
+      const copy = button('linkish','Copy');
+      copy.type = 'button';
+      copy.onclick = async (ev) => {
+        const done = await copyText(value);
+        ev.target.textContent = done ? 'Copied' : 'Copy';
+        setTimeout(() => { ev.target.textContent = 'Copy'; }, 1200);
+      };
+      line.append(copy);
+    };
+    pair('Address', (remote.address || 'no tailnet address') + ':' + (s.port || 3060) + '/mcp');
+    line.append(el('span','sep','\u2022'));
+    pair('Token', remote.token || '');
+    card.append(line);
     P.append(card);
   }
 
@@ -819,6 +856,9 @@ function signature(s){
   });
 }
 function render(s){
+  // Mid-flight the panel is the animation; rebuilding it underneath loses the
+  // element that is moving.
+  if (aboutAnimating || aboutClosing) return;
   // The about panel is a mode, not a tab: while it is open nothing else is
   // laid out, so the morph has a stable target to land on.
   if (aboutOpen) { renderAbout(s); $('panel-about').hidden = false; return; }
