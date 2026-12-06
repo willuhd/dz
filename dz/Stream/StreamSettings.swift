@@ -27,6 +27,13 @@ struct StreamSettings: Codable, Equatable {
 
     /// Bits per second the encoder is pinned to.
     var bitrate: Int = 6_000_000
+    /// How much of the shared display's native size to send, 0.1...1.0.
+    ///
+    /// A pixel count cannot mean the same thing on two displays: 1920x1080 is
+    /// full size on a small panel and half of a 5K one, which is why a display
+    /// picked from the list used to stream at whatever the profile said rather
+    /// than at its own resolution. The size is derived per display.
+    var resolutionScale: Double? = 1.0
     /// SVT-AV1 preset, 0 (slowest, best) through 13 (fastest).
     var preset: Int = 10
     var rateControl: RateControl = .cbr
@@ -50,6 +57,7 @@ struct StreamSettings: Codable, Equatable {
         s.height = max(16, min(height, 4_320))
         s.frameRate = max(1, min(frameRate, 240))
         s.bitrate = max(100_000, min(bitrate, 200_000_000))
+        if let scale = resolutionScale { s.resolutionScale = max(0.1, min(1.0, scale)) }
         s.preset = max(0, min(preset, 13))
         s.fecOverhead = max(0, min(fecOverhead, 1))
         s.jitterFrames = max(1, min(jitterFrames, 30))

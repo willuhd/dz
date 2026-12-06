@@ -38,6 +38,7 @@ enum StreamProfile {
         s.height = 1080
         s.frameRate = 75
         s.bitrate = 8_000_000
+        s.resolutionScale = 1.0
         s.preset = 10
         s.rateControl = .cbr
         s.fecOverhead = 0.1
@@ -52,6 +53,7 @@ enum StreamProfile {
             "height": settings.height,
             "frameRate": settings.frameRate,
             "bitrate": settings.bitrate,
+            "resolutionScale": settings.resolutionScale ?? 1.0,
             "preset": settings.preset,
             "rateControl": settings.rateControl.rawValue,
             "fecOverhead": settings.fecOverhead,
@@ -74,6 +76,8 @@ enum StreamProfile {
         if let v = int("height") { s.height = v }
         if let v = int("frameRate") { s.frameRate = v }
         if let v = int("bitrate") { s.bitrate = v }
+        if let v = body["resolutionScale"] as? Double { s.resolutionScale = v }
+        if let v = body["resolutionScale"] as? String, let d = Double(v) { s.resolutionScale = d }
         if let v = int("preset") { s.preset = v }
         if let v = int("jitterFrames") { s.jitterFrames = v }
         if let v = int("audioKbps") { s.audioKbps = v }

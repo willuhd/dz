@@ -241,7 +241,18 @@ final class SessionController: NSObject {
         onChange?()
     }
 
-    private func showWindow(for view: StreamView, size: NSSize) {
+    /// The window opens at the stream's shape and within the screen it lands
+    /// on: a 5K stream is 3024 points wide, which is not a window anybody
+    /// wants on a 1440-point display.
+    private func fitted(_ size: NSSize) -> NSSize {
+        guard let visible = NSScreen.main?.visibleFrame.size else { return size }
+        let room = NSSize(width: visible.width * 0.72, height: visible.height * 0.82)
+        let scale = min(1, min(room.width / max(size.width, 1), room.height / max(size.height, 1)))
+        return NSSize(width: (size.width * scale).rounded(), height: (size.height * scale).rounded())
+    }
+
+    private func showWindow(for view: StreamView, size streamSize: NSSize) {
+        let size = fitted(streamSize)
         let window = NSWindow(contentRect: NSRect(origin: .zero, size: size),
                               styleMask: [.titled, .closable, .resizable, .miniaturizable],
                               backing: .buffered, defer: false)
@@ -252,7 +263,7 @@ final class SessionController: NSObject {
         window.isReleasedWhenClosed = false
         // Resizing keeps the stream's shape; the renderer letterboxes if the
         // window is ever made a different shape, such as in fullscreen.
-        window.contentAspectRatio = size
+        window.contentAspectRatio = streamSize
         window.collectionBehavior.insert(.fullScreenPrimary)
         // AppKit animates a close with a transform animation whose teardown is
         // what crashed: the window was freed while that animation was still

@@ -308,15 +308,15 @@ final class HostSession {
         guard let display = displays.first(where: { $0.id == displayID }) ?? displays.first else {
             throw CaptureError.noDisplay
         }
-        let widthScale = Double(accepted.width) / Double(display.width)
-        let heightScale = Double(accepted.height) / Double(display.height)
-        let scale = max(widthScale, heightScale)
-        if scale > 1 {
-            accepted.width = max(16, Int((Double(accepted.width) / scale).rounded(.down)))
-            accepted.height = max(16, Int((Double(accepted.height) / scale).rounded(.down)))
-            accepted.width -= accepted.width % 2
-            accepted.height -= accepted.height % 2
-        }
+        // The display decides the size. Whatever pixel count the profile
+        // carries, the fraction of this display is what was asked for, so
+        // picking a 5K panel streams at 5K and a 1080p one at 1080p.
+        let scale = max(0.1, min(1.0, accepted.resolutionScale ?? 1.0))
+        accepted.resolutionScale = scale
+        accepted.width = max(16, Int((Double(display.width) * scale).rounded(.down)))
+        accepted.height = max(16, Int((Double(display.height) * scale).rounded(.down)))
+        accepted.width -= accepted.width % 2
+        accepted.height -= accepted.height % 2
         return accepted
     }
 

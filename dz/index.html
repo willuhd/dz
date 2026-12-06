@@ -461,9 +461,12 @@ function renderSettings(s){
   const display = displays.find(d => d.id === (hostState && hostState.displayID)) || displays[0] || null;
   const nativeWidth = display ? display.width : (stream.width || 1920);
   const nativeHeight = display ? display.height : (stream.height || 1080);
+  // A fraction of the host's display, which is the only reading that means the
+  // same thing on two different panels.
+  const savedScale = (stream.resolutionScale || 1) * 100;
   const scaleNow = draft.settings.resolutionScale !== undefined
     ? draft.settings.resolutionScale
-    : Math.round((stream.width || nativeWidth) / nativeWidth * 100);
+    : Math.round(savedScale / 5) * 5;
 
   if (client && display) {
     const row = el('div','field');
@@ -524,6 +527,7 @@ function renderSettings(s){
 
     if (client) {
       const patch = {
+        resolutionScale: scale / 100,
         width: Math.round(nativeWidth * scale / 100 / 2) * 2,
         height: Math.round(nativeHeight * scale / 100 / 2) * 2,
         bitrate: Math.round((draft.settings.bitrate !== undefined ? draft.settings.bitrate : bitrate) * 1000000),
