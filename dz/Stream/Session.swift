@@ -23,7 +23,9 @@ import AppKit
 final class HostSession {
     private let videoPort: UInt16
     private let controlPort: UInt16
-    private let displays: [HostDisplay]
+    /// Read fresh on every use, so a display plugged in while sharing appears
+    /// in the picker without the session being restarted.
+    private var displays: [HostDisplay] { HostSession.availableDisplays() }
     private var displayID: CGDirectDisplayID
 
     private var settings: StreamSettings
@@ -103,7 +105,6 @@ final class HostSession {
     init(settings: StreamSettings, displayID: CGDirectDisplayID = CGMainDisplayID()) throws {
         self.settings = try settings.validated()
         self.displayID = displayID
-        self.displays = Self.availableDisplays()
         self.videoPort = 47900
         self.controlPort = 47901
         self.converter = try I420Converter()
@@ -305,7 +306,12 @@ final class HostSession {
             guard let self else { return }
             do {
                 let accepted = try self.settingsForDisplay(requested, display: display)
-                try self.rebuild(with: accepted, display: display)
+                // With nobody connected there is nothing to send. Starting
+                // capture here lit the screen-recording indicator for a
+                // session that was not showing anything anywhere.
+                if self.currentSender() != nil {
+                    try self.rebuild(with: accepted, display: display)
+                }
                 self.stateLock.lock()
                 self.settings = accepted
                 self.displayID = display
