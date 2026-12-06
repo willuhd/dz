@@ -76,7 +76,9 @@
   .row+.row{border-top:.5px solid var(--hairline)}
   .glyph{width:28px;height:28px;border-radius:7px;background:var(--fill);display:flex;align-items:center;justify-content:center;font-size:15px;flex:0 0 auto}
   .copy{flex:1;min-width:0;display:flex;flex-direction:column;gap:1px}
-  .title{font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .title{font-size:13px;display:flex;align-items:baseline;gap:5px;min-width:0}
+  .title .app{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .title .token{flex:0 0 auto;font-size:11px;color:var(--muted);font-variant-numeric:tabular-nums}
   .sub{font-size:10.5px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
   .row-actions{display:flex;align-items:center;gap:2px;flex:0 0 auto}
 
@@ -403,41 +405,35 @@ function toggleAbout(){
 
 function renderAgents(s){
   const P = $('panel-agents'); P.replaceChildren();
-  const sessions = s.sessions || [];
-  if (!sessions.length) P.append(el('div','empty','No apps held. An agent appears here when it takes one.'));
-  const byApp = new Map();
-  for (const lease of sessions) {
-    if (!byApp.has(lease.pid)) byApp.set(lease.pid, []);
-    byApp.get(lease.pid).push(lease);
-  }
-  for (const [pid, leases] of byApp) {
-    const app = leases[0];
+  const leases = s.sessions || [];
+  if (!leases.length) P.append(el('div','empty','No apps held. An agent appears here when it takes one.'));
+  // One entry per lease, not per app: two agents can hold two windows of the
+  // same app, and each is its own thing to stop.
+  for (const lease of leases) {
     const row = el('div','row');
     const glyph = el('div','glyph');
-    if (app.icon) { const img = el('img'); img.src='data:image/png;base64,'+app.icon; img.style.width='28px'; img.style.height='28px'; img.style.borderRadius='7px'; glyph.append(img); }
-    else glyph.textContent = app.app ? app.app.charAt(0).toUpperCase() : '?';
+    if (lease.icon) {
+      const img = el('img'); img.src = 'data:image/png;base64,' + lease.icon;
+      img.style.width = '28px'; img.style.height = '28px'; img.style.borderRadius = '7px';
+      glyph.append(img);
+    } else {
+      glyph.textContent = lease.app ? lease.app.charAt(0).toUpperCase() : '?';
+    }
     const copy = el('div','copy');
-    const names = leases.map(l => l.scope === 'app' ? (l.app + ' (app)') : (l.windowTitle || ('window ' + l.wid)));
-    copy.append(el('div','title', app.app));
-    copy.append(el('div','sub', names.join(', ')));
-    copy.append(el('div','sub', 'token ' + leases.map(l=>l.token).join(', ')));
-    copy.append(el('div','sub', ago(app.lastActivity)));
+    const title = el('div','title');
+    title.append(el('span','app', lease.app || 'App'));
+    title.append(el('span','token','• ' + (lease.token || '')));
+    copy.append(title);
+    // An app lease covers whatever the app opens; a window lease names the one
+    // window, which is the only case where a title is true.
+    if (lease.scope === 'window' && lease.windowTitle) {
+      copy.append(el('div','sub', lease.windowTitle));
+    }
     const actions = el('div','row-actions');
-    actions.append(button('Stop','small',()=>postJSON('/api/free',{pid}).then(refresh)));
+    const target = lease.scope === 'window' ? {pid: lease.pid, wid: lease.wid} : {pid: lease.pid};
+    actions.append(button('Stop','small',()=>postJSON('/api/free', target).then(refresh)));
     row.append(glyph, copy, actions);
     P.append(row);
-    // One row per held window. A lease on the app already covers every window,
-    // so it gets a single row; a window lease stops on its own.
-    for (const lease of leases) {
-      if (lease.scope === 'app') continue;
-      const sub = el('div','row lease');
-      const label = el('div','copy');
-      label.append(el('div','sub', (lease.windowTitle || 'Untitled') + ' — wid ' + lease.wid));
-      label.append(el('div','sub', 'token ' + lease.token));
-      const stop = button('Stop','small',()=>postJSON('/api/free',{pid,wid:lease.wid}).then(refresh));
-      sub.append(label, stop);
-      P.append(sub);
-    }
   }
   const fg = s.foreground || {mode:'idle'};
   if (fg.mode === 'pending') {
