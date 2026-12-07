@@ -73,6 +73,10 @@ final class HostSession {
     var onVideoSizeChange: ((NSSize) -> Void)?
 
     private var lastEncodeMicros: UInt64 = 0
+    /// Shapes a frame's bytes into the link. Rebuilt with the encoder, because
+    /// both come from the same profile, and only ever touched on the encode
+    /// queue.
+    private var pacer: Pacer?
     /// The parity actually being sent, which may be above the profile's floor
     /// when the link is lossy and below it once the link is clean.
     private var effectiveFEC: Double = 0
@@ -381,6 +385,7 @@ final class HostSession {
         encoder = nextEncoder
         source = nextSource
         lastEncodeMicros = 0
+        pacer = Pacer(settings: accepted)
         nextSource.onFrame = { [weak self] buffer in
             guard let self else { return }
             self.enqueueFrame(buffer, generation: generation)
@@ -526,11 +531,26 @@ final class HostSession {
                                                           keyframe: keyframe,
                                                           mtu: currentSettings.packetSize,
                                                           parityOverhead: parity)
-                sender?.send(fragments)
-                let sentBytes = packet.count + fragments.count * VideoPacket.headerSize
+                // A keyframe is the recovery path, so it is never held back:
+                // it is already a burst, and slowing it delays the one frame
+                // that makes the picture correct again. Everything else leaves
+                // at the configured rate, so a still screen that suddenly moves
+                // cannot push a second's worth of datagrams into a queue that
+                // is already full.
+                let wireBytes = fragments.reduce(0) { $0 + VideoPacket.headerSize + $1.payload.count }
+                if keyframe {
+                    sender?.send(fragments)
+                } else {
+                    pacer?.spend(wireBytes)
+                    sender?.send(fragments)
+                }
+                // What actually left, counted from the datagrams themselves.
+                // The old figure charged one header per packet and no parity
+                // payload, so the readout sat about 20% under the wire rate and
+                // read as if the link were doing better than it was.
                 stateLock.lock()
                 packetsSent += fragments.count
-                bytesSent += sentBytes
+                bytesSent += wireBytes
                 stateLock.unlock()
             }
             frameIndex &+= 1
