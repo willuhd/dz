@@ -8,6 +8,12 @@
     --fill: rgba(255,255,255,.09);
     --fill-strong: rgba(255,255,255,.16);
     --field: rgba(255,255,255,.06);
+    /* Values that repeat, named for the job they do. A value used once or twice
+       stays a literal where it is used. */
+    --accent:#0a84ff; --danger:#ff453a;
+    --gap:6px; --pad:8px; --gutter:9px;
+    --control-radius:6px; --tile-radius:7px; --box-radius:8px;
+    --font-small:12px; --control-height:23px; --app-icon:38px; --tile:28px;
   }
   @supports (color: color-mix(in srgb, black, white)) {
     :root{
@@ -18,66 +24,58 @@
       --field: color-mix(in srgb, CanvasText 5%, transparent);
     }
   }
-  html,body{min-height:0;height:auto;margin:0;padding:0;background:transparent;overflow:hidden}
+html,body{min-height:0;height:auto;margin:0;padding:0;background:transparent;overflow-x:hidden}
   body{font:13px -apple-system,BlinkMacSystemFont,"SF Pro Text",sans-serif;color:CanvasText;user-select:none;-webkit-user-select:none;cursor:default}
-  .app{width:100%;padding:9px 14px 6px;box-sizing:border-box}
+  main.app{width:100%;padding:9px 14px 6px;box-sizing:border-box}
 
-  .head{display:flex;align-items:center;gap:6px;min-height:40px;position:relative}
+  .head{display:flex;align-items:center;gap:var(--gap);min-height:40px;position:relative}
   .mark{height:28px;min-width:28px;padding:0 4px;display:flex;align-items:center;justify-content:center;
         font:350 23px/1 -apple-system,BlinkMacSystemFont,"SF Pro Text",sans-serif;letter-spacing:.2px;
-        margin:0 auto 0 0;border-radius:7px;background:transparent;color:CanvasText}
-  .mark:hover{background:var(--field)}
+        margin:0 auto 0 0;border-radius:var(--tile-radius);background:transparent;color:CanvasText}
   .mark.back{color:var(--muted)}
-  .mark .chev{width:9px;height:9px;border-left:1.6px solid currentColor;
-              border-bottom:1.6px solid currentColor;transform:rotate(45deg);margin:2px 0 0 3px}
+  .mark .chev{width:9px;height:9px;border-left:1.6px solid currentColor;border-bottom:1.6px solid currentColor;transform:rotate(45deg);margin:2px 0 0 3px}
   .tabs,#quit{transition:opacity .16s ease-out}
-  body.about .panel{display:none}
-  /* The row centres in the popover body, so the head must stop being its
-     containing block and the app must become one. */
-  body.about .app{position:relative}
-  body.about .head{position:static}
-  body.about .tabs,body.about #quit{display:none}
+  body.about .panel,body.about .tabs,body.about #quit{display:none}
+  .mark:hover,.tabs button:hover,.quit:hover,.display:hover{background:var(--field)}
+  /* The row centres on the head: its own axis, and the one box whose height a
+     panel coming or going cannot move. */
   /* The about row is centred across the head, so the wordmark's auto right
      margin has to go while it is open. */
   body.about .mark{margin-right:0}
-  #about-inline{position:absolute;left:0;right:0;top:0;bottom:0;display:flex;
-                align-items:center;justify-content:center;pointer-events:none}
-  #about-inline[hidden]{display:none}
-  #about-inline .about-row{display:flex;align-items:center;gap:9px;pointer-events:auto}
+  #about-inline{position:absolute;left:0;right:0;top:0;bottom:0;display:flex;align-items:center;justify-content:center;pointer-events:none}
+  #about-inline .about-row{display:flex;align-items:center;gap:var(--gutter);pointer-events:auto}
   /* The version rides on the wordmark's baseline, but its box must not make the
      block taller or the wordmark stops being centred against the icon. */
-  #about-inline .about-text{display:inline-flex;align-items:baseline;gap:6px}
-  .about-icon{width:38px;height:38px;flex:0 0 auto;background:transparent;align-self:center}
+  #about-inline .about-text{display:inline-flex;align-items:baseline;gap:var(--gap)}
+  .about-icon{width:var(--app-icon);height:var(--app-icon);flex:0 0 auto;background:transparent;align-self:center}
   .about-name{font:300 24px/1 -apple-system,BlinkMacSystemFont,"SF Pro Text",sans-serif;letter-spacing:.2px}
-  .about-meta{display:inline-flex;align-items:baseline;gap:6px;line-height:1;font-size:11.5px;color:var(--muted)}
-  .about-meta .dot{opacity:.45}
-  .linkish{height:auto;padding:0;background:transparent;font-size:11.5px;color:var(--muted);
-              border-bottom:.5px solid transparent;border-radius:0}
+  .about-meta{display:inline-flex;align-items:baseline;gap:var(--gap);line-height:1;font-size:11.5px;color:var(--muted)}
+  .sep{color:var(--muted);opacity:.45}
+  .linkish{height:auto;padding:0;background:transparent;font-size:11.5px;font-weight:400;color:var(--muted);border-bottom:.5px solid transparent;border-radius:0}
   .linkish:hover{color:CanvasText;border-bottom-color:var(--hairline)}
   .about-name{transform-origin:0 0}
-  .tabs{display:flex;gap:1px;padding:2px;border-radius:7px;background:var(--fill)}
-  .tabs button{height:23px;padding:0 10px;font-size:12px;border-radius:5px;background:transparent;color:var(--muted)}
+  .tabs{display:flex;gap:1px;padding:2px;border-radius:var(--tile-radius);background:var(--fill)}
+  .tabs button{height:var(--control-height);padding:0 10px;font-size:var(--font-small);border-radius:5px;background:transparent;color:var(--muted)}
   .tabs button[aria-selected="true"]{background:Canvas;color:CanvasText}
-  .quit{height:23px;padding:0 9px;font-size:12px;border-radius:6px;background:transparent;color:#ff453a}
+  .quit{height:var(--control-height);padding:0 var(--gutter);font-size:var(--font-small);border-radius:var(--control-radius);background:transparent;color:var(--danger)}
 
-  button{-webkit-appearance:none;appearance:none;border:0;height:27px;padding:0 11px;border-radius:6px;font:500 13px/1 -apple-system,BlinkMacSystemFont,"SF Pro Text",sans-serif;color:CanvasText;cursor:default;white-space:nowrap;background:var(--fill)}
+  button{-webkit-appearance:none;appearance:none;border:0;height:27px;padding:0 11px;border-radius:var(--control-radius);font:500 13px/1 -apple-system,BlinkMacSystemFont,"SF Pro Text",sans-serif;color:CanvasText;cursor:default;white-space:nowrap;background:var(--fill)}
   button:active{background:var(--fill-strong)}
   button:focus-visible{outline:2px solid -webkit-focus-ring-color;outline-offset:2px}
   button:disabled{opacity:.4;pointer-events:none}
-  .primary{background:#0a84ff;color:#fff}
-  .secondary{background:var(--fill)}
-  .destructive{color:#ff453a;background:transparent}
-  .small{height:23px;font-size:12px;padding:0 9px;border-radius:5px}
-  .icon{width:23px;height:23px;padding:0;background:transparent;color:var(--muted);font-size:14px}
+  .primary{background:var(--accent);color:#fff}
+  .destructive{color:var(--danger);background:transparent}
+  .small{height:var(--control-height);font-size:var(--font-small);padding:0 var(--gutter);border-radius:var(--control-radius)}
+  .icon{width:var(--control-height);height:var(--control-height);padding:0;background:transparent;color:var(--muted);font-size:14px}
 
-  input,select{height:25px;padding:0 7px;box-sizing:border-box;border-radius:6px;border:1px solid var(--hairline);background:var(--field);color:CanvasText;font:inherit;font-size:12px;outline:none}
+  input,select{height:25px;padding:0 7px;box-sizing:border-box;border-radius:var(--control-radius);border:1px solid var(--hairline);background:var(--field);color:CanvasText;font:inherit;font-size:var(--font-small);outline:none}
   input:focus,select:focus{border-color:color-mix(in srgb, CanvasText 40%, transparent)}
   input[type=number]{font-variant-numeric:tabular-nums;text-align:right}
   /* Deliberately unstyled: WebKit's own slider, so it behaves and looks like
      every other slider on the system. */
-  input[type=range]{height:18px;padding:0;border:0;background:transparent;accent-color:#0a84ff}
+  input[type=range]{height:18px;padding:0;border:0;background:transparent;accent-color:var(--accent)}
 
-  section[hidden]{display:none}
+  section[hidden],#about-inline[hidden]{display:none}
   /* Height, in three rules and nothing else:
        1. the page measures the app and reports it - no other owner of a measurement
        2. the window keeps a floor and remembers the last height it was given
@@ -87,83 +85,75 @@
      a form row 3, a centred paragraph 8, an actions grid a 6 point margin. Three
      tabs, three different feet, and the difference showed up as a hairline that
      moved every time a panel's last element changed shape. */
-  .panel{margin-top:8px;padding-bottom:8px;overflow:visible}
-  .panel > :last-child{margin-bottom:0;padding-bottom:0}
-  .hint{font-size:11px;color:var(--muted);line-height:1.35;margin:2px 0 0}
-  .empty{font-size:12px;color:var(--muted);padding:4px 0 2px}
-  .empty.center{text-align:center;padding:10px 0 8px}
-  .empty .copyable{color:var(--muted)}
-  .empty .copyable:hover{color:CanvasText}
+  .panel{margin-top:var(--pad);padding-bottom:var(--pad);overflow:visible}
+  /* The panel owns its foot; a box with padding of its own keeps it. */
+  .panel > :last-child{margin-bottom:0}
+  .panel > :last-child:not(.editor):not(.card){padding-bottom:0}
+  .hint{font-size:11px;color:var(--muted);line-height:1.35;margin:2px 0 0}  .hint.error{color:var(--danger)}
+  .empty{font-size:var(--font-small);color:var(--muted);padding:4px 0 2px}
+  .empty.center{text-align:center;padding:10px 0 var(--pad)}
+  .empty .copyable:hover,.mcp-line .value:hover{color:CanvasText}
 
-  .actions-row{display:grid;grid-template-columns:1fr 1fr 1fr;gap:6px;margin-bottom:6px}
+  .actions-row{display:grid;grid-template-columns:1fr 1fr 1fr;gap:var(--gap);margin-bottom:var(--gap)}
 
-  .row{display:flex;align-items:center;gap:9px;padding:6px 0;min-width:0}
-  .row+.row{border-top:.5px solid var(--hairline)}
-  .glyph{width:28px;height:28px;border-radius:7px;background:var(--fill);display:flex;align-items:center;justify-content:center;font-size:15px;flex:0 0 auto}
+  .row{display:flex;align-items:center;gap:var(--gutter);padding:var(--gap) 0;min-width:0}
+  .row+.row,.display+.display{border-top:.5px solid var(--hairline)}
+  .glyph{width:var(--tile);height:var(--tile);border-radius:var(--tile-radius);background:var(--fill);display:flex;align-items:center;justify-content:center;font-size:15px;flex:0 0 auto}
+  .glyph img{width:var(--tile);height:var(--tile);border-radius:var(--tile-radius)}
   .copy{flex:1;min-width:0;display:flex;flex-direction:column;gap:1px}
   .title{font-size:13px;display:flex;align-items:baseline;gap:5px;min-width:0}
-  .title .app{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .title .app,.title .name{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
   .title .bullet{flex:0 0 auto;color:var(--muted)}
   .title .token{flex:0 0 auto;font-size:11px;color:var(--muted);font-variant-numeric:tabular-nums}
   .sub{font-size:10.5px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  /* The one sentence in the panel that is an ask rather than a label: it wraps. */
+  .note{line-height:1.35}
   .row-actions{display:flex;align-items:center;gap:2px;flex:0 0 auto}
 
-  .editor{display:grid;grid-template-columns:1fr auto;gap:6px;padding:8px;border:.5px solid var(--hairline);border-radius:8px;background:var(--field);margin:6px 0}
-  .editor-inputs{display:flex;flex-direction:column;gap:6px}
-  .editor-buttons{display:flex;flex-direction:column;gap:6px;justify-content:center}
+  .editor{display:grid;grid-template-columns:1fr auto;gap:var(--gap);padding:var(--pad);border:.5px solid var(--hairline);border-radius:var(--box-radius);background:var(--field);margin:var(--gap) 0}
+  .editor-inputs{display:flex;flex-direction:column;gap:var(--gap)}
+  .editor-buttons{display:flex;flex-direction:column;gap:var(--gap);justify-content:center}
   .row.confirming .glyph,.row.confirming .copy{opacity:.45}
+  .row.confirming .small:not(.destructive){background:transparent}  .row.confirming .destructive{background:rgba(255,69,58,.15);background:color-mix(in srgb, var(--danger) 15%, transparent)}
 
-  .displays{border:.5px solid var(--hairline);border-radius:8px;overflow:hidden;margin:2px 0 8px}
-  .display{display:flex;align-items:center;gap:9px;width:100%;height:auto;padding:7px 9px;border-radius:0;background:transparent;text-align:left}
-  .display+.display{border-top:.5px solid var(--hairline)}
-  .display:hover{background:var(--field)}
-  .display[aria-checked="true"]{background:var(--fill)}
-  .display .art{width:26px;height:26px;border-radius:6px;background:var(--fill);display:flex;align-items:center;justify-content:center;flex:0 0 auto;font-size:13px;color:var(--muted)}
-  .display .copy{flex:1;min-width:0;display:flex;flex-direction:column;gap:1px}
+  .displays{border:.5px solid var(--hairline);border-radius:var(--box-radius);overflow:hidden;margin:2px 0 var(--pad)}
+  .display{display:flex;align-items:center;gap:var(--gutter);width:100%;height:auto;padding:7px var(--gutter);border-radius:0;background:transparent;text-align:left}
+  .display[aria-checked="true"]{background:var(--fill)}  .display[aria-checked="true"]:hover{background:var(--fill-strong)}
+  .display .art{width:var(--tile);height:var(--tile);border-radius:var(--tile-radius);background:var(--fill);display:flex;align-items:center;justify-content:center;flex:0 0 auto;font-size:13px;color:var(--muted)}
   .display .title{font-size:12.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-  .display .sub{font-size:10.5px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-  .display .check{width:14px;flex:0 0 auto;color:#0a84ff;opacity:0;font-size:12px}
+  .display .check{width:14px;flex:0 0 auto;color:var(--accent);opacity:0;font-size:var(--font-small)}
   .display[aria-checked="true"] .check{opacity:1}
 
-  .field{display:grid;grid-template-columns:78px 1fr 92px;align-items:center;gap:8px;padding:3px 0}
-  .field .label{font-size:12px;color:var(--muted)}
-  .field input.narrow{width:78px}
+  .field{display:grid;grid-template-columns:78px 1fr 92px;align-items:center;gap:var(--pad);padding:3px 0}
+  .field .label{font-size:var(--font-small);color:var(--muted)}
+  .field .sub{white-space:normal}
   .field input[type=range]{width:100%}
   .field input[type=number],.field select,.field .value{width:100%;box-sizing:border-box}
-  .field.inline{grid-template-columns:78px auto 1fr}
   .value{font-size:11px;color:var(--muted);text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
-  .field .value{height:24px;line-height:24px}
-  .field .value.selectable{user-select:text;-webkit-user-select:text;cursor:text;text-align:left;
-                           font-variant-numeric:tabular-nums;overflow:hidden;text-overflow:ellipsis}
+  .field .value{height:25px;line-height:25px;font-size:var(--font-small)}
   .mcp-line{display:flex;flex-wrap:wrap;align-items:baseline;gap:5px;font-size:11.5px;line-height:1.5}
   /* A value that copies on click keeps its width: the confirmation sits over it,
      so nothing on the row moves to say that it worked. */
-  .copyable{position:relative;border-radius:4px;padding:0 3px;margin:0 -3px;
-            transition:background .12s ease-out}
+  .copyable{position:relative;border-radius:4px;padding:0 3px;margin:0 -3px;transition:background .12s ease-out}
   .copyable:hover{background:var(--fill)}
   .copyable.copied .text{visibility:hidden}
-  .copyable .overlay{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;
-                     border-radius:4px;background:var(--fill);color:CanvasText;pointer-events:none}
+  .copyable .overlay{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;border-radius:4px;background:var(--fill);color:CanvasText;pointer-events:none}
   .mcp-line .name{color:var(--muted)}
-  .mcp-line .value{color:var(--muted);font-variant-numeric:tabular-nums}
-  .mcp-line .value:hover{color:CanvasText}
-  .mcp-line .sep{color:var(--muted);opacity:.45}
 
 
 
-  .stat{display:grid;grid-template-columns:7em 1fr;align-items:baseline;gap:10px;font-size:12px;padding:3px 0}
+  .stat{display:grid;grid-template-columns:78px 1fr;align-items:baseline;gap:var(--pad);font-size:var(--font-small);padding:3px 0}
   .stat .k{color:var(--muted)}
   .stat .v{text-align:right;font-variant-numeric:tabular-nums}
-  .card{padding:8px 10px;border-radius:8px;background:var(--field);margin-bottom:6px}
+  .card{padding:var(--pad) 10px;border-radius:var(--box-radius);background:var(--field);margin-bottom:var(--gap)}
   .card.live{display:flex;align-items:center;gap:10px}
-  .card.live .copy{flex:1;min-width:0}
 
-  .perm{display:flex;align-items:center;justify-content:center;gap:10px;padding:6px 0}
-  .perm img{width:38px;height:38px;border-radius:9px}
-  .perm-rows{display:flex;flex-direction:column;gap:1px;font-size:12px;color:var(--muted)}
-  .perm-row{display:flex;align-items:center;gap:6px}
-  .perm-row .ok{color:#30d158}.perm-row .bad{color:#ff453a}
-  .perm-actions{display:flex;gap:8px;justify-content:center;margin-top:4px}
+  .perm{display:flex;align-items:center;justify-content:center;gap:10px;padding:var(--gap) 0}
+  .perm img{display:block;width:var(--app-icon);height:var(--app-icon);border-radius:9px}
+  .perm-rows{display:flex;flex-direction:column;gap:1px;font-size:var(--font-small);color:var(--muted)}
+  .perm-row{display:flex;align-items:center;gap:var(--gap)}
+  .perm-row .ok{color:#30d158}.perm-row .bad{color:var(--danger)}
+  .perm-actions{display:flex;gap:var(--pad);justify-content:center;margin-top:4px}
 </style></head><body>
 <main class="app">
   <div class="head">
@@ -176,7 +166,7 @@
     </nav>
     <button id="quit" class="quit" type="button" title="Quit dz">Quit</button>
   </div>
-  <div id="perms"></div>
+<section class="panel" id="perms"></section>
   <section class="panel" id="panel-agents" role="tabpanel"></section>
   <section class="panel" id="panel-remote" role="tabpanel" hidden></section>
   <section class="panel" id="panel-settings" role="tabpanel" hidden></section>
@@ -188,12 +178,14 @@ let lastHeight = 0;
 let inFlight = false;
 let pendingRefresh = false;
 let tab = "agents";
-// The tallest tab measured for the current state, in points.
 let shareDisplays = [];
 let editor = null;
 let deleting = null;
 const draft = { settings: {} };
+// What Apply did outlives the repaint that follows it; so does why it failed.
+let applyNotice = null, applyError = '';
 const $ = id => document.getElementById(id);
+const DEFAULT_PORT = 3060, savedPort = s => s.port || DEFAULT_PORT;
 
 async function postJSON(path, body){
   const headers = {'Content-Type':'application/json'};
@@ -211,6 +203,19 @@ function button(label, cls, onClick){
   b.type = 'button';
   if (onClick) b.onclick = onClick;
   return b;
+}
+const iconImg = (b64, alt) => { const img = el('img'); img.src = 'data:image/png;base64,' + b64; if (alt) img.alt = alt; return img; };
+const separator = () => el('span','sep','·');
+const asCard = (...kids) => { const box = el('div','card'); box.append(...kids); return box; };
+// Both lists are one shape, so the shape is written once.
+function listRow(glyph, titleParts, sub, actions, cls){
+  const copy = el('div','copy'), title = el('div','title');
+  for (const p of titleParts) if (p) title.append(p);
+  copy.append(title);
+  if (sub) copy.append(el('div','sub', sub));
+  const row = el('div', cls || 'row');
+  row.append(glyph, copy, actions);
+  return row;
 }
 // Copy goes through the app: navigator.clipboard needs a user activation, and in
 // a popover it can refuse without saying so, which makes a copy button a lie.
@@ -268,10 +273,15 @@ function sendPermRect(show, rect){
   if (!show || !rect) { window.webkit.messageHandlers.dzPermRect.postMessage({show:false}); return; }
   window.webkit.messageHandlers.dzPermRect.postMessage({show:true, x:rect.left, y:rect.top, width:rect.width, height:rect.height});
 }
+// Four panels, and one place that decides which is visible: while permissions
+// are missing the permission card is the panel, and it comes back by itself when
+// they return - re-enabling the tabs alone left nothing under the head.
+const PANELS = {perms:'perms', agents:'panel-agents', remote:'panel-remote', settings:'panel-settings'};
+const showPanel = name => { for (const k in PANELS) $(PANELS[k]).hidden = k !== name; };
 function switchTab(name){
   tab = name;
   for (const b of document.querySelectorAll('.tabs [data-tab]')) b.setAttribute('aria-selected', String(b.dataset.tab === name));
-  for (const id of ['agents','remote','settings']) $('panel-' + id).hidden = id !== name;
+  showPanel(name);
   if (state) render(state);
 }
 
@@ -281,24 +291,11 @@ function renderPerms(s){
   if (s.ax && s.scr) { sendPermRect(false); return; }
   const card = el('div','perm');
   const iconWrap = el('div');
-  if (s.appIcon) {
-    const img = el('img');
-    img.src = 'data:image/png;base64,' + s.appIcon;
-    img.alt = 'dz'; img.draggable = true;
-    img.title = 'Drag dz.app into the permission list';
-    img.addEventListener('dragstart', ev => {
-      if (!s.appPath) return;
-      ev.dataTransfer.setData('text/uri-list', encodeURI('file://' + s.appPath));
-      ev.dataTransfer.setData('text/plain', s.appPath);
-      ev.dataTransfer.effectAllowed = 'copy';
-    });
-    iconWrap.append(img);
-  }
+  if (s.appIcon) iconWrap.append(iconImg(s.appIcon, 'dz'));
   const rows = el('div','perm-rows');
   for (const r of [{ok:s.scr,label:'Screen Recording'},{ok:s.ax,label:'Accessibility'}]) {
     const d = el('div','perm-row');
-    d.append(el('span', r.ok ? 'ok' : 'bad', r.ok ? '\u2713' : '\u2715'));
-    d.append(document.createTextNode(r.label));
+    d.append(el('span', r.ok ? 'ok' : 'bad', r.ok ? '✓' : '✕'), document.createTextNode(r.label));
     rows.append(d);
   }
   card.append(iconWrap, rows);
@@ -313,13 +310,10 @@ function renderPerms(s){
 // A display chooser: one row per panel, the current one marked. Rows are radio
 // buttons because that is what they are - exactly one display is shared.
 function displaysCard(displays, activeId, onPick){
-  const box = el('div','displays');
-  box.setAttribute('role','radiogroup');
-  box.setAttribute('aria-label','Displays');
+  const box = el('div','displays'); box.setAttribute('role','radiogroup'); box.setAttribute('aria-label','Displays');
   for (const d of displays) {
     const selected = activeId !== null && d.id === activeId;
-    const row = el('button','display');
-    row.type = 'button';
+    const row = el('button','display'); row.type = 'button';
     row.setAttribute('role','radio');
     row.setAttribute('aria-checked', selected ? 'true' : 'false');
     const art = el('span','art', d.main ? '▣' : '▢');
@@ -336,6 +330,7 @@ function displaysCard(displays, activeId, onPick){
 }
 
 let aboutOpen = false;
+let aboutGen = 0;   // a land() from an older flight must not land on this screen
 
 function renderAbout(s){
   s = s || {};
@@ -344,13 +339,12 @@ function renderAbout(s){
   // One horizontal row: the icon, the wordmark, then the version and GitHub
   // beside them as the same quiet weight, centred across the head.
   const box = el('div','about-row');
-  const art = el('div','about-icon');
-  art.id = 'about-icon';
+  const art = el('div','about-icon'); art.id = 'about-icon';
   const name = el('div','about-name','dz');
   name.id = 'about-name';
   const meta = el('div','about-meta');
   meta.id = 'about-meta';
-  meta.append(el('span','', s.version || '0.1'), el('span','dot','\u00b7'));
+  meta.append(el('span','', s.version || '0.1'), separator());
   const gh = el('button','linkish','GitHub');
   gh.type = 'button';
   gh.title = 'Open the repository';
@@ -372,7 +366,7 @@ function fadeAboutContent(show, duration){
   // fades.
   for (const node of [box.querySelector('.about-icon'), box.querySelector('.about-meta')]) {
     if (!node) continue;
-    node.style.transition = 'opacity ' + (duration || 200) + 'ms ease-out';
+    node.style.transition = 'opacity ' + (duration === undefined ? 200 : duration) + 'ms ease-out';
     node.style.opacity = show ? '1' : '0';
   }
 }
@@ -450,16 +444,19 @@ function fadeChrome(show){
 }
 
 function toggleAbout(){
-  const mark = $('about');
+  const mark = $('about'), gen = ++aboutGen;
   if (!aboutOpen) {
     const from = textRect(mark);
     aboutOpen = true;
+    // A close that was interrupted left the corner faded out.
+    aboutClosing = false; mark.style.opacity = ''; mark.style.transition = '';
     document.body.classList.add('about');
     // The corner is empty while the wordmark is away; the back button arrives
     // once it has left, in the spot it left from.
     mark.style.visibility = 'hidden';
     mark.setAttribute('aria-label','Back');
     setTimeout(() => {
+      if (gen !== aboutGen) return;
       mark.innerHTML = '<span class="chev"></span>';
       mark.classList.add('back');
       mark.style.visibility = '';
@@ -482,7 +479,6 @@ function toggleAbout(){
   const to = cornerTextRect();
   aboutOpen = false;
   aboutClosing = true;
-  postAboutIcon();
   mark.style.transition = 'opacity .1s linear';
   mark.style.opacity = '0';
   document.body.classList.remove('about');
@@ -498,8 +494,10 @@ function toggleAbout(){
     });
   }
   const land = () => {
+    if (gen !== aboutGen) return;
     aboutClosing = false;
     $('about-inline').hidden = true;
+    postAboutIcon();
     if (incoming) { incoming.style.transition = ''; incoming.style.opacity = ''; }
     mark.innerHTML = 'dz';
     mark.classList.remove('back');
@@ -523,7 +521,7 @@ function toggleAbout(){
 
 // The prompt a person hands their agent so it can finish the job itself.
 function setupPrompt(s){
-  const url = s.url || ('http://127.0.0.1:' + (s.port || 3060) + '/mcp');
+  const url = s.url || ('http://127.0.0.1:' + savedPort(s) + '/mcp');
   return '<dz>This is the setup prompt copied from dz, a computer use tool with MCP available at ' + url
     + '. Help the user set it up the way they want. You can ask questions if available and if additional'
     + " context isn't given, like what their harness of choice is (this harness, others, their own loop?)"
@@ -544,45 +542,26 @@ function renderAgents(s){
   // One entry per lease, not per app: two agents can hold two windows of the
   // same app, and each is its own thing to stop.
   for (const lease of leases) {
-    const row = el('div','row');
     const glyph = el('div','glyph');
-    if (lease.icon) {
-      const img = el('img'); img.src = 'data:image/png;base64,' + lease.icon;
-      img.style.width = '28px'; img.style.height = '28px'; img.style.borderRadius = '7px';
-      glyph.append(img);
-    } else {
-      glyph.textContent = lease.app ? lease.app.charAt(0).toUpperCase() : '?';
-    }
-    const copy = el('div','copy');
-    const title = el('div','title');
-    title.append(el('span','app', lease.app || 'App'));
-    title.append(el('span','bullet','•'));
-    title.append(copyable(lease.token || '', 'token'));
-    copy.append(title);
-    // An app lease covers whatever the app opens; a window lease names the one
-    // window, which is the only case where a title is true.
-    if (lease.scope === 'window' && lease.windowTitle) {
-      copy.append(el('div','sub', lease.windowTitle));
-    }
+    if (lease.icon) glyph.append(iconImg(lease.icon));
+    else glyph.textContent = lease.app ? lease.app.charAt(0).toUpperCase() : '?';
     const actions = el('div','row-actions');
     const target = lease.scope === 'window' ? {pid: lease.pid, wid: lease.wid} : {pid: lease.pid};
     actions.append(button('Stop','small',()=>postJSON('/api/free', target).then(refresh)));
-    row.append(glyph, copy, actions);
-    P.append(row);
+    // An app lease covers whatever the app opens; a window lease names the one
+    // window, which is the only case where a title is true.
+    P.append(listRow(glyph, [el('span','app', lease.app || 'App'), el('span','bullet','•'), copyable(lease.token || '', 'token')],
+      lease.scope === 'window' ? lease.windowTitle : '', actions));
   }
   const fg = s.foreground || {mode:'idle'};
   if (fg.mode === 'pending') {
-    const box = el('div','card');
-    box.append(el('div','sub',(fg.agent||'An agent')+' wants full control of this Mac.'));
     const actions = el('div','perm-actions');
     actions.append(button('Deny','small',()=>postJSON('/api/foreground',{action:'deny',requestId:fg.requestId}).then(refresh)),
                    button('End Background & Allow','small primary',()=>postJSON('/api/foreground',{action:'approve',requestId:fg.requestId}).then(refresh)));
-    box.append(actions); P.append(box);
+    P.append(asCard(el('div','note',(fg.agent||'An agent')+' wants full control of this Mac.'), actions));
   } else if (fg.mode === 'active') {
-    const box = el('div','card');
-    box.append(el('div','sub',(fg.agent||'An agent')+' is controlling this Mac.'));
-    box.append(button('Stop','small destructive',()=>postJSON('/api/foreground',{action:'stop'}).then(refresh)));
-    P.append(box);
+    P.append(asCard(el('div','note',(fg.agent||'An agent')+' is controlling this Mac.'),
+                    button('Stop','small destructive',()=>postJSON('/api/foreground',{action:'stop'}).then(refresh))));
   }
 }
 
@@ -610,10 +589,8 @@ function hostEditor(host){
     return a !== (host.alias || '').trim() || d !== (host.address || '').trim();
   };
   const refreshCommit = () => { commit.disabled = !usable(); };
-  alias.addEventListener('input', refreshCommit);
-  address.addEventListener('input', refreshCommit);
-  buttons.append(cancel, commit);
-  box.append(inputs, buttons);
+  alias.addEventListener('input', refreshCommit); address.addEventListener('input', refreshCommit);
+  buttons.append(cancel, commit); box.append(inputs, buttons);
   refreshCommit();
   return box;
 }
@@ -628,41 +605,31 @@ function renderRemote(s){
 
   // One row, always the same three slots. Whichever mode is active turns the
   // button that started it into the way out of it.
+  // One row, always the same three slots. Whichever mode is active turns the
+  // button that started it into the way out of it.
   const row = el('div','actions-row');
+  const post = (path, body) => async ev => { ev.target.disabled = true; await postJSON(path, body); await refresh(true); };
+  const stopSession = () => postJSON('/api/session',{action:'stop'}).then(()=>refresh(true));
   // Picking a display is a mode of its own: the list is a question, and the
   // button that asked it is the way to withdraw it.
   const choosing = shareDisplays.length > 0;
-
   const thisMac = choosing
     ? button('Cancel','secondary', () => { shareDisplays = []; render(state); })
     : hosting
-      ? button('Stop Sharing','destructive', () => postJSON('/api/session',{action:'stop'}).then(()=>refresh(true)))
+      ? button('Stop Sharing','destructive', stopSession)
       : button('This Mac','primary', async (ev) => {
           ev.target.disabled = true;
           const r = await postJSON('/api/session',{action:'host'});
           ev.target.disabled = false;
-          if (r.ok) {
-            const body = await r.json();
-            if (body.needsDisplaySelection) { shareDisplays = body.displays || []; render(state); }
-            else await refresh(true);
-          }
+          if (!r.ok) return;
+          const body = await r.json();
+          if (body.needsDisplaySelection) { shareDisplays = body.displays || []; render(state); }
+          else await refresh(true);
         });
-
-  const computer = sharing
-    ? button('Stop MCP','destructive', async (ev) => {
-        ev.target.disabled = true;
-        await postJSON('/api/remote',{expose:false});
-        await refresh(true);
-      })
-    : button('Computer','secondary', async (ev) => {
-        ev.target.disabled = true;
-        await postJSON('/api/remote',{expose:true});
-        await refresh(true);
-      });
-
-  const addHost = remoting
-    ? button('Stop Remote','destructive', () => postJSON('/api/session',{action:'stop'}).then(()=>refresh(true)))
-    : button('Add Host','secondary', () => { editor = {host:null}; render(state); });
+  const computer = sharing ? button('Stop MCP','destructive', post('/api/remote',{expose:false}))
+                           : button('Computer','secondary', post('/api/remote',{expose:true}));
+  const addHost = remoting ? button('Stop Remote','destructive', stopSession)
+                           : button('Add Host','secondary', () => { editor = {host:null}; render(state); });
 
   // Hosting and remoting are exclusive; serving MCP is not a session at all and
   // runs alongside either. A foreground grant takes the pointer, so the session
@@ -675,17 +642,15 @@ function renderRemote(s){
   P.append(row);
 
   if (sharing) {
-    const card = el('div','card');
     const line = el('div','mcp-line');
     const pair = (name, value) => {
       line.append(el('span','name', name));
       line.append(copyable(value, 'value'));
     };
-    pair('Address', (remote.address || 'no tailnet address') + ':' + (s.port || 3060) + '/mcp');
-    line.append(el('span','sep','\u2022'));
+    pair('Address', (remote.address || 'no tailnet address') + ':' + savedPort(s) + '/mcp');
+    line.append(separator());
     pair('Token', remote.token || '');
-    card.append(line);
-    P.append(card);
+    P.append(asCard(line));
   }
 
   // The saved list is only relevant when nothing is running: while a session is
@@ -694,28 +659,21 @@ function renderRemote(s){
     const list = s.hosts || [];
     for (const h of list) {
       if (editor && editor.host && editor.host.id === h.id) { P.append(hostEditor(h)); continue; }
-      const item = el('div','row');
-      const glyph = el('div','glyph','\u2318');
-      const copy = el('div','copy');
-      copy.append(el('div','title', h.alias));
-      copy.append(el('div','sub', h.address));
       const actions = el('div','row-actions');
       if (deleting === h.id) {
         // The row asks for the confirmation itself. A destructive action does
         // not get to look like the others until it is the only one left.
-        item.classList.add('confirming');
         actions.append(button('Cancel','small',()=>{ deleting = null; render(state); }),
                        button('Delete','small destructive',async()=>{
                          await postJSON('/api/hosts',{action:'delete',id:h.id});
                          deleting = null; await refresh(true);
                        }));
       } else {
-        actions.append(button('\u22ef','icon',()=>{ editor = {host: JSON.parse(JSON.stringify(h))}; render(state); }),
-                       button('\u00d7','icon',()=>{ deleting = h.id; render(state); }),
+        actions.append(button('⋯','icon',()=>{ editor = {host: JSON.parse(JSON.stringify(h))}; render(state); }),
+                       button('×','icon',()=>{ deleting = h.id; render(state); }),
                        button('Connect','small',()=>postJSON('/api/session',{action:'client',hostId:h.id}).then(()=>refresh(true))));
       }
-      item.append(glyph, copy, actions);
-      P.append(item);
+      P.append(listRow(el('div','glyph','⌘'), [el('span','name', h.alias)], h.address, actions, deleting === h.id ? 'row confirming' : 'row'));
     }
     if (editor && !editor.host) P.append(hostEditor(null));
   }
@@ -741,59 +699,74 @@ function renderRemote(s){
   }
 
   if (hosting || remoting) {
-    const stats = hosting
-      ? [['Bitrate', (sess.mbps||0).toFixed(1) + ' Mbps'],
-         ['Encode rate', Math.round(sess.fps||0) + ' fps'],
-         ['Dropped', (sess.skippedIdentical||0) + ' same, ' + (sess.skippedBusy||0) + ' busy, ' + (sess.skippedCadence||0) + ' cadence'],
-         ['Sent', ((sess.bytes||0)/1048576).toFixed(1) + ' MB']]
-      : [['Bitrate', (sess.mbps||0).toFixed(1) + ' Mbps'],
-         ['Received', Math.round(sess.receivedFps||0) + ' fps'],
-         ['Packet loss', lossPercent(sess)],
-         ['Video resets', String(sess.videoResets||0)]];
     if (!hosting) {
-      const card = el('div','card live');
-      const identity = el('div','copy');
-      identity.append(el('div','title', sess.profileName || 'Connected'));
+      const card = el('div','card live'), identity = el('div','copy'), name = el('div','title');
+      name.append(el('span','name', sess.profileName || 'Connected'));
+      identity.append(name);
       const machine = sess.hostState && sess.hostState.hostName ? sess.hostState.hostName : '';
       if (machine) identity.append(el('div','sub', machine));
-      card.append(identity);
-      P.append(card);
+      card.append(identity); P.append(card);
     }
-    for (const [k,v] of stats) {
-      const line = el('div','stat');
-      const value = el('div','v', v);
-      value.id = 'stat-' + k.toLowerCase().replace(/[^a-z]/g,'');
-      line.append(el('div','k', k), value);
-      P.append(line);
+    for (const [k,v] of statRows(sess)) {
+      const line = el('div','stat'), value = el('div','v', v);
+      value.id = statId(k);
+      line.append(el('div','k', k), value); P.append(line);
     }
-    if (sess.error) P.append(el('div','hint', sess.error));
+    if (sess.error) P.append(el('div','hint error', sess.error));
   }
 }
 
 function lossPercent(sess){
   const sent = sess.sent || 0, received = sess.received || 0;
-  if (!sent) return '\u2014';
+  if (!sent) return '—';
   const loss = Math.max(0, (sent - received) / sent) * 100;
   return loss.toFixed(loss < 1 ? 2 : 1) + '%';
 }
+// One formatter per number, shared by the row that paints it and the tick that updates it.
+const mbpsText = n => (n || 0).toFixed(1) + ' Mbps', fpsText = n => Math.round(n || 0) + ' fps',
+      mbText = n => ((n || 0) / 1048576).toFixed(1) + ' MB';
+const dropsText = s => (s.skippedIdentical||0) + ' same, ' + (s.skippedBusy||0) + ' busy, ' + (s.skippedCadence||0) + ' cadence';
+function statRows(sess){
+  if (sess.role === 'host') return [['Bitrate', mbpsText(sess.mbps)], ['Encode rate', fpsText(sess.fps)],
+    ['Dropped', dropsText(sess)], ['Sent', mbText(sess.bytes)]];
+  if (sess.role === 'client') return [['Bitrate', mbpsText(sess.mbps)], ['Received', fpsText(sess.receivedFps)],
+    ['Packet loss', lossPercent(sess)], ['Video resets', String(sess.videoResets||0)]];
+  return [];
+}
+const statId = k => 'stat-' + k.toLowerCase().replace(/[^a-z]/g,'');
 
-function slider(label, min, max, step, key, value, maxTyped, onChange){
-  const shown = draft.settings[key] !== undefined ? draft.settings[key] : value;
-  const row = el('div','field');
-  const range = el('input'); range.type='range'; range.min=String(min); range.max=String(max); range.step=String(step); range.value=String(shown);
-  const number = el('input'); number.type='number'; number.min=String(min); number.max=String(maxTyped); number.step=String(step); number.value=String(shown);
-  number.className = 'value';
-  range.addEventListener('input', ()=>{ number.value = range.value; draft.settings[key] = Number(range.value); onChange(Number(range.value)); });
-  number.addEventListener('input', ()=>{
-    const v = Number(number.value);
-    if (!Number.isFinite(v)) return;
+// One control for every range: label, slider, value - a number input where it can be
+// typed, a painted div where it cannot. Every row reads the draft first.
+function rangeRow(o){
+  const key = o.key, paint = o.format || String;
+  const shown = draft.settings[key] !== undefined ? draft.settings[key] : o.value;
+  const range = el('input'); range.type='range';
+  range.min=String(o.min); range.max=String(o.max); range.step=String(o.step); range.value=String(shown);
+  let field;
+  if (o.typed === undefined) {
+    field = el('div','value', paint(shown));
+  } else {
+    field = el('input'); field.type='number'; field.className='value';
+    field.min=String(o.min); field.max=String(o.typed); field.step=String(o.step); field.value=String(shown);
+    field.addEventListener('input', ()=>{
+      const v = Number(field.value);
+      if (!Number.isFinite(v)) return;
+      draft.settings[key] = v;
+      // Typed outside the slider's range, the range moves to the value: clamping
+      // what someone typed would throw their number away without saying so.
+      range.min = field.min = String(Math.min(o.min, v));
+      range.max = String(Math.max(o.max, v));
+      field.max = String(Math.max(o.typed, v));
+      range.value = String(v);
+    });
+  }
+  range.addEventListener('input', ()=>{
+    const v = Number(range.value);
     draft.settings[key] = v;
-    range.value = String(Math.max(min, Math.min(max, v)));
-    onChange(v);
+    if (o.typed === undefined) field.textContent = paint(v); else field.value = String(v);
   });
-  range.dataset.key = key;
-  number.dataset.key = key;
-  row.append(el('div','label', label), range, number);
+  const row = el('div','field');
+  row.append(el('div','label', o.label), range, field);
   return row;
 }
 
@@ -815,38 +788,19 @@ function renderSettings(s){
     ? draft.settings.resolutionScale
     : Math.round(savedScale / 5) * 5;
 
-  if (client && display) {
-    const row = el('div','field');
-    const range = el('input'); range.type='range'; range.min='25'; range.max='100'; range.step='5'; range.value=String(scaleNow);
-    const value = el('div','value', Math.round(nativeWidth*scaleNow/100/2)*2 + ' × ' + Math.round(nativeHeight*scaleNow/100/2)*2);
-    range.addEventListener('input', ()=>{
-      const n = Number(range.value);
-      draft.settings.resolutionScale = n;
-      value.textContent = Math.round(nativeWidth*n/100/2)*2 + ' × ' + Math.round(nativeHeight*n/100/2)*2;
-    });
-    row.append(el('div','label','Resolution'), range, value);
-    P.append(row);
-  }
+  const atScale = n => Math.round(nativeWidth*n/100/2)*2 + ' × ' + Math.round(nativeHeight*n/100/2)*2;
+  if (client && display) P.append(rangeRow({label:'Resolution', min:25, max:100, step:5,
+    key:'resolutionScale', value:scaleNow, format:atScale}));
 
   let bitrate = 0, fps = 0, audio = 0;
   if (client) {
     bitrate = Math.round((stream.bitrate || 8000000) / 100000) / 10;
-    P.append(slider('Bitrate', 0.5, 10, 0.5, 'bitrate', bitrate, 200, ()=>{}));
     fps = stream.frameRate || 60;
-    P.append(slider('Frame rate', 5, 60, 1, 'frameRate', fps, 240, ()=>{}));
-    const audioRow = el('div','field');
     audio = stream.audioKbps === 0 ? 0 : (stream.audioKbps || 96);
-    const arange = el('input'); arange.type='range'; arange.min='0'; arange.max='448'; arange.step='16';
-    arange.value=String(audio);
-    const avalue = el('div','value', audio === 0 ? 'off' : (audio + ' kbps'));
-    arange.addEventListener('input', ()=>{
-      const n = Number(arange.value);
-      audio = n;
-      avalue.textContent = n === 0 ? 'off' : (n + ' kbps');
-      draft.settings.audioKbps = n;
-    });
-    audioRow.append(el('div','label','Audio rate'), arange, avalue);
-    P.append(audioRow);
+    P.append(rangeRow({label:'Bitrate', min:0.5, max:10, step:0.5, key:'bitrate', value:bitrate, typed:200}),
+             rangeRow({label:'Frame rate', min:5, max:60, step:1, key:'frameRate', value:fps, typed:240}),
+             rangeRow({label:'Audio rate', min:0, max:448, step:16, key:'audioKbps', value:audio,
+                       format:n => n === 0 ? 'off' : n + ' kbps'}));
     const loss = lossPercent(sess);
     const fec = el('div','field');
     const fvalue = el('div','value', 'auto · ' + Math.round((sess.effectiveFec || stream.fecOverhead || 0.05)*100) + '%');
@@ -859,14 +813,16 @@ function renderSettings(s){
     P.append(fec);
   }
 
-  // The port is part of the same panel, so it is part of the same Apply.
+  // The port is part of the same Apply. What Apply did is state: the refresh after it rebuilds this button.
   const portRow = el('div','field');
   const port = el('input'); port.type='number'; port.min='1024'; port.max='65535';
-  port.value = String(draft.settings.port !== undefined ? draft.settings.port : (s.port || 3060));
+  port.value = String(draft.settings.port !== undefined ? draft.settings.port : savedPort(s));
   port.addEventListener('input', ()=>{ draft.settings.port = Number(port.value); });
-  const apply = button('Apply','small primary', async () => { await applySettings(); });
-  portRow.append(el('div','label','MCP port'), port, apply);
-  P.append(portRow);
+  const apply = button(applyNotice ? applyNotice.text : 'Apply',
+    'small' + (applyNotice ? (applyNotice.ok ? '' : ' destructive') : ' primary'), () => applySettings());
+  apply.id = 'apply-settings'; apply.disabled = !!applyNotice;
+  portRow.append(el('div','label','MCP port'), port, apply); P.append(portRow);
+  if (applyError) P.append(el('div','hint error', applyError));
 
   async function applySettings(){
     if (apply.disabled) return;
@@ -874,7 +830,7 @@ function renderSettings(s){
     apply.classList.remove('primary');
     apply.textContent = 'Applying';
     const scale = draft.settings.resolutionScale !== undefined ? draft.settings.resolutionScale : scaleNow;
-    const wantedPort = Number(draft.settings.port !== undefined ? draft.settings.port : (s.port || 3060));
+    const wantedPort = Number(draft.settings.port !== undefined ? draft.settings.port : savedPort(s));
     let ok = true;
 
     if (client) {
@@ -906,19 +862,25 @@ function renderSettings(s){
       }
     }
 
-    if (ok && wantedPort !== (s.port || 3060)) {
+    if (ok && wantedPort !== savedPort(s)) {
       const moved = await postJSON('/api/port',{port:wantedPort});
       if (!moved.ok) ok = false;
       else { location.replace('http://127.0.0.1:' + wantedPort + '/'); return; }
     }
 
-    apply.textContent = ok ? 'Applied' : 'Failed';
+    // The outcome has to outlive the repaint: refresh() rebuilds this button, so a label
+    // written on this node is thrown away, and the timer has to find the node on screen.
+    applyNotice = {ok, text: ok ? 'Applied' : 'Failed'};
+    applyError = ok ? '' : 'The settings were not applied.';
     draft.settings = {};
     await refresh(true);
+    render(state);   // a failure changes nothing, so nothing above repainted
     setTimeout(() => {
-      apply.textContent = 'Apply';
-      apply.classList.add('primary');
-      apply.disabled = false;
+      applyNotice = null;
+      const btn = $('apply-settings');
+      if (!btn) return;
+      btn.textContent = 'Apply'; btn.classList.remove('destructive');
+      btn.classList.add('primary'); btn.disabled = false;
     }, ok ? 900 : 1200);
   }
 
@@ -927,22 +889,11 @@ function renderSettings(s){
 
 function updateStats(s){
   const sess = s.session || {role:'idle'};
-  if (sess.role === 'idle') return;
-  const put = (id, text) => { const n = document.getElementById(id); if (n) n.textContent = text; };
-  put('stat-bitrate', (sess.mbps || 0).toFixed(1) + ' Mbps');
-  put('stat-packetloss', lossPercent(sess));
-  put('stat-encoderate', Math.round(sess.fps || 0) + ' fps');
-  put('stat-videoresets', String(sess.videoResets||0));
-  // These two are painted when the panel is built, and the panel is no longer
-  // rebuilt every second on a counter that moves: the rows that count
-  // something have to be refreshed here with the rest, or they freeze at
-  // whatever the moment they were built said.
-  if (sess.role === 'host') {
-    put('stat-sent', ((sess.bytes || 0) / 1048576).toFixed(1) + ' MB');
-    put('stat-dropped', (sess.skippedIdentical||0) + ' same, ' + (sess.skippedBusy||0) + ' busy, ' + (sess.skippedCadence||0) + ' cadence');
-  }
-  if (sess.role === 'client') {
-    put('stat-received', Math.round(sess.receivedFps||0) + ' fps');
+  // The panel is not rebuilt for a counter that moves, so the rows that count
+  // something are re-read here - otherwise they freeze at the instant they were built.
+  for (const [k, v] of statRows(sess)) {
+    const n = document.getElementById(statId(k));
+    if (n) n.textContent = v;
   }
 }
 
@@ -950,9 +901,9 @@ function signature(s){
   return JSON.stringify({
     ax:s.ax, scr:s.scr, port:s.port, tab,
     hosts:(s.hosts||[]).map(h=>[h.id,h.alias,h.address]),
-    displays:(s.displays||[]).map(d=>[d.id,d.width,d.height]),
+    displays:(s.displays||[]).map(d=>[d.id,d.width,d.height,d.name,d.scale]),
     remote:s.remote?[s.remote.expose, s.remote.address]:null,
-    session:s.session?{role:s.session.role,hostId:s.session.hostId,
+    session:s.session?{role:s.session.role,hostId:s.session.hostId,profileName:s.session.profileName,
                        settings:s.session.settings,configured:s.session.configured,
                        hostState:s.session.hostState,error:s.session.error}:null,
     // The rows, cards and tabs are painted from the leases, so a repaint is keyed
@@ -960,7 +911,7 @@ function signature(s){
     // on lastActivity alone, rebuilding every row under the pointer while a real
     // change of leases could go unpainted.
     sessions:(s.sessions||[]).map(x=>[x.id,x.pid,x.wid,x.scope,x.token,x.agent]),
-    fg:s.foreground?[s.foreground.mode,s.foreground.requestId,s.foreground.observation]:null
+    fg:s.foreground?[s.foreground.mode,s.foreground.requestId,s.foreground.observation,s.foreground.agent]:null
   });
 }
 function render(s){
@@ -982,15 +933,11 @@ function render(s){
   // Without permissions there is nothing any tab could show, so the tabs are
   // greyed and no tab content is built: the panel is the permission card.
   const permsOk = !!(s.ax && s.scr);
-  for (const button of document.querySelectorAll('.tabs button')) button.disabled = !permsOk;
-  if (!permsOk) {
-    for (const name of ['agents','remote','settings']) $('panel-' + name).hidden = true;
-    requestAnimationFrame(postHeight);
-    return;
-  }
-  if (tab === 'agents') renderAgents(s);
-  if (tab === 'remote') renderRemote(s);
-  if (tab === 'settings') renderSettings(s);
+  for (const b of document.querySelectorAll('.tabs button')) b.disabled = !permsOk;
+  // Laid out on every paint: while permissions are missing the card is the panel.
+  showPanel(permsOk ? tab : 'perms');
+  if (!permsOk) { requestAnimationFrame(postHeight); return; }
+  ({agents:renderAgents, remote:renderRemote, settings:renderSettings})[tab](s);
   requestAnimationFrame(postHeight);
 }
 async function refresh(force){

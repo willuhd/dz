@@ -10,22 +10,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.setActivationPolicy(.accessory)
         // load menubar icon: MenuIcon.png is the template (Finder icon is the
         // Icon Composer AppIcon.icon, separate). Fall back to an arrow if missing.
-        var img: NSImage?
-        if let path = Bundle.main.path(forResource: "MenuIcon", ofType: "png") {
-            img = NSImage(contentsOfFile: path)
-        }
-        if let img = img {
+        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        if let path = Bundle.main.path(forResource: "MenuIcon", ofType: "png"),
+           let img = NSImage(contentsOfFile: path) {
             let sized = NSImage(size: NSSize(width: 18, height: 18))
             sized.lockFocus()
             NSGraphicsContext.current?.imageInterpolation = .high
             img.draw(in: NSRect(x: 0, y: 0, width: 18, height: 18))
             sized.unlockFocus()
             sized.isTemplate = true
-            statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
             statusItem.button?.image = sized
-            statusItem.button?.image?.isTemplate = true
         } else {
-            statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
             statusItem.button?.title = "➤"
         }
         statusItem.button?.target = self
@@ -38,20 +33,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         popover.contentViewController = popVC
         popover.behavior = .transient
         popover.animates = true
-        // Sized from what the controller already knows, not from a constant: the
-        // controller only reports a height when it changes, so a constant here is
-        // what the window shows whenever the first report matches the last.
+        // Build the web view now; every show takes its height from the
+        // controller, which keeps it across appearances.
         _ = popVC.view
-        popover.contentSize = popVC.preferredContentSize
         // The controller animates; the popover is told each frame's height so
         // it follows the same curve rather than imposing one of its own.
         popVC.onHeight = { [weak self] h in
-            self?.popover.contentSize = NSSize(width: 380, height: h)
+            self?.popover.contentSize = NSSize(width: PopoverVC.panelWidth, height: h)
         }
 
         // Permissions are prompted from the popover's grant button, never on launch.
         let refreshUI = { [weak self] in
-            DispatchQueue.main.async { self?.popVC.updateTable() }
+            DispatchQueue.main.async { self?.popVC.refresh(force: false) }
         }
         MCPServer.shared.onStateChange = refreshUI
         ForegroundCoordinator.shared.onChange = refreshUI
@@ -61,11 +54,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didTerminateApplicationNotification,
             object: nil, queue: .main
-        ) { [weak self] _ in self?.popVC.updateTable() }
+        ) { [weak self] _ in self?.popVC.refresh(force: false) }
         MCPServer.bindAll = MCPServer.expose
         MCPServer.shared.start(port: MCPServer.shared.port)
         SessionController.shared.updateShare()
-        DispatchQueue.main.async { [weak self] in _ = self?.popVC?.view }
         clog("launched, MCP on 127.0.0.1:\(MCPServer.shared.port)")
     }
     /// A menubar app has no menu bar, but key equivalents still route through
@@ -159,7 +151,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard let btn = statusItem.button else { return }
         if popover.isShown { popover.close() }
         else {
-            popVC.refresh()
+            popVC.refresh(force: true)
             // A height reported while the popover was closed applies here.
             popover.contentSize = popVC.preferredContentSize
             popover.show(relativeTo: btn.bounds, of: btn, preferredEdge: .minY)
