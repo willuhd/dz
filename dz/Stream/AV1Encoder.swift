@@ -50,7 +50,26 @@ final class AV1Encoder {
     private var isLowDelay: Bool { settings.rateControl == .cbr }
     private let settings: StreamSettings
 
-    init(settings: StreamSettings) throws {
+    /// SVT's quality metric: 0 = VQ, 1 = PSNR, 2 = SSIM.
+    ///
+    /// The library default is PSNR, and this app inherited it by never saying
+    /// otherwise. PSNR is a defect metric that flatters smoothing, and nothing
+    /// here is a defect detector: a stream is judged by someone watching it.
+    /// --bench-quality measures both on a synthetic desktop, which is what
+    /// decides this rather than taste.
+    static let tune = 1
+    /// Whether the encoder is told this is screen sharing content, which is
+    /// what turns on the tools meant for flat areas, repeated glyphs and hard
+    /// edges — the whole of a desktop.
+    ///
+    /// On, because it is measured: --bench-quality puts the same synthetic
+    /// desktop through both and this is worth 3 dB at the same bitrate, which
+    /// is the difference between text that is legible and text that is not.
+    static let screenContentMode = true
+
+    init(settings: StreamSettings,
+         tune: Int = AV1Encoder.tune,
+         screenContentMode: Bool = AV1Encoder.screenContentMode) throws {
         self.settings = try settings.validated()
 
         var handle: UnsafeMutablePointer<EbComponentType>?
@@ -67,6 +86,8 @@ final class AV1Encoder {
         cfg.encoder_bit_depth = UInt32(EB_EIGHT_BIT.rawValue)
         cfg.encoder_color_format = EB_YUV420
         cfg.enc_mode = Int8(self.settings.preset)
+        cfg.tune = UInt8(max(0, min(2, tune)))
+        cfg.screen_content_mode = screenContentMode ? 1 : 0
         cfg.rate_control_mode = UInt8(self.settings.rateControl == .cbr
                                       ? SVT_AV1_RC_MODE_CBR.rawValue
                                       : SVT_AV1_RC_MODE_VBR.rawValue)

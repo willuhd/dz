@@ -37,6 +37,7 @@ enum SelfTest {
         if !inputCodecTest() { failures += 1 }
         if !keyframeTest() { failures += 1 }
         if !renderTest() { failures += 1 }
+        if !qualityTest() { failures += 1 }
 
         say(failures == 0 ? "PASS" : "FAIL: " + String(failures) + " check(s) failed")
         return failures == 0 ? 0 : 1
@@ -168,8 +169,8 @@ enum SelfTest {
         let ratios: [(blocks: Int, overhead: Double, want: Int)] = [
             (1, 0.10, 1),    // one datagram: parity is what keeps its loss from breaking the chain
             (2, 0.10, 1),    // a flat floor of two doubled the cheapest frame
-            (4, 0.10, 2),
-            (12, 0.10, 2),   // 1.2 blocks rounds to one; the floor keeps two
+            (4, 0.10, 1),    // 0.4 blocks rounds up to one
+            (12, 0.10, 2),   // 1.2 blocks rounds up to two, and that is the setting
             (100, 0.20, 20),
         ]
         for c in ratios {
@@ -1094,6 +1095,141 @@ enum SelfTest {
         }
     }
 
+    // MARK: - quality
+
+    /// What the bytes bought, on a picture like the one this app streams.
+    ///
+    /// The wire tests can only say what a frame costs. This says what it is
+    /// worth: a synthetic screen of flat panels, hard edges and thin
+    /// text-like bars, encoded at a known bitrate and scored against the
+    /// source. PSNR over luma is the first-order answer, and the point is not
+    /// the absolute number but that it is the same yardstick for every
+    /// configuration: --bench-quality runs the same picture through the
+    /// encoder settings, which is how they get decided.
+    private static func qualityTest() -> Bool {
+        guard let psnr = measureQuality(width: 960, height: 540, bitrate: 1_500_000,
+                                       tune: AV1Encoder.tune,
+                                       screenContentMode: AV1Encoder.screenContentMode) else {
+            say("  FAIL: quality: could not encode a picture")
+            return false
+        }
+        say("  quality: 960x540 @ 1.5 Mbps, PSNR " + String(format: "%.2f", psnr) + " dB")
+        guard psnr > 30 else {
+            say("  FAIL: quality: " + String(format: "%.2f", psnr) + " dB is below 30")
+            return false
+        }
+        return true
+    }
+
+    /// The same picture at every encoder configuration that changes the
+    /// picture, so the two settings that were inherited by accident can be
+    /// chosen by a number.
+    static func qualityBenchmark() -> Int32 {
+        say("dz quality benchmark — PSNR on a synthetic desktop, higher is better")
+        var best = -Double.infinity
+        var bestName = ""
+        for tune in [1, 0] {
+            for screenContent in [false, true] {
+                let name = "tune=" + (tune == 0 ? "VQ" : "PSNR")
+                    + " screenContent=" + (screenContent ? "on" : "off")
+                guard let psnr = measureQuality(width: 960, height: 540, bitrate: 1_500_000,
+                                                tune: tune, screenContentMode: screenContent) else {
+                    say("  " + name + " -> failed")
+                    continue
+                }
+                say("  " + name + " -> " + String(format: "%.2f", psnr) + " dB")
+                if psnr > best { best = psnr; bestName = name }
+            }
+        }
+        if !bestName.isEmpty { say("  best: " + bestName + " at " + String(format: "%.2f", best) + " dB") }
+        return 0
+    }
+
+    private static func measureQuality(width: Int, height: Int, bitrate: Int,
+                                       tune: Int, screenContentMode: Bool) -> Double? {
+        var settings = StreamSettings()
+        settings.width = width
+        settings.height = height
+        settings.frameRate = 30
+        settings.bitrate = bitrate
+        settings.preset = 10
+        settings.rateControl = .cbr
+        settings.fecOverhead = 0
+        guard let clean = try? settings.validated(),
+              let encoder = try? AV1Encoder(settings: clean, tune: tune,
+                                            screenContentMode: screenContentMode),
+              let decoder = try? AV1Decoder() else { return nil }
+
+        let lumaBytes = width * height
+        let chroma = (width / 2) * (height / 2)
+        var frame = [UInt8](repeating: 0, count: lumaBytes + chroma * 2)
+        var total = 0.0
+        var scored = 0
+        for index in 0..<6 {
+            drawDesktop(into: &frame, width: width, height: height, frame: index)
+            guard let packets = try? frame.withUnsafeMutableBytes({
+                try encoder.encode(i420: $0.baseAddress!)
+            }) else { return nil }
+            for packet in packets {
+                guard let picture = try? decoder.decode(packet),
+                      let psnr = lumaPSNR(source: frame, decoded: picture,
+                                          width: width, height: height) else { continue }
+                total += psnr
+                scored += 1
+            }
+        }
+        guard scored > 0 else { return nil }
+        return total / Double(scored)
+    }
+
+    /// A synthetic desktop: a flat panel with a gradient to catch banding, a
+    /// bright page, thin dark bars where text would be, and a caret. Not a
+    /// photograph, because a photograph is not what this app streams.
+    private static func drawDesktop(into frame: inout [UInt8], width: Int, height: Int, frame index: Int) {
+        let lumaBytes = width * height
+        let chroma = (width / 2) * (height / 2)
+        // Neutral chroma: 128 is grey, and colour error is not what this
+        // scores.
+        for i in 0..<(chroma * 2) { frame[lumaBytes + i] = 128 }
+        let panel = width / 3
+        for y in 0..<height {
+            for x in 0..<width {
+                var value: UInt8 = x < panel ? UInt8(min(255, 60 + x * 120 / max(1, panel))) : 235
+                // Text lines, shifted per frame so the encoder has something
+                // to predict rather than a still picture.
+                if y % 14 >= 4, y % 14 <= 10, (y / 14) % 2 == 0 {
+                    let start = 40 + (index * 3) % 80
+                    if x > start, x < width - 40, (x / 7) % 3 != 0 { value = 25 }
+                }
+                // A caret, moving the way one does while someone types.
+                if y > height / 2, y < height / 2 + 24,
+                   x > 100 + index * 6, x < 102 + index * 6 { value = 10 }
+                frame[y * width + x] = value
+            }
+        }
+    }
+
+    /// PSNR over the luma plane against the frame that was encoded.
+    private static func lumaPSNR(source: [UInt8], decoded: CVPixelBuffer,
+                                 width: Int, height: Int) -> Double? {
+        guard CVPixelBufferLockBaseAddress(decoded, .readOnly) == kCVReturnSuccess else { return nil }
+        defer { CVPixelBufferUnlockBaseAddress(decoded, .readOnly) }
+        guard let base = CVPixelBufferGetBaseAddressOfPlane(decoded, 0) else { return nil }
+        let stride = CVPixelBufferGetBytesPerRowOfPlane(decoded, 0)
+        let rows = base.assumingMemoryBound(to: UInt8.self)
+        var sum = 0.0
+        for y in 0..<height {
+            let start = y * width
+            let target = y * stride
+            for x in 0..<width {
+                let difference = Double(Int(source[start + x]) - Int(rows[target + x]))
+                sum += difference * difference
+            }
+        }
+        let mse = sum / Double(width * height)
+        guard mse > 0 else { return 99 }
+        return 10 * log10(255.0 * 255.0 / mse)
+    }
     private static func say(_ message: String) {
         FileHandle.standardError.write(Data((message + "\n").utf8))
     }

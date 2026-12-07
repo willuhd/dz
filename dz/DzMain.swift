@@ -43,6 +43,9 @@ struct DzMain {
         if CommandLine.arguments.contains("--bench-encode") {
             exit(SelfTest.encodeBenchmark())
         }
+        if CommandLine.arguments.contains("--bench-quality") {
+            exit(SelfTest.qualityBenchmark())
+        }
         if CommandLine.arguments.contains("--render-check") {
             exit(SelfTest.renderWindowCheck())
         }
