@@ -149,15 +149,6 @@ final class PopoverVC: NSViewController, WKNavigationDelegate, WKScriptMessageHa
         // panel's top-left is no matter how tall either of them is.
         webView.translatesAutoresizingMaskIntoConstraints = true
         webView.autoresizingMask = [.width]
-        // While the window is shorter than the page, the web view must not
-        // scroll or rubber-band itself into view; that is the quick jitter
-        // during a height change.
-        if let scroll = webView.enclosingScrollView {
-            scroll.hasVerticalScroller = false
-            scroll.hasHorizontalScroller = false
-            scroll.verticalScrollElasticity = .none
-            scroll.horizontalScrollElasticity = .none
-        }
         fx.addSubview(webView)
         // The content view needs a defined height for layout, and the popover
         // sizes itself from preferredContentSize. Both are driven by the same

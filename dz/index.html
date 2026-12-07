@@ -933,8 +933,17 @@ function updateStats(s){
   put('stat-packetloss', lossPercent(sess));
   put('stat-encoderate', Math.round(sess.fps || 0) + ' fps');
   put('stat-videoresets', String(sess.videoResets||0));
-  put('stat-latency', Math.round(sess.latencyMs||0) + ' ms (peak ' + Math.round(sess.latencyPeakMs||0) + ')');
-  if (sess.role === 'host') put('stat-sent', ((sess.bytes || 0) / 1048576).toFixed(1) + ' MB');
+  // These two are painted when the panel is built, and the panel is no longer
+  // rebuilt every second on a counter that moves: the rows that count
+  // something have to be refreshed here with the rest, or they freeze at
+  // whatever the moment they were built said.
+  if (sess.role === 'host') {
+    put('stat-sent', ((sess.bytes || 0) / 1048576).toFixed(1) + ' MB');
+    put('stat-dropped', (sess.skippedIdentical||0) + ' same, ' + (sess.skippedBusy||0) + ' busy, ' + (sess.skippedCadence||0) + ' cadence');
+  }
+  if (sess.role === 'client') {
+    put('stat-received', Math.round(sess.receivedFps||0) + ' fps');
+  }
 }
 
 function signature(s){
@@ -946,7 +955,11 @@ function signature(s){
     session:s.session?{role:s.session.role,hostId:s.session.hostId,
                        settings:s.session.settings,configured:s.session.configured,
                        hostState:s.session.hostState,error:s.session.error}:null,
-    apps:(s.apps||[]).map(x=>[x.pid,x.lastActivity,x.token]),
+    // The rows, cards and tabs are painted from the leases, so a repaint is keyed
+    // on the leases. Keying on apps instead flipped the signature once a second
+    // on lastActivity alone, rebuilding every row under the pointer while a real
+    // change of leases could go unpainted.
+    sessions:(s.sessions||[]).map(x=>[x.id,x.pid,x.wid,x.scope,x.token,x.agent]),
     fg:s.foreground?[s.foreground.mode,s.foreground.requestId,s.foreground.observation]:null
   });
 }
@@ -984,22 +997,33 @@ async function refresh(force){
   if (document.hidden && !force) return;
   if (inFlight) { pendingRefresh = true; return; }
   inFlight = true;
+  // A state request that never answers would hold inFlight for good, and every
+  // later refresh would queue behind it: the panel would stop updating with no
+  // error and no way back. So the request gets a deadline, and inFlight is
+  // released whether an answer arrives or not.
+  const stop = new AbortController();
+  const deadline = setTimeout(() => stop.abort(), 4000);
   let s;
-  try { s = await (await fetch('/api/state', {cache:'no-store'})).json(); }
-  catch (err) { inFlight = false; if (pendingRefresh) { pendingRefresh = false; refresh(); } return; }
-  inFlight = false;
-  state = s;
-  const sig = signature(s);
-  if (sig !== lastSig) {
-    // Never rebuild a panel underneath someone who is typing or dragging, but
-    // do not record it as drawn either: the next refresh has to try again, or a
-    // pending approval card can stay invisible for ever.
-    if (!isTyping()) {
-      lastSig = sig;
-      render(s);
+  try { s = await (await fetch('/api/state', {cache:'no-store', signal:stop.signal})).json(); }
+  catch (err) {
+    // A poll that failed or ran out of time is not news: the page keeps showing
+    // what it last knew rather than blanking itself.
+  }
+  finally { clearTimeout(deadline); inFlight = false; }
+  if (s) {
+    state = s;
+    const sig = signature(s);
+    if (sig !== lastSig) {
+      // Never rebuild a panel underneath someone who is typing or dragging, but
+      // do not record it as drawn either: the next refresh has to try again, or a
+      // pending approval card can stay invisible for ever.
+      if (!isTyping()) {
+        lastSig = sig;
+        render(s);
+      }
+    } else {
+      updateStats(s);
     }
-  } else {
-    updateStats(s);
   }
   if (pendingRefresh) { pendingRefresh = false; refresh(); }
 }
