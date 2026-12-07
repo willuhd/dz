@@ -94,12 +94,30 @@ struct FEC {
     ///
     /// The ratio alone hides a cliff: at 5% a twenty-fragment frame gets one
     /// block, which repairs a single lost datagram and nothing more, so a
-    /// burst that used to be covered is suddenly fatal. Two blocks is the
-    /// floor that makes a small ratio mean anything.
+    /// burst that used to be covered is suddenly fatal. A floor is what makes
+    /// a small ratio mean anything.
+    ///
+    /// The floor is bounded by the frame, though. A flat two blocks is more
+    /// parity than data on a still-screen delta of two or three fragments, so
+    /// the cheapest frames in the stream carried 100-300% overhead and the
+    /// ratio the user set did not describe the stream at all. One parity block
+    /// per two data blocks keeps the burst tolerance where a burst is likely
+    /// and stops it doubling a frame that is a datagram wide.
+    ///
+    /// Rounded, not rounded up: twelve fragments at 10% is 1.2 blocks, and
+    /// rounding that up spent a second block — 8% of the frame — on protection
+    /// nobody asked for. Loss is what the adaptive overhead is there to answer.
+    ///
+    /// The floor is never zero, though. A frame that cannot lose one datagram
+    /// is a frame whose loss breaks the reference chain, and every frame after
+    /// it fails to decode until a keyframe arrives. That is hundreds of times
+    /// what the parity costs, so every frame gets at least one block, and a
+    /// frame big enough for a burst to be plausible gets two.
     static func parityCount(for dataBlocks: Int, overhead: Double) -> Int {
         guard dataBlocks > 0, overhead > 0 else { return 0 }
-        let scaled = Int((Double(dataBlocks) * overhead).rounded(.up))
-        return min(255, max(0, max(2, scaled)))
+        let scaled = Int((Double(dataBlocks) * overhead).rounded())
+        let floor = min(2, max(1, dataBlocks / 2))
+        return min(255, max(floor, scaled))
     }
 
     static func pad(_ block: Data, to length: Int) -> [UInt8] {

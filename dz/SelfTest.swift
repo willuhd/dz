@@ -25,6 +25,7 @@ enum SelfTest {
         say("dz self test")
 
         if !pipelineTest() { failures += 1 }
+        if !fragmentationTest() { failures += 1 }
         if !colourTest() { failures += 1 }
         if !controlTest() { failures += 1 }
         if !configurationTest() { failures += 1 }
@@ -148,6 +149,89 @@ enum SelfTest {
         return out
     }
 
+    // MARK: - wire format
+
+    /// What a frame costs on the wire, and that what arrives is exactly what
+    /// was sent.
+    ///
+    /// This is the measurement the protocol work is judged on. A frame is
+    /// fragmented and the bytes handed to the socket are counted, not
+    /// predicted, so padding, headers and parity show up as numbers instead of
+    /// as an opinion. The tail case is the one that used to transmit its own
+    /// zeros.
+    private static func fragmentationTest() -> Bool {
+        let mtu = VideoPacket.defaultMTU
+        let room = mtu - VideoPacket.headerSize
+        var ok = true
+
+        // The ratio, as the user sets it, against what it actually buys.
+        let ratios: [(blocks: Int, overhead: Double, want: Int)] = [
+            (1, 0.10, 1),    // one datagram: parity is what keeps its loss from breaking the chain
+            (2, 0.10, 1),    // a flat floor of two doubled the cheapest frame
+            (4, 0.10, 2),
+            (12, 0.10, 2),   // 1.2 blocks rounds to one; the floor keeps two
+            (100, 0.20, 20),
+        ]
+        for c in ratios {
+            let got = FEC.parityCount(for: c.blocks, overhead: c.overhead)
+            if got != c.want {
+                say("  FAIL: parity for \(c.blocks) blocks at \(c.overhead) was \(got), not \(c.want)")
+                ok = false
+            }
+        }
+
+        func payload(_ size: Int) -> Data {
+            var out = Data(capacity: size)
+            for i in 0..<size { out.append(UInt8(truncatingIfNeeded: i &* 31 &+ 7)) }
+            return out
+        }
+
+        func measure(_ size: Int) -> Int {
+            let source = payload(size)
+            let parts = VideoFragmenter.fragments(for: source, frameIndex: 0, timestampMicros: 0,
+                                                  keyframe: true, mtu: mtu, parityOverhead: 0.10)
+            let data = parts.filter { !$0.isParity }
+            let parity = parts.count - data.count
+            let wire = parts.reduce(0) { $0 + VideoPacket.headerSize + $1.payload.count }
+            let expectedFragments = max(1, (size + room - 1) / room)
+            if data.count != expectedFragments {
+                say("  FAIL: \(size) bytes made \(data.count) fragments, not \(expectedFragments)")
+                ok = false
+            }
+            // Every data fragment but the last is a full block; the last is
+            // exactly what was left over, with its padding left unsent.
+            if let last = data.last, last.payload.count != size - (data.count - 1) * room {
+                say("  FAIL: \(size) bytes: last fragment carried \(last.payload.count) bytes")
+                ok = false
+            }
+            let expectedWire = data.reduce(0) { $0 + VideoPacket.headerSize + $1.payload.count }
+                + parity * (VideoPacket.headerSize + room)
+            if wire != expectedWire {
+                say("  FAIL: \(size) bytes: wire was \(wire), not \(expectedWire)")
+                ok = false
+            }
+            // And it has to come back out byte for byte.
+            let assembler = FrameAssembler(maxAgeSeconds: 2)
+            var assembled: Data?
+            for part in parts { if let whole = assembler.ingest(part) { assembled = whole } }
+            if assembled != source {
+                say("  FAIL: \(size) bytes did not reassemble")
+                ok = false
+            }
+            return wire
+        }
+
+        for size in [1, 1_175, 1_176, 1_177, 5_000, 13_333, 40_000] { _ = measure(size) }
+
+        // The overhead a session actually pays, per frame size.
+        var table: [String] = []
+        for size in [1_200, 3_000, 13_333, 40_000, 120_000] {
+            let wire = measure(size)
+            table.append("\(size) B -> \(wire) B (+\(String(format: "%.1f", (Double(wire) / Double(size) - 1) * 100))%)")
+        }
+        say("  wire: " + table.joined(separator: ", "))
+        return ok
+    }
     // MARK: - large frames
 
     /// The small-frame path fits a picture in one fragment, so it never
