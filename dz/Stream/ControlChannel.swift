@@ -184,6 +184,16 @@ final class ControlChannel {
         writeQueue.async { [weak self] in self?.write(framed) }
         return true
     }
+    /// Sends one audio frame in the packed form, which is where the base64 and
+    /// the per-frame JSON went.
+    @discardableResult
+    func sendPacked(audio packet: Data) -> Bool {
+        let framed = ControlFraming.encode(audio: packet)
+        writeQueue.async { [weak self] in self?.write(framed) }
+        return true
+    }
+    @discardableResult
+    func send(capabilities: ClientCapabilities) -> Bool { enqueue(.capabilities(capabilities)) }
     @discardableResult
     func send(stats: SessionStats) -> Bool { enqueue(.stats(stats)) }
     @discardableResult

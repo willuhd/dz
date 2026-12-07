@@ -80,6 +80,10 @@ final class HostSession {
     /// The parity actually being sent, which may be above the profile's floor
     /// when the link is lossy and below it once the link is clean.
     private var effectiveFEC: Double = 0
+    /// Whether the client said it reads packed audio. Defaults to the JSON
+    /// form, which every version understands, so an older client is not sent a
+    /// frame it would drop.
+    private var clientBinaryAudio = false
     private var cleanLinkWindows = 0
     private var windowFrames = 0
     private var lastBytesSent = 0
@@ -170,6 +174,8 @@ final class HostSession {
                 self.acceptLinkReport(report)
             case .display(let id):
                 self.switchDisplay(to: CGDirectDisplayID(id))
+            case .capabilities(let caps):
+                self.stateLock.lock(); self.clientBinaryAudio = caps.binaryAudio; self.stateLock.unlock()
             case .stats, .hostState:
                 break
             }
@@ -289,6 +295,18 @@ final class HostSession {
               report.received, report.recovered, report.dropped, report.resets, next)
     }
 
+    /// Sends one Opus frame the way the client said it can read it.
+    private func sendAudio(_ packet: Data) {
+        stateLock.lock()
+        let binary = clientBinaryAudio
+        stateLock.unlock()
+        if binary {
+            _ = control?.sendPacked(audio: packet)
+        } else {
+            _ = control?.send(audio: packet)
+        }
+    }
+
     /// Switches which display is shared, rebuilding capture for it.
     ///
     /// The client is authoritative about the size, so the settings it asked
@@ -373,7 +391,7 @@ final class HostSession {
                 guard let samples = AudioInput.samples(from: buffer), !samples.isEmpty else { return }
                 self.audioQueue.async {
                     for packet in pipe.push(samples) {
-                        _ = self.control?.send(audio: packet)
+                        self.sendAudio(packet)
                     }
                 }
             }
@@ -726,7 +744,7 @@ final class ClientSession {
                 if let samples = try? self.audioDecoder?.decode(packet) {
                     self.audioPlayer.play(samples)
                 }
-            case .input, .configure, .requestKeyframe, .link, .display:
+            case .input, .configure, .requestKeyframe, .link, .display, .capabilities:
                 break
             }
         }
@@ -846,6 +864,8 @@ final class ClientSession {
     func start() {
         view.setStatus("Connecting...")
         stateLock.lock(); running = true; loopRunning = true; stateLock.unlock()
+        // What this client can read, before anything is asked of the host.
+        _ = control.send(capabilities: ClientCapabilities())
         _ = control.send(configure: requestedSettings)
         DispatchQueue.main.asyncAfter(deadline: .now() + 6) { [weak self] in
             guard let self else { return }

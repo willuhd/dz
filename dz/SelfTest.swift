@@ -661,7 +661,23 @@ enum SelfTest {
             say("  FAIL: packed event changed shape")
             return false
         }
+        // The packed audio frame is the same shape and the same trap: a peer
+        // that cannot read it has to skip it rather than treat the stream as
+        // corrupt, and the Opus bytes have to arrive unaltered, because half an
+        // Opus packet is noise.
+        let opus = Data((0..<240).map { UInt8(truncatingIfNeeded: $0) })
+        var audioFramed = ControlFraming.encode(audio: opus)
+        var audioCorrupt = false
+        let audioMessages = ControlFraming.drain(&audioFramed, corrupted: &audioCorrupt)
+        guard !audioCorrupt, audioMessages.count == 1,
+              case .audio(let returned) = audioMessages[0], returned == opus,
+              ControlFraming.encode(audio: opus).count == opus.count + 5 else {
+            say("  FAIL: packed audio did not round trip")
+            return false
+        }
         say("  input: " + String(frames) + " bytes on the wire, round trip ok")
+        say("  audio frame: " + String(opus.count + 5) + " bytes on the wire for "
+            + String(opus.count) + " of Opus, packed")
         return true
     }
     // MARK: - audio

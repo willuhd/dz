@@ -90,6 +90,17 @@ struct LinkReport: Codable, Equatable {
     var resets: UInt32
 }
 
+/// What the client can read, said once so the host does not have to guess.
+///
+/// Both ends are this app, so in practice both speak everything. The flag is
+/// what keeps an older peer working: a host that is not told sends the JSON
+/// form, which every version understands.
+struct ClientCapabilities: Codable, Equatable {
+    /// The client reads an audio frame as a length-prefixed binary message
+    /// rather than base64 inside JSON.
+    var binaryAudio: Bool = true
+}
+
 enum ControlMessage: Codable {
     case input(InputEvent)
     case stats(SessionStats)
@@ -103,10 +114,12 @@ enum ControlMessage: Codable {
     case link(LinkReport)
     /// The client, or the user at the menubar, choosing which display is shared.
     case display(UInt32)
+    /// What the client can read. Sent once, before anything else.
+    case capabilities(ClientCapabilities)
     case hostState(HostSessionState)
 
-    private enum CodingKeys: String, CodingKey { case kind, input, stats, clipboard, configure, hostState, requestKeyframe, audio, link, display }
-    private enum Kind: String, Codable { case input, stats, clipboard, configure, hostState, requestKeyframe, audio, link, display }
+    private enum CodingKeys: String, CodingKey { case kind, input, stats, clipboard, configure, hostState, requestKeyframe, audio, link, display, capabilities }
+    private enum Kind: String, Codable { case input, stats, clipboard, configure, hostState, requestKeyframe, audio, link, display, capabilities }
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
@@ -120,6 +133,7 @@ enum ControlMessage: Codable {
         case .audio: self = .audio(try container.decode(Data.self, forKey: .audio))
         case .link: self = .link(try container.decode(LinkReport.self, forKey: .link))
         case .display: self = .display(try container.decode(UInt32.self, forKey: .display))
+        case .capabilities: self = .capabilities(try container.decode(ClientCapabilities.self, forKey: .capabilities))
         }
     }
 
@@ -152,6 +166,9 @@ enum ControlMessage: Codable {
         case .display(let id):
             try container.encode(Kind.display, forKey: .kind)
             try container.encode(id, forKey: .display)
+        case .capabilities(let caps):
+            try container.encode(Kind.capabilities, forKey: .kind)
+            try container.encode(caps, forKey: .capabilities)
         }
     }
 }
@@ -164,6 +181,27 @@ enum ControlFraming {
     /// copying a screenshot made the peer treat a legitimate frame as
     /// corruption and drop the whole session.
     static let maxFrameBytes = 24 * 1024 * 1024
+
+    /// Marks a frame as one packed Opus packet. JSON never starts with it.
+    ///
+    /// The same bytes carried as JSON are base64: a third longer, wrapped in a
+    /// key, at fifty messages a second on both ends. Audio is the smallest part
+    /// of the stream, so this is not where the bandwidth is, but it is where
+    /// two JSON encode/parse pairs per frame were, and it is the difference
+    /// between 96 kbps of audio costing 96 kbps and costing 140.
+    static let audioMagic: UInt8 = 0xB2
+
+    static func encode(audio packet: Data) -> Data {
+        var out = Data(capacity: 5 + packet.count)
+        let length = UInt32(packet.count + 1)
+        out.append(UInt8(truncatingIfNeeded: length >> 24))
+        out.append(UInt8(truncatingIfNeeded: length >> 16))
+        out.append(UInt8(truncatingIfNeeded: length >> 8))
+        out.append(UInt8(truncatingIfNeeded: length))
+        out.append(audioMagic)
+        out.append(packet)
+        return out
+    }
 
     /// A packed pointer event, framed like every other message.
     ///
@@ -218,6 +256,10 @@ enum ControlFraming {
             buffer.removeFirst(4 + length)
             if body.first == InputEvent.packedMagic {
                 if let event = InputEvent.unpack([UInt8](body.dropFirst())[...]) { messages.append(.input(event)) }
+                continue
+            }
+            if body.first == audioMagic {
+                messages.append(.audio(Data(body.dropFirst())))
                 continue
             }
             if let message = try? JSONDecoder().decode(ControlMessage.self, from: body) {
