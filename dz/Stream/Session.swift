@@ -77,14 +77,22 @@ final class HostSession {
     /// both come from the same profile, and only ever touched on the encode
     /// queue.
     private var pacer: Pacer?
-    /// The parity actually being sent, which may be above the profile's floor
-    /// when the link is lossy and below it once the link is clean.
-    private var effectiveFEC: Double = 0
+    /// Sizes parity and the rate from what the client measured. Written from
+    /// the control thread and read from the encode queue, so it is behind
+    /// stateLock like everything else both of them touch.
+    private let congestion: Congestion
+    /// What the profile asked for: the ceiling the rate may return to.
+    private var profileBitrate = 0
+    /// What the encoder is configured with right now, which is what the client
+    /// is told. It sits below the profile whenever the link has pulled it down.
+    private var appliedBitrate = 0
+    /// A retune rebuilds the encoder and costs a keyframe, so they are spaced
+    /// out rather than chased.
+    private var lastRetuneAt = Date.distantPast
     /// Whether the client said it reads packed audio. Defaults to the JSON
     /// form, which every version understands, so an older client is not sent a
     /// frame it would drop.
     private var clientBinaryAudio = false
-    private var cleanLinkWindows = 0
     private var windowFrames = 0
     private var lastBytesSent = 0
     private var lastFrameSignature: UInt64 = 0
@@ -111,8 +119,12 @@ final class HostSession {
     }
 
     init(settings: StreamSettings, displayID: CGDirectDisplayID = CGMainDisplayID()) throws {
-        self.settings = try settings.validated()
+        let clean = try settings.validated()
+        self.settings = clean
         self.displayID = displayID
+        self.congestion = Congestion(profileOverhead: clean.fecOverhead)
+        self.profileBitrate = clean.bitrate
+        self.appliedBitrate = clean.bitrate
         self.videoPort = 47900
         self.controlPort = 47901
         self.converter = try I420Converter()
@@ -132,7 +144,7 @@ final class HostSession {
     /// The parity being sent right now, for the readout.
     var currentFEC: Double {
         stateLock.lock(); defer { stateLock.unlock() }
-        return effectiveFEC > 0 ? effectiveFEC : settings.fecOverhead
+        return congestion.overhead(keyframe: false)
     }
 
     var state: HostSessionState {
@@ -237,7 +249,8 @@ final class HostSession {
                                      framesSkipped: self.framesSkipped,
                                      targetFps: self.settings.frameRate,
                                      timestampMicros: DispatchTime.now().uptimeNanoseconds / 1000)
-            stats.fecOverhead = self.effectiveFEC > 0 ? self.effectiveFEC : self.settings.fecOverhead
+            stats.fecOverhead = self.congestion.overhead(keyframe: false)
+            stats.targetBitrate = self.appliedBitrate
             self.stateLock.unlock()
             _ = channel.send(stats: stats)
         }
@@ -271,28 +284,49 @@ final class HostSession {
     /// know: it can see what it sent, not what the link dropped.
     private func acceptLinkReport(_ report: LinkReport) {
         stateLock.lock()
-        let floor = settings.fecOverhead
-        var next = effectiveFEC > 0 ? effectiveFEC : floor
-        // Only a frame the link actually lost counts. Resets are the client
-        // recovering, not the link dropping: feeding them back here made the
-        // loop chase its own symptom up to the ceiling and stay there.
-        if report.dropped > 0 {
-            next = min(0.2, max(next * 2, floor))
-            cleanLinkWindows = 0
-        } else if report.recovered > 0 {
-            // Parity is doing work, so the floor is about right: hold it.
-            cleanLinkWindows = 0
-        } else {
-            cleanLinkWindows += 1
-            if cleanLinkWindows >= 10 {
-                next = max(floor, next / 2)
-                cleanLinkWindows = 0
-            }
-        }
-        effectiveFEC = next
+        congestion.absorb(report)
+        let overhead = congestion.overhead(keyframe: false)
+        let wanted = congestion.bitrate(configured: profileBitrate)
+        let current = appliedBitrate
+        let due = Date().timeIntervalSince(lastRetuneAt) > 3
+        let retune = due && Congestion.worthRetuning(from: current, to: wanted)
+        if retune { lastRetuneAt = Date() }
         stateLock.unlock()
-        NSLog("dz: link received=%d recovered=%d dropped=%d resets=%d -> fec %.2f",
-              report.received, report.recovered, report.dropped, report.resets, next)
+
+        NSLog("dz: link received=%d erased=%d dropped=%d released=%d -> parity %.3f, rate %d",
+              report.received, report.erased ?? 0, report.dropped, report.released ?? 0,
+              overhead, retune ? wanted : current)
+        if retune { applyBitrate(wanted) }
+    }
+
+    /// Rebuilds the encoder at a new rate.
+    ///
+    /// Capture keeps running: only the encoder is replaced, and a fresh encoder
+    /// starts with a keyframe, which is what a rate change needs anyway. So the
+    /// cost of this is one hitch and one keyframe rather than a new session.
+    private func applyBitrate(_ bitrate: Int) {
+        encodeQueue.async { [weak self] in
+            guard let self else { return }
+            self.stateLock.lock()
+            var next = self.settings
+            let ceiling = self.profileBitrate
+            let current = self.appliedBitrate
+            self.stateLock.unlock()
+            guard ceiling > 0, bitrate > 0 else { return }
+            next.bitrate = min(ceiling, max(100_000, bitrate))
+            guard next.bitrate != current, let replacement = try? AV1Encoder(settings: next) else { return }
+            // The old encoder is told the stream has ended, so its last
+            // pictures still go out and it does not deinit with one outstanding.
+            _ = try? self.encoder?.finish()
+            self.encoder = replacement
+            self.pacer = Pacer(settings: next)
+            self.stateLock.lock()
+            self.appliedBitrate = next.bitrate
+            self.settings.bitrate = next.bitrate
+            self.stateLock.unlock()
+            _ = self.control?.send(hostState: self.state)
+            NSLog("dz: rate now %d kbps, from %d", next.bitrate / 1000, current / 1000)
+        }
     }
 
     /// Sends one Opus frame the way the client said it can read it.
@@ -341,7 +375,9 @@ final class HostSession {
                 self.configurationError = nil
                 self.stateLock.unlock()
                 self.stateLock.lock()
-                self.effectiveFEC = accepted.fecOverhead
+                self.profileBitrate = accepted.bitrate
+                self.appliedBitrate = accepted.bitrate
+                self.congestion.reset(profileOverhead: accepted.fecOverhead)
                 self.stateLock.unlock()
                 _ = self.control?.send(hostState: self.state)
                 self.onStateChange?()
@@ -532,17 +568,12 @@ final class HostSession {
             let stamp = DispatchTime.now().uptimeNanoseconds / 1000
             let sender = currentSender()
             for packet in packets {
-                // A keyframe is several times the size of a delta frame and
-                // it is the frame that restores a broken picture, so it is
-                // protected harder than the rest. Losing it costs the client a
-                // whole round of asking again.
-                let baseFEC = currentSettings.fecOverhead
+                // What the link measured, per frame. The keyframe's extra is
+                // carried by the controller rather than by a doubling here,
+                // where it could not be reasoned about with the rest.
                 stateLock.lock()
-                let parityFloor = max(baseFEC, effectiveFEC)
+                let parity = congestion.overhead(keyframe: keyframe)
                 stateLock.unlock()
-                let parity = keyframe
-                    ? min(1.0, parityFloor * 2)
-                    : parityFloor
                 let fragments = VideoFragmenter.fragments(for: packet,
                                                           frameIndex: frameIndex,
                                                           timestampMicros: stamp,
@@ -650,7 +681,8 @@ final class ClientSession {
     private var lastFrameAt = Date()
     private var linkReportTimer: DispatchSourceTimer?
     /// Last counters sent to the host.
-    private var reportedCounters: (received: Int, recovered: Int, dropped: Int, malformed: Int, resets: Int)?
+    private var reportedCounters: (received: Int, recovered: Int, dropped: Int,
+                                    malformed: Int, resets: Int, erased: Int, released: Int)?
 
     /// The frame waiting for the main thread, and whether a dispatch is out.
     private var pendingDisplay: CVPixelBuffer?
@@ -771,8 +803,12 @@ final class ClientSession {
             let dropped = self.assembler.dropped
             let malformed = self.assembler.malformed
             let resets = self.videoResets
+            // The two numbers the host's controller is built on: fragments the
+            // link lost, and frames that reached the decoder.
+            let erased = self.assembler.erased
+            let released = self.assembler.released
             guard let last = self.reportedCounters else {
-                self.reportedCounters = (received, recovered, dropped, malformed, resets)
+                self.reportedCounters = (received, recovered, dropped, malformed, resets, erased, released)
                 return
             }
             // A rebuild replaces the assembler, so its counters restart at
@@ -781,12 +817,14 @@ final class ClientSession {
             func delta(_ now: Int, _ before: Int) -> UInt32 {
                 now >= before ? UInt32(truncatingIfNeeded: now - before) : 0
             }
-            let report = LinkReport(received: delta(received, last.received),
+            var report = LinkReport(received: delta(received, last.received),
                                     recovered: delta(recovered, last.recovered),
                                     dropped: delta(dropped, last.dropped),
                                     malformed: delta(malformed, last.malformed),
                                     resets: delta(resets, last.resets))
-            self.reportedCounters = (received, recovered, dropped, malformed, resets)
+            report.erased = delta(erased, last.erased)
+            report.released = delta(released, last.released)
+            self.reportedCounters = (received, recovered, dropped, malformed, resets, erased, released)
             self.stateLock.lock()
             let hostStats = self.hostStats
             self.stateLock.unlock()

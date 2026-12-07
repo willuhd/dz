@@ -194,6 +194,13 @@ final class FrameAssembler {
     /// Whether the frame returned by the last call can start a decode.
     private(set) var lastReleasedKeyframe = false
 
+    /// Fragments the link lost, counted once each: the ones parity had to
+    /// rebuild and the ones it could not. Deltas of this are the loss rate the
+    /// sender sizes its parity from.
+    private(set) var erased = 0
+    /// Frames released whole. Against `dropped`, this is the residual frame
+    /// loss the sender's controller aims at.
+    private(set) var released = 0
     private(set) var received = 0
     private(set) var duplicates = 0
     private(set) var dropped = 0
@@ -306,6 +313,7 @@ final class FrameAssembler {
         ready.removeValue(forKey: nextExpected)
         readySince.removeValue(forKey: nextExpected)
         nextExpected &+= 1
+        released += 1
         return frame
     }
 
@@ -323,6 +331,7 @@ final class FrameAssembler {
     }
 
     private func recover(_ index: UInt32, _ entry: Entry, missing: Int) -> Data? {
+        erased += Int(entry.count) - entry.data.count
         var known: [Int: Data] = [:]
         for (position, packet) in entry.data { known[Int(position)] = packet.payload }
         guard let blocks = try? FEC.decode(received: known, dataCount: Int(entry.count),
@@ -372,6 +381,7 @@ final class FrameAssembler {
         for (index, entry) in pending where now &- entry.first > maxAgeNanos {
             pending.removeValue(forKey: index)
             expired.append(index)
+            erased += Int(entry.count) - entry.data.count
             dropped += 1
             // The frame being waited for may be the one that never arrives. If
             // the counter does not move past it, every later frame stays held

@@ -31,6 +31,9 @@ struct SessionStats: Codable, Equatable {
     /// user pinned. A client showing the setting would otherwise claim a number
     /// the stream is not running at.
     var fecOverhead: Double?
+    /// The bitrate the encoder is configured with right now, which is not the
+    /// profile's number when the link has pulled it down.
+    var targetBitrate: Int?
     var timestampMicros: UInt64
 }
 
@@ -88,6 +91,17 @@ struct LinkReport: Codable, Equatable {
     var dropped: UInt32
     var malformed: UInt32
     var resets: UInt32
+    /// Fragments the link lost in this window, counted once each.
+    ///
+    /// This is the cause, and it is what parity is sized from: the frames the
+    /// client had to give up on are the damage, but they are rare by design
+    /// and a controller reacting to them alone has one bit of information.
+    /// Optional because a client from before this existed does not send it,
+    /// and a host that cannot read the number falls back to the profile.
+    var erased: UInt32? = nil
+    /// Frames handed to the decoder in the same window, so the host can weigh
+    /// the frames it lost against the frames that arrived.
+    var released: UInt32? = nil
 }
 
 /// What the client can read, said once so the host does not have to guess.

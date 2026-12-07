@@ -92,32 +92,23 @@ enum FECError: Error, CustomStringConvertible {
 struct FEC {
     /// Parity blocks for a frame.
     ///
-    /// The ratio alone hides a cliff: at 5% a twenty-fragment frame gets one
-    /// block, which repairs a single lost datagram and nothing more, so a
-    /// burst that used to be covered is suddenly fatal. A floor is what makes
-    /// a small ratio mean anything.
+    /// The ratio is not a setting any more, it is a measurement: the session
+    /// sizes it from the loss the link actually showed, and it changes in
+    /// single blocks, so every ratio the link asks for is expressible. The old
+    /// controller had two states, the profile's ratio and double it, and
+    /// because parity is a whole number of blocks that doubling changed
+    /// nothing at all on frames under about fifteen fragments — which is where
+    /// a 1080p delta frame lives.
     ///
-    /// The floor is bounded by the frame, though. A flat two blocks is more
-    /// parity than data on a still-screen delta of two or three fragments, so
-    /// the cheapest frames in the stream carried 100-300% overhead and the
-    /// ratio the user set did not describe the stream at all. One parity block
-    /// per two data blocks keeps the burst tolerance where a burst is likely
-    /// and stops it doubling a frame that is a datagram wide.
-    ///
-    /// Rounded, not rounded up: twelve fragments at 10% is 1.2 blocks, and
-    /// rounding that up spent a second block — 8% of the frame — on protection
-    /// nobody asked for. Loss is what the adaptive overhead is there to answer.
-    ///
-    /// The floor is never zero, though. A frame that cannot lose one datagram
-    /// is a frame whose loss breaks the reference chain, and every frame after
-    /// it fails to decode until a keyframe arrives. That is hundreds of times
-    /// what the parity costs, so every frame gets at least one block, and a
-    /// frame big enough for a burst to be plausible gets two.
+    /// Never zero while parity is on. A frame that cannot lose one datagram is
+    /// a frame whose loss breaks the reference chain and takes every frame
+    /// after it, which costs a keyframe: a hundred times the block it would
+    /// have taken to avoid. Overhead of zero still means off, and is the only
+    /// way to get no parity at all.
     static func parityCount(for dataBlocks: Int, overhead: Double) -> Int {
         guard dataBlocks > 0, overhead > 0 else { return 0 }
-        let scaled = Int((Double(dataBlocks) * overhead).rounded())
-        let floor = min(2, max(1, dataBlocks / 2))
-        return min(255, max(floor, scaled))
+        let scaled = Int((Double(dataBlocks) * overhead).rounded(.up))
+        return min(255, max(1, scaled))
     }
 
     static func pad(_ block: Data, to length: Int) -> [UInt8] {
