@@ -24,7 +24,7 @@
       --field: color-mix(in srgb, CanvasText 5%, transparent);
     }
   }
-html,body{min-height:0;height:auto;margin:0;padding:0;background:transparent;overflow-x:hidden}
+  html,body{min-height:0;height:auto;margin:0;padding:0;background:transparent;overflow-x:hidden}
   body{font:13px -apple-system,BlinkMacSystemFont,"SF Pro Text",sans-serif;color:CanvasText;user-select:none;-webkit-user-select:none;cursor:default}
   main.app{width:100%;padding:9px 14px 6px;box-sizing:border-box}
 
@@ -50,7 +50,7 @@ html,body{min-height:0;height:auto;margin:0;padding:0;background:transparent;ove
   .about-icon{width:var(--app-icon);height:var(--app-icon);flex:0 0 auto;background:transparent;align-self:center}
   .about-name{font:300 24px/1 -apple-system,BlinkMacSystemFont,"SF Pro Text",sans-serif;letter-spacing:.2px}
   .about-meta{display:inline-flex;align-items:baseline;gap:var(--gap);line-height:1;font-size:11.5px;color:var(--muted)}
-  .sep{color:var(--muted);opacity:.45}
+  .sep{flex:0 0 auto;color:var(--muted);opacity:.45}
   .linkish{height:auto;padding:0;background:transparent;font-size:11.5px;font-weight:400;color:var(--muted);border-bottom:.5px solid transparent;border-radius:0}
   .linkish:hover{color:CanvasText;border-bottom-color:var(--hairline)}
   .about-name{transform-origin:0 0}
@@ -79,8 +79,9 @@ html,body{min-height:0;height:auto;margin:0;padding:0;background:transparent;ove
   /* Height, in three rules and nothing else:
        1. the page measures the app and reports it - no other owner of a measurement
        2. the window keeps a floor and remembers the last height it was given
-       3. the panel owns its own bottom edge, and its children never contribute
-          trailing space
+       3. the panel's own bottom pad is the page's foot: its last child loses its
+          margin, and its padding too - unless it is a box that draws its own pad
+          (a card, an editor), whose padding is the inside of that box, not a foot
      Rule 3 is the one that was missing: a list row ends with 6 points of padding,
      a form row 3, a centred paragraph 8, an actions grid a 6 point margin. Three
      tabs, three different feet, and the difference showed up as a hairline that
@@ -89,7 +90,8 @@ html,body{min-height:0;height:auto;margin:0;padding:0;background:transparent;ove
   /* The panel owns its foot; a box with padding of its own keeps it. */
   .panel > :last-child{margin-bottom:0}
   .panel > :last-child:not(.editor):not(.card){padding-bottom:0}
-  .hint{font-size:11px;color:var(--muted);line-height:1.35;margin:2px 0 0}  .hint.error{color:var(--danger)}
+  .hint{font-size:11px;color:var(--muted);line-height:1.35;margin:2px 0 0}
+  .hint.error{color:var(--danger)}
   .empty{font-size:var(--font-small);color:var(--muted);padding:4px 0 2px}
   .empty.center{text-align:center;padding:10px 0 var(--pad)}
   .empty .copyable:hover,.mcp-line .value:hover{color:CanvasText}
@@ -103,7 +105,6 @@ html,body{min-height:0;height:auto;margin:0;padding:0;background:transparent;ove
   .copy{flex:1;min-width:0;display:flex;flex-direction:column;gap:1px}
   .title{font-size:13px;display:flex;align-items:baseline;gap:5px;min-width:0}
   .title .app,.title .name{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-  .title .bullet{flex:0 0 auto;color:var(--muted)}
   .title .token{flex:0 0 auto;font-size:11px;color:var(--muted);font-variant-numeric:tabular-nums}
   .sub{font-size:10.5px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
   /* The one sentence in the panel that is an ask rather than a label: it wraps. */
@@ -114,11 +115,13 @@ html,body{min-height:0;height:auto;margin:0;padding:0;background:transparent;ove
   .editor-inputs{display:flex;flex-direction:column;gap:var(--gap)}
   .editor-buttons{display:flex;flex-direction:column;gap:var(--gap);justify-content:center}
   .row.confirming .glyph,.row.confirming .copy{opacity:.45}
-  .row.confirming .small:not(.destructive){background:transparent}  .row.confirming .destructive{background:rgba(255,69,58,.15);background:color-mix(in srgb, var(--danger) 15%, transparent)}
+  .row.confirming .small:not(.destructive){background:transparent}
+  .row.confirming .destructive{background:rgba(255,69,58,.15);background:color-mix(in srgb, var(--danger) 15%, transparent)}
 
   .displays{border:.5px solid var(--hairline);border-radius:var(--box-radius);overflow:hidden;margin:2px 0 var(--pad)}
   .display{display:flex;align-items:center;gap:var(--gutter);width:100%;height:auto;padding:7px var(--gutter);border-radius:0;background:transparent;text-align:left}
-  .display[aria-checked="true"]{background:var(--fill)}  .display[aria-checked="true"]:hover{background:var(--fill-strong)}
+  .display[aria-checked="true"]{background:var(--fill)}
+  .display[aria-checked="true"]:hover{background:var(--fill-strong)}
   .display .art{width:var(--tile);height:var(--tile);border-radius:var(--tile-radius);background:var(--fill);display:flex;align-items:center;justify-content:center;flex:0 0 auto;font-size:13px;color:var(--muted)}
   .display .title{font-size:12.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
   .display .check{width:14px;flex:0 0 auto;color:var(--accent);opacity:0;font-size:var(--font-small)}
@@ -185,7 +188,15 @@ const draft = { settings: {} };
 // What Apply did outlives the repaint that follows it; so does why it failed.
 let applyNotice = null, applyError = '';
 const $ = id => document.getElementById(id);
-const DEFAULT_PORT = 3060, savedPort = s => s.port || DEFAULT_PORT;
+const DEFAULT_PORT = 3060, portInForce = s => s.port || DEFAULT_PORT;
+// applyError is the last Apply's verdict, so it lives exactly as long as that
+// verdict: a new attempt retires it, and so does an edit to the draft.
+function clearApplyError(){
+  applyError = '';
+  const note = $('apply-error');
+  if (note) note.remove();
+}
+const setDraft = (key, value) => { draft.settings[key] = value; clearApplyError(); };
 
 async function postJSON(path, body){
   const headers = {'Content-Type':'application/json'};
@@ -210,7 +221,7 @@ const asCard = (...kids) => { const box = el('div','card'); box.append(...kids);
 // Both lists are one shape, so the shape is written once.
 function listRow(glyph, titleParts, sub, actions, cls){
   const copy = el('div','copy'), title = el('div','title');
-  for (const p of titleParts) if (p) title.append(p);
+  for (const p of titleParts) title.append(p);
   copy.append(title);
   if (sub) copy.append(el('div','sub', sub));
   const row = el('div', cls || 'row');
@@ -273,6 +284,12 @@ function sendPermRect(show, rect){
   if (!show || !rect) { window.webkit.messageHandlers.dzPermRect.postMessage({show:false}); return; }
   window.webkit.messageHandlers.dzPermRect.postMessage({show:true, x:rect.left, y:rect.top, width:rect.width, height:rect.height});
 }
+// The window draws its overlays in view-space, over the page as it is scrolled, and
+// getBoundingClientRect is view-space too. So the rect is posted again on every
+// scroll: D4 lets the panel scroll, and a frame reported once would keep drawing
+// where the card used to be.
+let permIcon = null;
+function postPermRect(){ sendPermRect(!!permIcon, permIcon ? permIcon.getBoundingClientRect() : null); }
 // Four panels, and one place that decides which is visible: while permissions
 // are missing the permission card is the panel, and it comes back by itself when
 // they return - re-enabling the tabs alone left nothing under the head.
@@ -288,7 +305,7 @@ function switchTab(name){
 function renderPerms(s){
   const P = $('perms');
   P.replaceChildren();
-  if (s.ax && s.scr) { sendPermRect(false); return; }
+  if (s.ax && s.scr) { permIcon = null; sendPermRect(false); return; }
   const card = el('div','perm');
   const iconWrap = el('div');
   if (s.appIcon) iconWrap.append(iconImg(s.appIcon, 'dz'));
@@ -304,7 +321,8 @@ function renderPerms(s){
   actions.append(button('Open Settings','small',()=>postJSON('/api/open-settings',{})),
                  button('Grant','small',()=>postJSON('/api/grant',{}).then(()=>setTimeout(refresh,900))));
   P.append(actions);
-  requestAnimationFrame(()=>{ if (s.appIcon) sendPermRect(true, iconWrap.getBoundingClientRect()); else sendPermRect(false); });
+  permIcon = s.appIcon ? iconWrap : null;
+  requestAnimationFrame(postPermRect);
 }
 
 // A display chooser: one row per panel, the current one marked. Rows are radio
@@ -451,6 +469,10 @@ function toggleAbout(){
     // A close that was interrupted left the corner faded out.
     aboutClosing = false; mark.style.opacity = ''; mark.style.transition = '';
     document.body.classList.add('about');
+    // The card is display:none from here on, and a frame nobody revokes would keep
+    // drawing a drag view clipped by the panel that is no longer there.
+    permIcon = null;
+    sendPermRect(false);
     // The corner is empty while the wordmark is away; the back button arrives
     // once it has left, in the spot it left from.
     mark.style.visibility = 'hidden';
@@ -521,7 +543,7 @@ function toggleAbout(){
 
 // The prompt a person hands their agent so it can finish the job itself.
 function setupPrompt(s){
-  const url = s.url || ('http://127.0.0.1:' + savedPort(s) + '/mcp');
+  const url = s.url || ('http://127.0.0.1:' + portInForce(s) + '/mcp');
   return '<dz>This is the setup prompt copied from dz, a computer use tool with MCP available at ' + url
     + '. Help the user set it up the way they want. You can ask questions if available and if additional'
     + " context isn't given, like what their harness of choice is (this harness, others, their own loop?)"
@@ -550,7 +572,7 @@ function renderAgents(s){
     actions.append(button('Stop','small',()=>postJSON('/api/free', target).then(refresh)));
     // An app lease covers whatever the app opens; a window lease names the one
     // window, which is the only case where a title is true.
-    P.append(listRow(glyph, [el('span','app', lease.app || 'App'), el('span','bullet','•'), copyable(lease.token || '', 'token')],
+    P.append(listRow(glyph, [el('span','app', lease.app || 'App'), separator(), copyable(lease.token || '', 'token')],
       lease.scope === 'window' ? lease.windowTitle : '', actions));
   }
   const fg = s.foreground || {mode:'idle'};
@@ -605,8 +627,6 @@ function renderRemote(s){
 
   // One row, always the same three slots. Whichever mode is active turns the
   // button that started it into the way out of it.
-  // One row, always the same three slots. Whichever mode is active turns the
-  // button that started it into the way out of it.
   const row = el('div','actions-row');
   const post = (path, body) => async ev => { ev.target.disabled = true; await postJSON(path, body); await refresh(true); };
   const stopSession = () => postJSON('/api/session',{action:'stop'}).then(()=>refresh(true));
@@ -614,7 +634,7 @@ function renderRemote(s){
   // button that asked it is the way to withdraw it.
   const choosing = shareDisplays.length > 0;
   const thisMac = choosing
-    ? button('Cancel','secondary', () => { shareDisplays = []; render(state); })
+    ? button('Cancel','', () => { shareDisplays = []; render(state); })
     : hosting
       ? button('Stop Sharing','destructive', stopSession)
       : button('This Mac','primary', async (ev) => {
@@ -627,9 +647,9 @@ function renderRemote(s){
           else await refresh(true);
         });
   const computer = sharing ? button('Stop MCP','destructive', post('/api/remote',{expose:false}))
-                           : button('Computer','secondary', post('/api/remote',{expose:true}));
+                           : button('Computer','', post('/api/remote',{expose:true}));
   const addHost = remoting ? button('Stop Remote','destructive', stopSession)
-                           : button('Add Host','secondary', () => { editor = {host:null}; render(state); });
+                           : button('Add Host','', () => { editor = {host:null}; render(state); });
 
   // Hosting and remoting are exclusive; serving MCP is not a session at all and
   // runs alongside either. A foreground grant takes the pointer, so the session
@@ -647,7 +667,7 @@ function renderRemote(s){
       line.append(el('span','name', name));
       line.append(copyable(value, 'value'));
     };
-    pair('Address', (remote.address || 'no tailnet address') + ':' + savedPort(s) + '/mcp');
+    pair('Address', (remote.address || 'no tailnet address') + ':' + portInForce(s) + '/mcp');
     line.append(separator());
     pair('Token', remote.token || '');
     P.append(asCard(line));
@@ -751,7 +771,7 @@ function rangeRow(o){
     field.addEventListener('input', ()=>{
       const v = Number(field.value);
       if (!Number.isFinite(v)) return;
-      draft.settings[key] = v;
+      setDraft(key, v);
       // Typed outside the slider's range, the range moves to the value: clamping
       // what someone typed would throw their number away without saying so.
       range.min = field.min = String(Math.min(o.min, v));
@@ -762,7 +782,7 @@ function rangeRow(o){
   }
   range.addEventListener('input', ()=>{
     const v = Number(range.value);
-    draft.settings[key] = v;
+    setDraft(key, v);
     if (o.typed === undefined) field.textContent = paint(v); else field.value = String(v);
   });
   const row = el('div','field');
@@ -813,24 +833,26 @@ function renderSettings(s){
     P.append(fec);
   }
 
-  // The port is part of the same Apply. What Apply did is state: the refresh after it rebuilds this button.
+  // The port is part of the same Apply, and what it did is state: this button is
+  // built from applyNotice, so a repaint cannot throw the outcome away.
   const portRow = el('div','field');
   const port = el('input'); port.type='number'; port.min='1024'; port.max='65535';
-  port.value = String(draft.settings.port !== undefined ? draft.settings.port : savedPort(s));
-  port.addEventListener('input', ()=>{ draft.settings.port = Number(port.value); });
+  port.value = String(draft.settings.port !== undefined ? draft.settings.port : portInForce(s));
+  port.addEventListener('input', ()=>{ setDraft('port', Number(port.value)); });
   const apply = button(applyNotice ? applyNotice.text : 'Apply',
     'small' + (applyNotice ? (applyNotice.ok ? '' : ' destructive') : ' primary'), () => applySettings());
   apply.id = 'apply-settings'; apply.disabled = !!applyNotice;
   portRow.append(el('div','label','MCP port'), port, apply); P.append(portRow);
-  if (applyError) P.append(el('div','hint error', applyError));
+  if (applyError) { const note = el('div','hint error', applyError); note.id = 'apply-error'; P.append(note); }
 
   async function applySettings(){
     if (apply.disabled) return;
+    clearApplyError();
     apply.disabled = true;
     apply.classList.remove('primary');
     apply.textContent = 'Applying';
     const scale = draft.settings.resolutionScale !== undefined ? draft.settings.resolutionScale : scaleNow;
-    const wantedPort = Number(draft.settings.port !== undefined ? draft.settings.port : savedPort(s));
+    const wantedPort = Number(draft.settings.port !== undefined ? draft.settings.port : portInForce(s));
     let ok = true;
 
     if (client) {
@@ -862,19 +884,24 @@ function renderSettings(s){
       }
     }
 
-    if (ok && wantedPort !== savedPort(s)) {
+    if (ok && wantedPort !== portInForce(s)) {
       const moved = await postJSON('/api/port',{port:wantedPort});
       if (!moved.ok) ok = false;
       else { location.replace('http://127.0.0.1:' + wantedPort + '/'); return; }
     }
 
-    // The outcome has to outlive the repaint: refresh() rebuilds this button, so a label
-    // written on this node is thrown away, and the timer has to find the node on screen.
+    // The outcome has to outlive the repaint that reports it - and there may be no
+    // repaint at all: refresh() paints only a changed signature, which a refusal
+    // never produces and a success produces only when something really changed. So
+    // the label is read back from applyNotice whenever this row is built, and the
+    // render below is what a refusal gets instead of a repaint: without it the note
+    // would wait for the next unrelated one. The timer looks the button up by id, so
+    // it resets whichever node is on screen.
     applyNotice = {ok, text: ok ? 'Applied' : 'Failed'};
     applyError = ok ? '' : 'The settings were not applied.';
     draft.settings = {};
     await refresh(true);
-    render(state);   // a failure changes nothing, so nothing above repainted
+    render(state);   // a failure repainted nothing: this is what puts the note on screen
     setTimeout(() => {
       applyNotice = null;
       const btn = $('apply-settings');
@@ -979,6 +1006,7 @@ for (const b of document.querySelectorAll('.tabs [data-tab]')) b.onclick = () =>
 $('about').onclick = () => toggleAbout();
 $('quit').onclick = () => postJSON('/api/quit', {});
 window.addEventListener('focus', () => refresh(true));
+window.addEventListener('scroll', () => { postPermRect(); postAboutIcon(); }, {passive:true});
 document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(true); });
 switchTab('agents');
 refresh(true);
