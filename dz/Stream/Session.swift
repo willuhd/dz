@@ -160,6 +160,7 @@ final class HostSession {
                                      configured: configured,
                                      error: configurationError)
         state.binaryInput = true
+        state.rtt = true
         return state
     }
 
@@ -192,7 +193,13 @@ final class HostSession {
                 self.switchDisplay(to: CGDirectDisplayID(id))
             case .capabilities(let caps):
                 self.stateLock.lock(); self.clientBinaryAudio = caps.binaryAudio; self.stateLock.unlock()
-            case .stats, .hostState:
+            case .ping(let probe):
+                // Echoed untouched, so the client can subtract its own stamp
+                // from its own clock. Nothing is measured here: a host that
+                // sized anything off this would need a clock the client trusts,
+                // and the point of the round trip is that it needs none.
+                _ = self.control?.send(pong: probe)
+            case .stats, .hostState, .pong:
                 break
             }
         }
@@ -754,10 +761,12 @@ final class ClientSession {
         (assembler.dropped, assembler.recovered, gatedFrames, assembler.gaps)
     }
     private var lastExpireMicros: UInt64 = 0
-    private var latencySum: Double = 0
-    private var latencyCount = 0
-    private(set) var latencyPeak: Double = 0
-    private(set) var lastLatencyMs: Double = 0
+    /// The measured round trip. Written from the control channel's own thread
+    /// and read from the receive loop, so it sits behind stateLock like
+    /// everything else both of them touch.
+    private var rtt = RttEstimator()
+    private var pingSeq: UInt32 = 0
+    private var rttTimer: DispatchSourceTimer?
 
     let view: StreamView
     private var running = false
@@ -777,6 +786,12 @@ final class ClientSession {
         stateLock.lock(); defer { stateLock.unlock() }
         return effectiveSettings ?? requestedSettings
     }
+
+    /// The measured round trip, for the panel: smoothed, the worst of the
+    /// recent samples, and how many there have been.
+    var rttMs: Double { stateLock.lock(); defer { stateLock.unlock() }; return rtt.currentMs }
+    var rttPeakMs: Double { stateLock.lock(); defer { stateLock.unlock() }; return rtt.maxMs }
+    var rttSamples: Int { stateLock.lock(); defer { stateLock.unlock() }; return rtt.samples }
 
     /// Connects, then builds the session. The connect may block, so callers
     /// that care about the interface use the channel form below instead.
@@ -818,7 +833,9 @@ final class ClientSession {
                 if let samples = try? self.audioDecoder?.decode(packet) {
                     self.audioPlayer.play(samples)
                 }
-            case .input, .configure, .requestKeyframe, .link, .display, .capabilities:
+            case .pong(let probe):
+                self.acceptRoundTrip(probe)
+            case .input, .configure, .requestKeyframe, .link, .display, .capabilities, .ping:
                 break
             }
         }
@@ -828,6 +845,43 @@ final class ClientSession {
         clipboard.start()
         control.startReading()
         startLinkReport()
+    }
+
+    /// Asks the host for a round trip twice a second, once it says it answers.
+    ///
+    /// The interval is fixed rather than backed off: what the stall timer needs
+    /// is an estimate of a link that is working, and forty bytes on a channel
+    /// that already carries fifty audio messages a second is not what makes a
+    /// link noisy. A host from before this existed never advertises it, and a
+    /// message a peer cannot read is a message it drops, so the probe would be
+    /// spent on nothing.
+    private func startRoundTripProbe() {
+        let timer = DispatchSource.makeTimerSource(queue: DispatchQueue(label: "dz.rtt"))
+        timer.schedule(deadline: .now() + 0.25, repeating: 0.5)
+        timer.setEventHandler { [weak self] in
+            guard let self else { return }
+            self.stateLock.lock()
+            let answers = self.hostState?.rtt == true
+            self.pingSeq &+= 1
+            let probe = RttProbe(seq: self.pingSeq,
+                                 clientMicros: DispatchTime.now().uptimeNanoseconds / 1000)
+            self.stateLock.unlock()
+            guard answers else { return }
+            _ = self.control.send(ping: probe)
+        }
+        timer.resume()
+        rttTimer = timer
+    }
+
+    /// The echo, timed against the stamp the client wrote: one clock, two
+    /// readings of it, which is the whole difference from what this replaced.
+    private func acceptRoundTrip(_ probe: RttProbe) {
+        let now = DispatchTime.now().uptimeNanoseconds / 1000
+        guard now > probe.clientMicros else { return }
+        let milliseconds = Double(now - probe.clientMicros) / 1000
+        stateLock.lock()
+        rtt.record(milliseconds)
+        stateLock.unlock()
     }
 
     /// Once a second, reports what arrived so the host can size its parity.
@@ -947,6 +1001,7 @@ final class ClientSession {
         // What this client can read, before anything is asked of the host.
         _ = control.send(capabilities: ClientCapabilities())
         _ = control.send(configure: requestedSettings)
+        startRoundTripProbe()
         DispatchQueue.main.asyncAfter(deadline: .now() + 6) { [weak self] in
             guard let self else { return }
             self.stateLock.lock(); let shown = self.framesShown; let alive = self.running
@@ -979,20 +1034,18 @@ final class ClientSession {
                 self.considerRecovery()
                 continue
             }
+            // The packet's own timestamp is deliberately not read here. It is
+            // the host's uptime, stamped on the host's clock, and "now" below
+            // is this machine's uptime: two origins, so the difference is the
+            // distance between two boot times with a transfer time somewhere
+            // inside it. It used to be averaged into a latency, filtered by a
+            // range check that a real pair of machines almost always failed, and
+            // handed to the stall timer either as zero or as a boot offset.
+            // The round trip on the control channel is the measurement; the
+            // field stays on the wire untouched until something else reads it.
             let nowMicros = DispatchTime.now().uptimeNanoseconds / 1000
-            let age = nowMicros > packet.timestampMicros ? Double(nowMicros - packet.timestampMicros) / 1000 : 0
             stateLock.lock()
             packetsReceived += 1
-            if age > 0 && age < 5000 {
-                latencySum += age
-                latencyCount += 1
-                if age > latencyPeak { latencyPeak = age }
-                if latencyCount >= 30 {
-                    lastLatencyMs = latencySum / Double(latencyCount)
-                    latencySum = 0
-                    latencyCount = 0
-                }
-            }
             stateLock.unlock()
             decodeInOrder(assembler.ingest(packet))
             while let ready = assembler.pull() { decodeInOrder(ready) }
@@ -1021,6 +1074,19 @@ final class ClientSession {
         stateLock.unlock()
     }
 
+    /// How long the video path may be silent before it is treated as a stall.
+    ///
+    /// The floor covers the host's one-frame-a-second heartbeat with room for
+    /// jitter. Above it the allowance grows with the measured round trip: a link
+    /// that takes 150 ms to answer legitimately takes longer to deliver the
+    /// keyframe the client just asked for, and a client that gave up before the
+    /// answer arrived asked again, which is the loop this replaced. Below about
+    /// half a second of round trip the term is small, which is the point - a
+    /// healthy link gets the floor, not a number invented from noise.
+    static func patience(rttMs: Double) -> TimeInterval {
+        1.6 + min(2.0, max(0, rttMs) / 1000 * 2)
+    }
+
     /// Asks the host for a fresh starting point, once per backoff step.
     ///
     /// Two independent paths did this, one on a decode error and one on a
@@ -1037,7 +1103,7 @@ final class ClientSession {
         // The host sends at least one frame a second, so silence this long
         // cannot mean "nothing changed". The allowance grows with the measured
         // round trip, since a slow link legitimately takes longer.
-        let patience = 1.6 + min(2.0, Double(lastLatencyMs) / 1000 * 2)
+        let patience = Self.patience(rttMs: rtt.currentMs)
         // A gate that never opens is a dead stream with a polite mask: it is
         // still worth one real reset if the keyframe never comes.
         let gatedFor = awaitingSince.map { now.timeIntervalSince($0) } ?? 0
@@ -1168,6 +1234,8 @@ final class ClientSession {
         clipboard.stop()
         linkReportTimer?.cancel()
         linkReportTimer = nil
+        rttTimer?.cancel()
+        rttTimer = nil
         stateLock.lock(); running = false; let wasRunning = loopRunning; loopRunning = false
         stateLock.unlock()
         control.close()

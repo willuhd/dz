@@ -210,6 +210,11 @@ final class ControlChannel {
     func send(link: LinkReport) -> Bool { enqueue(.link(link)) }
     @discardableResult
     func send(display id: UInt32) -> Bool { enqueue(.display(id)) }
+    /// Asks the other end how long a round trip takes, on this channel.
+    @discardableResult
+    func send(ping probe: RttProbe) -> Bool { enqueue(.ping(probe)) }
+    @discardableResult
+    func send(pong probe: RttProbe) -> Bool { enqueue(.pong(probe)) }
 
     private func enqueue(_ message: ControlMessage) -> Bool {
         guard let framed = ControlFraming.encode(message) else { return false }

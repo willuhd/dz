@@ -74,8 +74,11 @@ final class SessionController: NSObject {
         case .client:
             out["frames"] = client?.framesShown ?? 0
             out["received"] = client?.packetsReceived ?? 0
-            out["latencyMs"] = client?.lastLatencyMs ?? 0
-            out["latencyPeakMs"] = client?.latencyPeak ?? 0
+            // The measured round trip, not a one-way latency: the panel used to
+            // be handed the difference between two machines' clocks here.
+            out["rttMs"] = client?.rttMs ?? 0
+            out["rttPeakMs"] = client?.rttPeakMs ?? 0
+            out["rttSamples"] = client?.rttSamples ?? 0
             out["videoResets"] = client?.videoResets ?? 0
             out["receivedFps"] = client?.receivedFps ?? 0
             if let counters = client?.linkCounters {

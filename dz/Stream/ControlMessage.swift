@@ -60,6 +60,72 @@ struct HostSessionState: Codable, Equatable {
     /// Whether the host packs pointer events. Optional so a host that predates
     /// the format still decodes, and a client that sees nil keeps sending JSON.
     var binaryInput: Bool? = nil
+    /// Whether the host echoes a round-trip probe. Optional for the same reason
+    /// binaryInput is: a host from before this existed does not, and a client
+    /// that sees nil never asks - which is what keeps a new client on an old
+    /// host from spending a message per second on nothing.
+    var rtt: Bool? = nil
+}
+
+/// One round trip on the control channel, timed against one clock.
+///
+/// The client writes its own monotonic clock into the ping and the host echoes
+/// it unchanged, so the answer is measured against a single origin. This exists
+/// because the alternative - subtracting the host's uptime stamp from the
+/// client's own clock, which is what the video path did - compares two
+/// unrelated origins and produces the difference between two machines' boot
+/// times with a transfer time lost somewhere inside it.
+///
+/// A new message kind rather than a field on an existing one: an older peer
+/// cannot decode the kind and drops the message it cannot read, which is how
+/// every other addition here stayed compatible with a peer that predates it.
+struct RttProbe: Codable, Equatable {
+    /// Correlates the echo with the request, for the log.
+    var seq: UInt32
+    /// The client's monotonic clock in microseconds, when it wrote the ping.
+    var clientMicros: UInt64
+}
+
+/// What the round trip has been doing, smoothed.
+///
+/// An eighth of each new sample, which is what ENet does to the estimate on its
+/// own control channel: at a few pings a second it converges in about two
+/// seconds, and one spike moves the answer by an eighth of itself instead of all
+/// of it. The recent samples are kept so the panel and the probe can report a
+/// distribution rather than a single number - a median that agrees with the
+/// smoothed value is what makes the smoothed value credible.
+struct RttEstimator: Equatable {
+    /// Smoothed round trip in milliseconds, or -1 before the first sample.
+    private(set) var smoothedMs: Double = -1
+    private(set) var samples = 0
+    private(set) var recent: [Double] = []
+
+    /// Samples kept for min/median/max.
+    static let memory = 32
+    private static let weight = 0.125
+    /// Anything outside this is not a round trip: a negative age is two clocks
+    /// disagreeing, and ten seconds is a stalled connection rather than a link.
+    private static let ceilingMs: Double = 5_000
+
+    mutating func record(_ milliseconds: Double) {
+        guard milliseconds >= 0, milliseconds < Self.ceilingMs else { return }
+        smoothedMs = smoothedMs < 0
+            ? milliseconds
+            : smoothedMs * (1 - Self.weight) + milliseconds * Self.weight
+        samples += 1
+        recent.append(milliseconds)
+        if recent.count > Self.memory { recent.removeFirst(recent.count - Self.memory) }
+    }
+
+    /// The last measurement, or zero before there is one.
+    var currentMs: Double { smoothedMs < 0 ? 0 : smoothedMs }
+    var hasSample: Bool { smoothedMs >= 0 }
+    var minMs: Double { recent.min() ?? 0 }
+    var maxMs: Double { recent.max() ?? 0 }
+    var medianMs: Double {
+        guard !recent.isEmpty else { return 0 }
+        return recent.sorted()[recent.count / 2]
+    }
 }
 
 extension HostSessionState {
@@ -131,9 +197,13 @@ enum ControlMessage: Codable {
     /// What the client can read. Sent once, before anything else.
     case capabilities(ClientCapabilities)
     case hostState(HostSessionState)
+    /// The client asking how long a round trip takes, carrying its own clock.
+    case ping(RttProbe)
+    /// The host returning that stamp untouched.
+    case pong(RttProbe)
 
-    private enum CodingKeys: String, CodingKey { case kind, input, stats, clipboard, configure, hostState, requestKeyframe, audio, link, display, capabilities }
-    private enum Kind: String, Codable { case input, stats, clipboard, configure, hostState, requestKeyframe, audio, link, display, capabilities }
+    private enum CodingKeys: String, CodingKey { case kind, input, stats, clipboard, configure, hostState, requestKeyframe, audio, link, display, capabilities, ping, pong }
+    private enum Kind: String, Codable { case input, stats, clipboard, configure, hostState, requestKeyframe, audio, link, display, capabilities, ping, pong }
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
@@ -148,6 +218,8 @@ enum ControlMessage: Codable {
         case .link: self = .link(try container.decode(LinkReport.self, forKey: .link))
         case .display: self = .display(try container.decode(UInt32.self, forKey: .display))
         case .capabilities: self = .capabilities(try container.decode(ClientCapabilities.self, forKey: .capabilities))
+        case .ping: self = .ping(try container.decode(RttProbe.self, forKey: .ping))
+        case .pong: self = .pong(try container.decode(RttProbe.self, forKey: .pong))
         }
     }
 
@@ -183,6 +255,12 @@ enum ControlMessage: Codable {
         case .capabilities(let caps):
             try container.encode(Kind.capabilities, forKey: .kind)
             try container.encode(caps, forKey: .capabilities)
+        case .ping(let probe):
+            try container.encode(Kind.ping, forKey: .kind)
+            try container.encode(probe, forKey: .ping)
+        case .pong(let probe):
+            try container.encode(Kind.pong, forKey: .kind)
+            try container.encode(probe, forKey: .pong)
         }
     }
 }

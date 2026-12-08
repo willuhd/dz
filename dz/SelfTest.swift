@@ -29,6 +29,7 @@ enum SelfTest {
         if !pacingTest() { failures += 1 }
         if !colourTest() { failures += 1 }
         if !controlTest() { failures += 1 }
+        if !roundTripTest() { failures += 1 }
         if !configurationTest() { failures += 1 }
         if !rateControlTest() { failures += 1 }
         if !largeFrameTest() { failures += 1 }
@@ -451,6 +452,289 @@ enum SelfTest {
             return false
         }
     }
+
+    // MARK: - round trip
+
+    /// The round trip, measured the way the app measures it, and the number it
+    /// replaced.
+    ///
+    /// Three things, all on real sockets. Thirty round trips over loopback
+    /// through the real ping / echo / pong path, reported as min / median / max
+    /// and smoothed. Then the cross-clock arithmetic the video path used,
+    /// reproduced because it is deleted, run over real datagrams: what it reads
+    /// when both ends share a clock, and what it reads when they do not - which
+    /// is every real session, because two Macs boot at unrelated times. Then
+    /// what the stall timer was told by that, against what the measurement tells
+    /// it now.
+    private static func roundTripTest() -> Bool {
+        func f(_ value: Double) -> String { String(format: "%.2f", value) }
+        func median(_ values: [Double]) -> Double {
+            guard !values.isEmpty else { return 0 }
+            return values.sorted()[values.count / 2]
+        }
+
+        var ok = true
+
+        // 1. 30 round trips, through the message kind and the echo the sessions
+        //    actually use.
+        var measured: [Double] = []
+        do {
+            let port: UInt16 = 47_188
+            let host = try ControlChannel.listen(port: port)
+            // The host's side, the same three lines HostSession runs.
+            host.onMessage = { message in
+                if case .ping(let probe) = message { _ = host.send(pong: probe) }
+            }
+            DispatchQueue.global().async { _ = try? host.acceptAndRead() }
+            Thread.sleep(forTimeInterval: 0.2)
+
+            let client = try ControlChannel(host: "127.0.0.1", port: port)
+            let echo = DispatchSemaphore(value: 0)
+            let lock = NSLock()
+            var samples: [Double] = []
+            client.onMessage = { message in
+                guard case .pong(let probe) = message else { return }
+                let now = DispatchTime.now().uptimeNanoseconds / 1000
+                guard now > probe.clientMicros else { return }
+                lock.lock(); samples.append(Double(now - probe.clientMicros) / 1000); lock.unlock()
+                echo.signal()
+            }
+            client.startReading()
+            Thread.sleep(forTimeInterval: 0.2)
+            for seq in 0..<30 {
+                let probe = RttProbe(seq: UInt32(seq),
+                                     clientMicros: DispatchTime.now().uptimeNanoseconds / 1000)
+                _ = client.send(ping: probe)
+                guard echo.wait(timeout: .now() + 2) == .success else { break }
+            }
+            client.close()
+            host.close()
+            lock.lock(); measured = samples; lock.unlock()
+        } catch {
+            say("  FAIL: rtt: " + String(describing: error))
+            return false
+        }
+
+        // The real estimator, fed the samples the real path produced - all of
+        // them, warm-up included, because that is what the app does. The first
+        // round trip on a new connection is a warm-up in the measurement (the
+        // read thread has just started and the host has just accepted), and
+        // Moonlight's own client does not count its first request for the same
+        // reason: it is reported here and left out of the spread.
+        var estimator = RttEstimator()
+        for sample in measured { estimator.record(sample) }
+        let warmup = measured.first ?? 0
+        let steady = Array(measured.dropFirst())
+        let floor = steady.min() ?? 0
+        let ceiling = steady.max() ?? 0
+        say("  rtt: " + String(measured.count) + " samples over loopback; first (warm-up) "
+            + f(warmup) + " ms, then min " + f(floor) + " ms, median " + f(median(steady))
+            + " ms, max " + f(ceiling) + " ms, spread " + f(ceiling - floor)
+            + " ms, smoothed " + f(estimator.currentMs) + " ms")
+        if measured.count != 30 {
+            say("  FAIL: rtt: " + String(measured.count) + " of 30 round trips came back")
+            ok = false
+        }
+        if steady.count < 29 || median(steady) >= 5 {
+            say("  FAIL: rtt: loopback took " + f(median(steady)) + " ms median")
+            ok = false
+        }
+        if ceiling - floor > 2 {
+            say("  FAIL: rtt: 29 samples spread over " + f(ceiling - floor) + " ms, so the estimate is not stable")
+            ok = false
+        }
+        if estimator.currentMs < floor || estimator.currentMs > ceiling + warmup {
+            say("  FAIL: rtt: the smoothed value sits outside the samples it came from")
+            ok = false
+        }
+
+        // 2. The deleted arithmetic, over real datagrams on a real socket. The
+        //    wire field is the host's uptime; the reader's clock is its own. On
+        //    one machine those are the same clock, which is exactly why this has
+        //    to be run with an offset as well as without one.
+        var ages: [Double] = []
+        var truth: [Double] = []
+        do {
+            let port: UInt16 = 47_187
+            let sender = try VideoSender(host: "127.0.0.1", port: port)
+            let receiver = try VideoReceiver(port: port)
+            // One datagram at a time, so the delay measured on one clock is the
+            // socket's rather than this reader's backlog.
+            let count = 200
+            var received = 0
+            while received < count {
+                let stamp = DispatchTime.now().uptimeNanoseconds / 1000
+                let packets = VideoFragmenter.fragments(for: Data(repeating: UInt8(truncatingIfNeeded: received),
+                                                                  count: 900),
+                                                        frameIndex: UInt32(received),
+                                                        timestampMicros: stamp,
+                                                        keyframe: false,
+                                                        mtu: VideoPacket.defaultMTU,
+                                                        parityOverhead: 0)
+                sender.send(packets)
+                guard let packet = receiver.receive(timeout: 0.5) else { break }
+                let arrival = DispatchTime.now().uptimeNanoseconds / 1000
+                received += 1
+                // What the client used to subtract: its own clock, the host's
+                // stamp, no origin in common.
+                ages.append(Double(arrival &- packet.timestampMicros) / 1000)
+                // What one clock says, which is the only honest reading of
+                // these two numbers.
+                truth.append(Double(arrival - stamp) / 1000)
+            }
+            receiver.close()
+            sender.close()
+            if received != count {
+                say("  FAIL: rtt: " + String(received) + " of " + String(count) + " datagrams arrived")
+                ok = false
+            }
+        } catch {
+            say("  FAIL: rtt: " + String(describing: error))
+            return false
+        }
+
+        /// The old filter and the old average: the age has to be positive and
+        /// under five seconds, and what survives is averaged over thirty.
+        func admitted(_ offsetMs: Double) -> (share: Double, mean: Double) {
+            var kept = 0
+            var sum = 0.0
+            for age in ages {
+                let shifted = age + offsetMs
+                if shifted > 0, shifted < 5_000 { kept += 1; sum += shifted }
+            }
+            return (Double(kept) / Double(max(1, ages.count)),
+                    kept > 0 ? sum / Double(kept) : 0)
+        }
+
+        let oneWay = median(truth)
+        say("  one-way delay on one clock: " + f(oneWay) + " ms over " + String(ages.count) + " datagrams")
+        // The same datagrams, read the old way, for the origin differences two
+        // machines actually bring. Same clock is the loopback case and the only
+        // one the old code ever got right.
+        var rows: [String] = []
+        for offset in [0.0, 1_000.0, 3_200.0, 8_000.0, -8_000.0] {
+            let got = admitted(offset)
+            rows.append(String(format: "%+.1f s -> %.0f%% kept, mean %.2f ms",
+                               offset / 1000, got.share * 100, got.mean))
+        }
+        say("  the old arithmetic, by the difference between the two boot times:")
+        for row in rows { say("    " + row) }
+
+        let shared = admitted(0)
+        let lucky = admitted(3_200)
+        let typical = admitted(-8_000)
+        if shared.share < 0.99 || shared.mean > 5 {
+            say("  FAIL: rtt: with one clock the old arithmetic should read the delay, not "
+                + f(shared.mean) + " ms")
+            ok = false
+        }
+        if typical.share != 0 {
+            say("  FAIL: rtt: a boot time eight seconds away was not filtered out")
+            ok = false
+        }
+        // The number that survived the filter is the boot-time difference with
+        // the transfer time lost inside it, so it has to be orders away from
+        // what the link is doing.
+        if lucky.share < 0.99 || lucky.mean < 100 * max(oneWay, 0.01) {
+            say("  FAIL: rtt: the old arithmetic did not produce a boot offset (" + f(lucky.mean) + " ms)")
+            ok = false
+        }
+
+        // 3. What the stall timer is told. Before: the average above, which is
+        //    zero whenever the filter threw everything away - the usual case -
+        //    and a boot time when it did not. After: the measured round trip.
+        let beforeQuiet = ClientSession.patience(rttMs: typical.mean)
+        let beforeLucky = ClientSession.patience(rttMs: lucky.mean)
+        let afterLoopback = ClientSession.patience(rttMs: estimator.currentMs)
+        say("  patience before: " + f(beforeQuiet) + " s with the filter's usual answer (0 ms), "
+            + f(beforeLucky) + " s when a boot time got through (" + f(lucky.mean) + " ms)")
+        var table: [String] = []
+        for rtt in [0.0, 40.0, 150.0, 400.0, 1_000.0] {
+            table.append(f(rtt) + " ms -> " + f(ClientSession.patience(rttMs: rtt)) + " s")
+        }
+        say("  patience now: " + f(afterLoopback) + " s from the measured "
+            + f(estimator.currentMs) + " ms; " + table.joined(separator: ", "))
+        if ClientSession.patience(rttMs: estimator.currentMs) < 1.6 {
+            say("  FAIL: rtt: patience fell below the heartbeat floor")
+            ok = false
+        }
+        if ClientSession.patience(rttMs: 150) <= ClientSession.patience(rttMs: 10) {
+            say("  FAIL: rtt: a slower link did not buy the stall timer any allowance")
+            ok = false
+        }
+        if ClientSession.patience(rttMs: 60_000) > 3.6 {
+            say("  FAIL: rtt: patience has no ceiling")
+            ok = false
+        }
+
+        // 4. The plumbing a session actually runs, rather than the message alone:
+        //    the client's own probe timer, the advertisement that turns it on, and
+        //    the estimator the stall timer reads. A bare channel stands in for the
+        //    host's echo; everything downstream of it is the real client.
+        do {
+            let port: UInt16 = 47_186
+            var advertised = StreamSettings()
+            advertised.width = 640
+            advertised.height = 360
+            let host = try ControlChannel.listen(port: port)
+            host.onMessage = { message in
+                switch message {
+                case .ping(let probe):
+                    // The host's three lines, as HostSession runs them.
+                    _ = host.send(pong: probe)
+                case .configure:
+                    // And the advertisement that tells a new client it answers.
+                    var state = HostSessionState(hostName: "loopback",
+                                                 displays: [HostDisplay(id: 1, name: "loopback",
+                                                                        width: 640, height: 360,
+                                                                        scale: 1, main: true)],
+                                                 displayID: 1, settings: advertised,
+                                                 configured: true, error: nil)
+                    state.rtt = true
+                    _ = host.send(hostState: state)
+                default:
+                    break
+                }
+            }
+            DispatchQueue.global().async { _ = try? host.acceptAndRead() }
+            Thread.sleep(forTimeInterval: 0.2)
+
+            let channel = try ControlChannel(host: "127.0.0.1", port: port)
+            let session = try ClientSession(settings: advertised, channel: channel,
+                                            videoPort: port + 100)
+            session.start()
+            // Two and a half seconds at two a second: the first ping is a quarter
+            // of a second in, and a client that has not measured anything keeps
+            // the floor.
+            Thread.sleep(forTimeInterval: 2.5)
+            let samples = session.rttSamples
+            let smoothed = session.rttMs
+            session.stop()
+            host.close()
+            say("  rtt in a session: " + String(samples) + " probes answered, smoothed "
+                + f(smoothed) + " ms, patience " + f(ClientSession.patience(rttMs: smoothed)) + " s")
+            if samples < 3 {
+                say("  FAIL: rtt: the session's own probe produced " + String(samples) + " samples")
+                ok = false
+            }
+            // Loose on purpose: the first probe goes out while the session is
+            // still starting up - the view, the clipboard, the audio device -
+            // and the first sample seeds the average outright, so a loopback
+            // round trip can read a few milliseconds for the first few seconds.
+            // What this has to catch is the plumbing being absent, not its
+            // precision; part 1 above is the precision.
+            if smoothed <= 0 || smoothed >= 25 {
+                say("  FAIL: rtt: the session's round trip read " + f(smoothed) + " ms over loopback")
+                ok = false
+            }
+        } catch {
+            say("  FAIL: rtt in a session: " + String(describing: error))
+            ok = false
+        }
+
+        return ok
+    }
+
 
     // MARK: - pacing
 
