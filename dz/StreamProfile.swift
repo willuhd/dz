@@ -38,6 +38,8 @@ enum StreamProfile {
         s.height = 1080
         s.frameRate = 75
         s.bitrate = 8_000_000
+        // Pinned: the number is the user's until they say otherwise.
+        s.adaptive = false
         s.resolutionScale = 1.0
         s.preset = 10
         s.rateControl = .cbr
@@ -53,6 +55,7 @@ enum StreamProfile {
             "height": settings.height,
             "frameRate": settings.frameRate,
             "bitrate": settings.bitrate,
+            "adaptive": settings.adaptive,
             "resolutionScale": settings.resolutionScale ?? 1.0,
             "preset": settings.preset,
             "rateControl": settings.rateControl.rawValue,
@@ -72,10 +75,18 @@ enum StreamProfile {
             if let v = body[key] as? String { return Int(v) }
             return nil
         }
+        // A mode, not a number: the panel sends a JSON boolean, and a caller
+        // writing 0 or 1 means the same thing.
+        func flag(_ key: String) -> Bool? {
+            if let v = body[key] as? Bool { return v }
+            if let v = body[key] as? Int { return v != 0 }
+            return nil
+        }
         if let v = int("width") { s.width = v }
         if let v = int("height") { s.height = v }
         if let v = int("frameRate") { s.frameRate = v }
         if let v = int("bitrate") { s.bitrate = v }
+        if let v = flag("adaptive") { s.adaptive = v }
         if let v = body["resolutionScale"] as? Double { s.resolutionScale = v }
         if let v = body["resolutionScale"] as? String, let d = Double(v) { s.resolutionScale = d }
         if let v = int("preset") { s.preset = v }

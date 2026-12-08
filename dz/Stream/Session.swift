@@ -81,10 +81,13 @@ final class HostSession {
     /// the control thread and read from the encode queue, so it is behind
     /// stateLock like everything else both of them touch.
     private let congestion: Congestion
-    /// What the profile asked for: the ceiling the rate may return to.
+    /// What the profile asked for: the ceiling the rate may return to, and the
+    /// rate itself unless the user turned adaptation on.
     private var profileBitrate = 0
-    /// What the encoder is configured with right now, which is what the client
-    /// is told. It sits below the profile whenever the link has pulled it down.
+    /// What the encoder is configured with right now. This is what the client is
+    /// told - through SessionStats.targetBitrate, never through the profile - and
+    /// it sits below the profile only when adaptation is on and the link has
+    /// pulled it down. The profile's own number is the user's and never moves.
     private var appliedBitrate = 0
     /// A retune rebuilds the encoder and costs a keyframe, so they are spaced
     /// out rather than chased.
@@ -286,7 +289,7 @@ final class HostSession {
         stateLock.lock()
         congestion.absorb(report)
         let overhead = congestion.overhead(keyframe: false)
-        let wanted = congestion.bitrate(configured: profileBitrate)
+        let wanted = congestion.bitrate(configured: profileBitrate, adaptive: settings.adaptive)
         let current = appliedBitrate
         let due = Date().timeIntervalSince(lastRetuneAt) > 3
         let retune = due && Congestion.worthRetuning(from: current, to: wanted)
@@ -322,9 +325,11 @@ final class HostSession {
             self.pacer = Pacer(settings: next)
             self.stateLock.lock()
             self.appliedBitrate = next.bitrate
-            self.settings.bitrate = next.bitrate
             self.stateLock.unlock()
-            _ = self.control?.send(hostState: self.state)
+            // Nothing in the reported profile changed, so nothing is reported:
+            // the rate the encoder is running at is a counter, and the counters
+            // ride in SessionStats. Writing it back here is what used to walk
+            // the panel's own control down with the link.
             NSLog("dz: rate now %d kbps, from %d", next.bitrate / 1000, current / 1000)
         }
     }

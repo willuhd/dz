@@ -22,7 +22,10 @@
 //  on the smallest protection that holds the residual frame loss under target.
 //  The same two numbers move the bitrate, because parity is the smaller half
 //  of the answer - paying for redundancy you did not need is cheaper than
-//  losing frames, and cheaper still is asking for fewer bits.
+//  losing frames, and cheaper still is asking for fewer bits. That half of the
+//  loop only runs when the user turned adaptation on: a pinned session runs at
+//  exactly the number the user set, and this keeps to parity, which is the part
+//  that estimates either way.
 //
 
 import Foundation
@@ -162,8 +165,13 @@ final class Congestion {
 
     /// The bitrate to configure the encoder with, given what the profile asked
     /// for and what the link has been doing.
-    func bitrate(configured: Int) -> Int {
-        guard hasMeasurement, configured > 0 else { return configured }
+    ///
+    /// `adaptive` is the user's answer and the whole of it. Off, the profile's
+    /// number is the rate, exactly: the controller may not scale the encoder,
+    /// and the parity it sizes from the same measurements is the only thing it
+    /// spends them on. On, the result is at most the profile's number.
+    func bitrate(configured: Int, adaptive: Bool) -> Int {
+        guard adaptive, hasMeasurement, configured > 0 else { return configured }
         // Parity is not free and it is not extra: it comes out of the same
         // allowance. Leaving it out let a lossy link raise its own load, which
         // is the opposite of what the loss asked for - at full parity the

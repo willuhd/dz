@@ -2,9 +2,11 @@
 //  StreamSettings.swift
 //  dz
 //
-//  The knobs a session is pinned to. dz does not adapt: a session runs at the
-//  bitrate, frame rate and resolution it was told to run at, and keeps running
-//  there. When the link changes, the user changes the settings.
+//  The knobs a session is pinned to. dz does not adapt on its own: a session
+//  runs at the bitrate, frame rate and resolution it was told to run at, and
+//  keeps running there. `adaptive` is the one exception, and it is the user's
+//  to turn on: the link may then pull the encoder below the cap, never above
+//  it, and never touch the cap itself.
 //
 
 import Foundation
@@ -27,6 +29,12 @@ struct StreamSettings: Codable, Equatable {
 
     /// Bits per second the encoder is pinned to.
     var bitrate: Int = 6_000_000
+    /// Whether the link may scale the encoder below `bitrate`.
+    ///
+    /// Off is the default and the meaning of the number: the user set it, and
+    /// the session runs at it. On, the number is a cap the congestion
+    /// controller may pull the encoder under, and never above.
+    var adaptive: Bool = false
     /// How much of the shared display's native size to send, 0.1...1.0.
     ///
     /// A pixel count cannot mean the same thing on two displays: 1920x1080 is
@@ -52,6 +60,8 @@ struct StreamSettings: Codable, Equatable {
 
     /// Sanity clamp so a bad config fails here rather than inside the encoder.
     func validated() throws -> StreamSettings {
+        // Copied, not reconstructed: `adaptive` is the user's answer about the
+        // number rather than a number itself, so there is nothing here to clamp.
         var s = self
         s.width = max(16, min(width, 7_680))
         s.height = max(16, min(height, 4_320))
@@ -73,6 +83,46 @@ struct StreamSettings: Codable, Equatable {
     /// What the encoder is pinned to, as a stable summary for logs and the UI.
     var summary: String {
         let mbps = String(format: "%.1f", Double(bitrate) / 1_000_000)
-        return "\(width)x\(height)@\(frameRate) \(mbps) Mbps AV1 preset \(preset) \(rateControl.rawValue.uppercased()) FEC \(Int(fecOverhead * 100))% buffer \(jitterFrames)f"
+        let rate = adaptive ? "\(mbps) Mbps cap" : "\(mbps) Mbps"
+        return "\(width)x\(height)@\(frameRate) \(rate) AV1 preset \(preset) \(rateControl.rawValue.uppercased()) FEC \(Int(fecOverhead * 100))% buffer \(jitterFrames)f"
+    }
+}
+
+extension StreamSettings {
+    private enum CodingKeys: String, CodingKey {
+        case width, height, frameRate, bitrate, adaptive, resolutionScale, preset,
+             rateControl, fecOverhead, jitterFrames, packetSize, audioKbps
+    }
+
+    /// Decoded field by field, so a field that did not exist yet falls back to
+    /// its default instead of throwing the whole value away.
+    ///
+    /// This is not only the saved profile: the configure message and the host's
+    /// reported state both carry a StreamSettings, and both ends of a session
+    /// are two Macs that a person updates one at a time. Adding `adaptive` to a
+    /// strict decoder would have made every older peer's message unreadable -
+    /// and silently reset the profile the user had pinned.
+    ///
+    /// Written here rather than in the struct because a member in the struct's
+    /// own body would suppress the default initializer every other file uses.
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let fallback = StreamSettings()
+        width = try container.decodeIfPresent(Int.self, forKey: .width) ?? fallback.width
+        height = try container.decodeIfPresent(Int.self, forKey: .height) ?? fallback.height
+        frameRate = try container.decodeIfPresent(Int.self, forKey: .frameRate) ?? fallback.frameRate
+        bitrate = try container.decodeIfPresent(Int.self, forKey: .bitrate) ?? fallback.bitrate
+        // A profile from before this existed was pinned: the number was the
+        // whole setting then, and nothing has asked it to move since.
+        adaptive = try container.decodeIfPresent(Bool.self, forKey: .adaptive) ?? fallback.adaptive
+        resolutionScale = try container.decodeIfPresent(Double.self, forKey: .resolutionScale)
+            ?? fallback.resolutionScale
+        preset = try container.decodeIfPresent(Int.self, forKey: .preset) ?? fallback.preset
+        rateControl = try container.decodeIfPresent(RateControl.self, forKey: .rateControl)
+            ?? fallback.rateControl
+        fecOverhead = try container.decodeIfPresent(Double.self, forKey: .fecOverhead) ?? fallback.fecOverhead
+        jitterFrames = try container.decodeIfPresent(Int.self, forKey: .jitterFrames) ?? fallback.jitterFrames
+        packetSize = try container.decodeIfPresent(Int.self, forKey: .packetSize) ?? fallback.packetSize
+        audioKbps = try container.decodeIfPresent(Int.self, forKey: .audioKbps) ?? fallback.audioKbps
     }
 }
