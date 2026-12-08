@@ -26,6 +26,7 @@ enum SelfTest {
 
         if !pipelineTest() { failures += 1 }
         if !fragmentationTest() { failures += 1 }
+        if !pacingTest() { failures += 1 }
         if !colourTest() { failures += 1 }
         if !controlTest() { failures += 1 }
         if !configurationTest() { failures += 1 }
@@ -448,6 +449,406 @@ enum SelfTest {
         } catch {
             say("  FAIL: control channel: " + String(describing: error))
             return false
+        }
+    }
+
+    // MARK: - pacing
+
+    /// What the pacer does with a keyframe, measured rather than argued.
+    ///
+    /// One 300 KB frame - the audit's keyframe on its 6 Mbps link, which is
+    /// about 400 ms of wire time - driven through the real fragmenter and the
+    /// real pacer onto a real UDP socket, with three things counted on the far
+    /// side of that socket: how long the send took, the longest run of
+    /// datagrams that arrived back to back, and how many of them a bottleneck
+    /// kept. The last one is the whole point: a burst is only a defect when
+    /// something downstream has a queue.
+    ///
+    /// The old path is measured too, and so is the obvious fix that was not
+    /// taken: the exempted keyframe (the whole frame handed to the socket in one
+    /// loop) and the deleted spend(_:maxWait:) arithmetic (wait for the
+    /// deficit, but never more than 0.12 s of it, then send everything anyway).
+    /// A number that does not move is not a fix, so all three are run.
+    private static func pacingTest() -> Bool {
+        var settings = StreamSettings()
+        settings.bitrate = 6_000_000
+        settings.frameRate = 60
+        guard let pacer = Pacer(settings: settings) else {
+            say("  FAIL: no pacer for a 6 Mbps profile")
+            return false
+        }
+        guard let wireRate = Pacer.wireRate(settings) else {
+            say("  FAIL: pacing: no wire rate for a 6 Mbps profile")
+            return false
+        }
+
+        // A keyframe's worth of bytes, fragmented and protected exactly as the
+        // encoder's own keyframe is.
+        var payload = Data(count: 300_000)
+        payload.withUnsafeMutableBytes { raw in
+            guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+            for i in 0..<raw.count { base[i] = UInt8(truncatingIfNeeded: i / 7) }
+        }
+        let fragments = VideoFragmenter.fragments(for: payload, frameIndex: 1,
+                                                  timestampMicros: 0, keyframe: true,
+                                                  mtu: settings.packetSize,
+                                                  parityOverhead: settings.fecOverhead)
+        guard fragments.count > 200 else {
+            say("  FAIL: pacing: 300 KB made only " + String(fragments.count) + " datagrams")
+            return false
+        }
+        let wireBytes = fragments.reduce(0) { $0 + VideoPacket.headerSize + $1.payload.count }
+        let wireTime = Double(wireBytes) / wireRate
+
+        // A steady delta frame, for the loop that runs while the keyframe is on
+        // the wire: this is what the encode queue actually does at 60 Hz.
+        let delta = VideoFragmenter.fragments(for: Data(count: 12_500), frameIndex: 2,
+                                              timestampMicros: 0, keyframe: false,
+                                              mtu: settings.packetSize,
+                                              parityOverhead: settings.fecOverhead)
+
+        say("  pacing: " + String(fragments.count) + " datagrams, " + String(wireBytes)
+            + " bytes, " + String(format: "%.0f", wireTime * 1000) + " ms of wire time at 6 Mbps")
+
+        func now() -> Double { Double(DispatchTime.now().uptimeNanoseconds) / 1_000_000_000 }
+
+        /// One run: a real sender, a real receiver, and a closure that hands the
+        /// socket the frame. Returns how long the caller was held, how long the
+        /// wire took, the longest back-to-back run and what arrived.
+        func measure(port: UInt16, buffer: Int32, drainPerSecond: Double, settle: Double = 0.05,
+                     hand: (VideoSender) -> Double) -> (held: Double, wall: Double, run: Int, bunched: Double, received: Int) {
+            do {
+                let sink = try PacingSink(port: port, buffer: buffer, drainPerSecond: drainPerSecond)
+                sink.start()
+                Thread.sleep(forTimeInterval: 0.02)
+                let sender = try VideoSender(host: "127.0.0.1", port: port)
+                let start = now()
+                let held = hand(sender)
+                let wall = now() - start
+                // Whatever is still in flight is read by a link that carries a
+                // finite number of bytes a second, so give it the time it needs
+                // to drain what the socket kept.
+                Thread.sleep(forTimeInterval: settle)
+                let got = sink.stop()
+                return (held, wall, longestRun(got.stamps), bunched(got.stamps), got.count)
+            } catch {
+                say("  FAIL: pacing: " + String(describing: error))
+                return (0, 0, 0, 0, 0)
+            }
+        }
+        // A link that carries a little more than the pacer paces at, so the
+        // paced case never queues and the burst case is the only thing the
+        // queue ever sees.
+        let bottleneck: Double = wireRate / 1_224 * 1.15
+        let queueSettle = 0.2
+
+        var ok = true
+        func report(_ name: String, _ line: String) { say("  " + name + ": " + line) }
+
+        // 1. The exempted keyframe: one loop, every datagram, no pacing at all.
+        let before = measure(port: 47_196, buffer: 8 * 1024 * 1024, drainPerSecond: 0) { sender in
+            let start = now()
+            sender.send(fragments)
+            return now() - start
+        }
+        let beforeBottleneck = measure(port: 47_195, buffer: 32 * 1024, drainPerSecond: bottleneck, settle: queueSettle) { sender in
+            let start = now()
+            sender.send(fragments)
+            return now() - start
+        }
+        report("keyframe exempt", String(format: "held %.1f ms, %.1f ms on the wire, %d back to back, %.0f%% of gaps under 0.5 ms, %d/%d through an 8 MB socket, %d/%d through a 32 KB bottleneck",
+                                         before.held * 1000, before.wall * 1000, before.run, before.bunched * 100,
+                                         before.received, fragments.count,
+                                         beforeBottleneck.received, fragments.count))
+
+        // 2. The obvious fix: wait for the deficit, capped, then send it all.
+        //    Reproduces what spend(_:maxWait:) computed, on a full allowance.
+        let capacity = max(64 * 1024, wireRate / Double(settings.frameRate) * 6)
+        let naiveWait = min(max(0, Double(wireBytes) - capacity) / wireRate, 0.12)
+        let naive = measure(port: 47_194, buffer: 8 * 1024 * 1024, drainPerSecond: 0) { sender in
+            let start = now()
+            Thread.sleep(forTimeInterval: naiveWait)
+            sender.send(fragments)
+            return now() - start
+        }
+        let naiveBottleneck = measure(port: 47_193, buffer: 32 * 1024, drainPerSecond: bottleneck, settle: queueSettle) { sender in
+            let start = now()
+            Thread.sleep(forTimeInterval: naiveWait)
+            sender.send(fragments)
+            return now() - start
+        }
+        report("maxWait raised", String(format: "held %.1f ms, %.1f ms on the wire, %d back to back, %.0f%% of gaps under 0.5 ms, %d/%d through an 8 MB socket, %d/%d through a 32 KB bottleneck",
+                                        naive.held * 1000, naive.wall * 1000, naive.run, naive.bunched * 100,
+                                        naive.received, fragments.count,
+                                        naiveBottleneck.received, fragments.count))
+
+        // 3. The pacer, as it now is: the keyframe is submitted - which is all
+        //    the encode queue does with it - and the wire is paced.
+        let after = measure(port: 47_192, buffer: 8 * 1024 * 1024, drainPerSecond: 0, settle: 0.1) { sender in
+            let start = now()
+            pacer.send(fragments, through: sender)
+            let held = now() - start
+            // Waiting for the wire to go idle is the probe's business, not the
+            // encode queue's: the wall time is measured, the hold is not.
+            _ = pacer.waitUntilIdle(10)
+            return held
+        }
+        let afterBottleneck = measure(port: 47_191, buffer: 32 * 1024, drainPerSecond: bottleneck, settle: queueSettle) { sender in
+            let start = now()
+            pacer.send(fragments, through: sender)
+            _ = pacer.waitUntilIdle(10)
+            return now() - start
+        }
+        report("keyframe paced", String(format: "held %.2f ms, %.1f ms on the wire, %d back to back, %.1f%% of gaps under 0.5 ms, %d/%d through an 8 MB socket, %d/%d through a 32 KB bottleneck",
+                                        after.held * 1000, afterBottleneck.wall * 1000, after.run, after.bunched * 100,
+                                        after.received, fragments.count,
+                                        afterBottleneck.received, fragments.count))
+
+        // 4. And what the encode queue does while that 400 ms is on the wire:
+        //    one capture interval at a time, through the gate the session runs.
+        var skipped = 0
+        var submitted = 0
+        var loopReceived = 0
+        let cadenceLoop = measure(port: 47_189, buffer: 8 * 1024 * 1024, drainPerSecond: 0, settle: 0.1) { sender in
+            var worst = 0.0
+            var start = now()
+            pacer.send(fragments, through: sender)
+            worst = max(worst, now() - start)
+            for _ in 0..<24 {
+                Thread.sleep(forTimeInterval: 1.0 / 60)
+                start = now()
+                if pacer.isBusy {
+                    skipped += 1
+                } else {
+                    submitted += 1
+                    pacer.send(delta, through: sender)
+                }
+                worst = max(worst, now() - start)
+            }
+            _ = pacer.waitUntilIdle(10)
+            return worst
+        }
+        loopReceived = cadenceLoop.received
+        report("encode queue during that frame", String(format: "%d capture intervals, %d pictures skipped before encoding, %d encoded, worst hold %.2f ms, %d datagrams arrived",
+                                                        24, skipped, submitted, cadenceLoop.held * 1000, loopReceived))
+
+        // 4. The case the fix must not break: an ordinary stream, one frame per
+        //    refresh, all of it within the allowance. Every frame has to leave
+        //    at once and the wire must never still be carrying the last one,
+        //    because that is when the encode queue starts skipping pictures.
+        var steady = 0
+        var steadySkipped = 0
+        var steadyReceived = 0
+        let cadence = 1.0 / 60
+        var index: UInt32 = 10
+        let steadyRun = measure(port: 47_190, buffer: 8 * 1024 * 1024, drainPerSecond: 0, settle: 0.1) { sender in
+            var worst = 0.0
+            for _ in 0..<40 {
+                Thread.sleep(forTimeInterval: cadence)
+                let start = now()
+                if pacer.isBusy {
+                    steadySkipped += 1
+                } else {
+                    let frame = VideoFragmenter.fragments(for: Data(count: 14_000),
+                                                          frameIndex: index, timestampMicros: 0,
+                                                          keyframe: false, mtu: settings.packetSize,
+                                                          parityOverhead: settings.fecOverhead)
+                    index &+= 1
+                    steady += frame.count
+                    pacer.send(frame, through: sender)
+                }
+                worst = max(worst, now() - start)
+            }
+            _ = pacer.waitUntilIdle(2)
+            return worst
+        }
+        steadyReceived = steadyRun.received
+        report("steady stream", String(format: "40 frames at 60 Hz, %d datagrams, %d pictures skipped, %d/%d datagrams through the socket, worst hold %.2f ms",
+                                       steady, steadySkipped, steadyReceived, steady, steadyRun.held * 1000))
+
+        // The gate: the same frame, and the three paths it could take. The old
+        // one has to look like the defect or the instrument is blind.
+        if before.run < 200 {
+            say("  FAIL: the exempted keyframe did not arrive as one burst (" + String(before.run) + ")")
+            ok = false
+        }
+        if before.received != fragments.count {
+            say("  FAIL: pacing: an 8 MB socket lost datagrams it should have kept")
+            ok = false
+        }
+        // A quarter of the frame is the line: the queue is 32 KB, so a burst
+        // that kept more than that did not meet a bottleneck at all.
+        if beforeBottleneck.received > fragments.count / 4 {
+            say("  FAIL: the bottleneck kept " + String(beforeBottleneck.received)
+                + " of a burst, so it is not measuring one")
+            ok = false
+        }
+        if naive.run < 200 || naiveBottleneck.received > fragments.count / 4 {
+            say("  FAIL: the raised maxWait neither paced the frame nor lost it, so the row is wrong")
+            ok = false
+        }
+        // A paced frame is one datagram per 1.45 ms; a burst is every gap under
+        // half a millisecond. The share is the robust reading of the two (the
+        // reader is a thread on the same Mac and can bunch a handful), so the
+        // run is allowed the artefacts and the share is not.
+        if after.run > 16 || after.bunched > 0.2 {
+            say("  FAIL: the paced keyframe arrived " + String(after.run) + " back to back, "
+                + String(format: "%.0f%%", after.bunched * 100) + " of its gaps under 0.5 ms")
+            ok = false
+        }
+        if before.bunched < 0.9 || naive.bunched < 0.9 {
+            say("  FAIL: the unpaced frame did not arrive as a burst, so the instrument cannot see one")
+            ok = false
+        }
+        // The paced send has to take about the wire time its own bytes are
+        // worth: faster means it was not paced, much slower means the pacer is
+        // adding waiting of its own.
+        if afterBottleneck.wall < wireTime * 0.85 || afterBottleneck.wall > wireTime * 1.6 {
+            say("  FAIL: the paced send took " + String(format: "%.0f", afterBottleneck.wall * 1000)
+                + " ms for " + String(format: "%.0f", wireTime * 1000) + " ms of wire time")
+            ok = false
+        }
+        // The keyframe's datagrams plus whatever delta frames the cadence loop
+        // managed to submit, counted rather than expected.
+        if after.received != fragments.count {
+            say("  FAIL: the paced keyframe arrived as " + String(after.received)
+                + " datagrams, not " + String(fragments.count))
+            ok = false
+        }
+        if loopReceived != fragments.count + submitted * delta.count {
+            say("  FAIL: the cadence loop's keyframe arrived as " + String(loopReceived)
+                + " datagrams, not " + String(fragments.count + submitted * delta.count))
+            ok = false
+        }
+        if afterBottleneck.received != fragments.count {
+            say("  FAIL: the paced keyframe lost " + String(fragments.count - afterBottleneck.received)
+                + " datagrams through the bottleneck")
+            ok = false
+        }
+        if steadySkipped != 0 {
+            say("  FAIL: the wire was still busy for " + String(steadySkipped)
+                + " of 40 ordinary frames, so an ordinary frame waits")
+            ok = false
+        }
+        if steadyReceived != steady || steady == 0 {
+            say("  FAIL: the steady stream lost " + String(steady - steadyReceived) + " datagrams")
+            ok = false
+        }
+        // The encode queue's exposure. A queue hop is microseconds; the bound is
+        // five milliseconds, so a machine under load still fails this gate only
+        // if something is actually wrong.
+        if after.held > 0.005 {
+            say("  FAIL: the encode queue was held " + String(format: "%.1f", after.held * 1000)
+                + " ms for one frame's submit")
+            ok = false
+        }
+        if skipped == 0 {
+            say("  FAIL: the wire was never busy during the capture cadence, so the gate was not exercised")
+            ok = false
+        }
+        return ok
+    }
+
+    /// Share of datagrams that arrived less than a gap after the one before
+    /// them, which is the same question as longestRun asked of the whole frame
+    /// instead of its worst moment.
+    ///
+    /// It exists because the reader is a thread on the same Mac as the pacer:
+    /// if it is descheduled for a few milliseconds it wakes holding several
+    /// datagrams and stamps them microseconds apart, which reads as a burst
+    /// that was never sent. The share of datagrams affected is a couple of
+    /// percent and the longest run of a paced frame stays in single digits,
+    /// where a real burst has every gap under the threshold.
+    private static func bunched(_ stamps: [Double], gap: Double = 0.0005) -> Double {
+        guard stamps.count > 1 else { return 0 }
+        var caught = 0
+        for i in 1..<stamps.count where (stamps[i] - stamps[i - 1]) < gap { caught += 1 }
+        return Double(caught) / Double(stamps.count - 1)
+    }
+
+    /// Longest run of datagrams that arrived with less than a gap between them:
+    /// what "back to back" means on the far side of a socket.
+    private static func longestRun(_ stamps: [Double], gap: Double = 0.0005) -> Int {
+        guard !stamps.isEmpty else { return 0 }
+        var longest = 1
+        var run = 1
+        for i in 1..<stamps.count {
+            run = (stamps[i] - stamps[i - 1]) < gap ? run + 1 : 1
+            if run > longest { longest = run }
+        }
+        return longest
+    }
+
+    /// The far end of the link for the pacing measurement: a UDP socket and a
+    /// reader whose cadence is the link's.
+    ///
+    /// A drain rate of zero reads as fast as the machine can and timestamps
+    /// every datagram, which is how the send itself is observed. A number means
+    /// the socket is the queue in front of a link that only carries that much:
+    /// 32 KB at 6.5 Mbps is the bottleneck the audit describes, and what does
+    /// not fit is dropped exactly as a router drops it.
+    private final class PacingSink {
+        private let fd: Int32
+        private let lock = NSLock()
+        private var stamps: [Double] = []
+        private var running = true
+        private let finished = DispatchSemaphore(value: 0)
+        private let drainPerSecond: Double
+
+        init(port: UInt16, buffer: Int32, drainPerSecond: Double) throws {
+            self.drainPerSecond = drainPerSecond
+            let s = socket(AF_INET, SOCK_DGRAM, 0)
+            guard s >= 0 else { throw TransportError.socket(errno) }
+            var one: Int32 = 1
+            setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, socklen_t(MemoryLayout<Int32>.size))
+            var want = buffer
+            setsockopt(s, SOL_SOCKET, SO_RCVBUF, &want, socklen_t(MemoryLayout<Int32>.size))
+            var addr = sockaddr_in()
+            addr.sin_family = sa_family_t(AF_INET)
+            addr.sin_port = port.bigEndian
+            addr.sin_addr.s_addr = inet_addr("127.0.0.1")
+            let ok = withUnsafePointer(to: &addr) { pointer in
+                pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    Darwin.bind(s, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
+            guard ok == 0 else {
+                let e = errno; Darwin.close(s); throw TransportError.bind(e)
+            }
+            fd = s
+        }
+
+        func start() {
+            DispatchQueue.global(qos: .userInteractive).async { [self] in
+                var chunk = [UInt8](repeating: 0, count: 2_048)
+                var next = Date()
+                let interval = drainPerSecond > 0 ? 1 / drainPerSecond : 0
+                while true {
+                    lock.lock(); let alive = running; lock.unlock()
+                    guard alive else { break }
+                    if interval > 0 {
+                        let clock = Date()
+                        if clock < next { usleep(200); continue }
+                        next = clock.addingTimeInterval(interval)
+                    }
+                    if recv(fd, &chunk, chunk.count, MSG_DONTWAIT) > 0 {
+                        lock.lock()
+                        stamps.append(Double(DispatchTime.now().uptimeNanoseconds) / 1_000_000_000)
+                        lock.unlock()
+                    }
+                }
+                finished.signal()
+            }
+        }
+
+        func stop() -> (count: Int, stamps: [Double]) {
+            lock.lock(); running = false; lock.unlock()
+            _ = finished.wait(timeout: .now() + 2)
+            lock.lock()
+            let caught = stamps.sorted()
+            lock.unlock()
+            Darwin.close(fd)
+            return (caught.count, caught)
         }
     }
 

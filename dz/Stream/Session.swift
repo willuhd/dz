@@ -73,9 +73,10 @@ final class HostSession {
     var onVideoSizeChange: ((NSSize) -> Void)?
 
     private var lastEncodeMicros: UInt64 = 0
-    /// Shapes a frame's bytes into the link. Rebuilt with the encoder, because
-    /// both come from the same profile, and only ever touched on the encode
-    /// queue.
+    /// Shapes a frame's bytes into the link. One for the life of the session
+    /// and retuned with the profile rather than replaced, because it owns the
+    /// thread that paces the wire and a second one would interleave two frames
+    /// on the same socket. Only ever touched on the encode queue.
     private var pacer: Pacer?
     /// Sizes parity and the rate from what the client measured. Written from
     /// the control thread and read from the encode queue, so it is behind
@@ -272,6 +273,9 @@ final class HostSession {
         encodeQueue.sync {
             source?.stop()
             source = nil
+            // Nothing to send to, so a frame still being paced stops here
+            // rather than trickling out to a peer that has gone.
+            pacer?.cancel()
             // Tell the encoder the stream is over before releasing it, or it
             // deinits with a picture outstanding and complains.
             if let encoder { for packet in (try? encoder.finish()) ?? [] { _ = packet } }
@@ -322,7 +326,7 @@ final class HostSession {
             // pictures still go out and it does not deinit with one outstanding.
             _ = try? self.encoder?.finish()
             self.encoder = replacement
-            self.pacer = Pacer(settings: next)
+            self.applyPacing(next)
             self.stateLock.lock()
             self.appliedBitrate = next.bitrate
             self.stateLock.unlock()
@@ -412,6 +416,24 @@ final class HostSession {
         return accepted
     }
 
+    /// Applies a profile to the pacer, creating it the first time.
+    ///
+    /// The counters are wired here because they are counted by the pacer as the
+    /// datagrams actually leave, on its own thread, which is the only place
+    /// that knows what was sent rather than what was handed over.
+    private func applyPacing(_ settings: StreamSettings) {
+        if let pacer { pacer.retune(settings: settings); return }
+        guard let created = Pacer(settings: settings) else { return }
+        created.onSent = { [weak self] packets, bytes in
+            guard let self else { return }
+            self.stateLock.lock()
+            self.packetsSent += packets
+            self.bytesSent += bytes
+            self.stateLock.unlock()
+        }
+        pacer = created
+    }
+
     private func rebuild(with accepted: StreamSettings, display: CGDirectDisplayID) throws {
         stateLock.lock(); captureGeneration &+= 1; let generation = captureGeneration; stateLock.unlock()
         source?.stop()
@@ -444,7 +466,7 @@ final class HostSession {
         encoder = nextEncoder
         source = nextSource
         lastEncodeMicros = 0
-        pacer = Pacer(settings: accepted)
+        applyPacing(accepted)
         nextSource.onFrame = { [weak self] buffer in
             guard let self else { return }
             self.enqueueFrame(buffer, generation: generation)
@@ -532,6 +554,18 @@ final class HostSession {
         stateLock.unlock()
         guard active, currentSender() != nil, let currentEncoder else { return }
 
+        // A wire still carrying a frame cannot take another one. The picture is
+        // skipped here, before the encoder touches it: the encoder advances its
+        // references whether or not the bytes reach the socket, so a frame
+        // encoded and then dropped would leave the client decoding against a
+        // picture it never had - which costs a keyframe and a round trip, the
+        // exact cost the pacer exists to remove. Skipping the capture instead
+        // leaves the chain intact and the next picture is the freshest one.
+        if pacer?.isBusy == true {
+            stateLock.lock(); framesSkipped += 1; skippedBusy += 1; stateLock.unlock()
+            return
+        }
+
         let nowMicros = DispatchTime.now().uptimeNanoseconds / 1000
         let interval = UInt64(1_000_000 / max(1, currentSettings.frameRate))
         // Two milliseconds of slack. Without it, a frame delivered a hair early
@@ -585,27 +619,29 @@ final class HostSession {
                                                           keyframe: keyframe,
                                                           mtu: currentSettings.packetSize,
                                                           parityOverhead: parity)
-                // A keyframe is the recovery path, so it is never held back:
-                // it is already a burst, and slowing it delays the one frame
-                // that makes the picture correct again. Everything else leaves
-                // at the configured rate, so a still screen that suddenly moves
-                // cannot push a second's worth of datagrams into a queue that
-                // is already full.
-                let wireBytes = fragments.reduce(0) { $0 + VideoPacket.headerSize + $1.payload.count }
-                if keyframe {
-                    sender?.send(fragments)
-                } else {
-                    pacer?.spend(wireBytes)
-                    sender?.send(fragments)
+                // Every frame goes through the pacer, keyframes included.
+                // A keyframe is exempt nowhere: being "already a burst" is the
+                // reason it needs shaping rather than the reason it does not.
+                // A frame that fits the allowance leaves at once, so an
+                // ordinary frame never waits; one that does not is spread over
+                // its own wire time by the pacer's thread, and the encode queue
+                // is not held while that runs.
+                if let pacer, let sender {
+                    pacer.send(fragments, through: sender)
+                } else if let sender {
+                    // No profile to pace against: the frame goes as it is, and
+                    // the readout is counted here because there is no pacer to
+                    // count it.
+                    sender.send(fragments)
+                    let wireBytes = fragments.reduce(0) { $0 + VideoPacket.headerSize + $1.payload.count }
+                    stateLock.lock()
+                    packetsSent += fragments.count
+                    bytesSent += wireBytes
+                    stateLock.unlock()
                 }
-                // What actually left, counted from the datagrams themselves.
-                // The old figure charged one header per packet and no parity
-                // payload, so the readout sat about 20% under the wire rate and
-                // read as if the link were doing better than it was.
-                stateLock.lock()
-                packetsSent += fragments.count
-                bytesSent += wireBytes
-                stateLock.unlock()
+                // Otherwise packetsSent and bytesSent are counted by the pacer
+                // as each datagram actually leaves, so the readout is what left
+                // rather than what was handed over.
             }
             frameIndex &+= 1
             stateLock.lock(); framesSent += 1; windowFrames += 1; stateLock.unlock()
@@ -624,6 +660,7 @@ final class HostSession {
         encodeQueue.sync {
             source?.stop()
             source = nil
+            pacer?.cancel()
             // Tell the encoder the stream is over before releasing it, or it
             // deinits with a picture outstanding and complains.
             if let encoder { for packet in (try? encoder.finish()) ?? [] { _ = packet } }
