@@ -40,6 +40,7 @@ enum SelfTest {
         if !audioPathTest() { failures += 1 }
         if !inputCodecTest() { failures += 1 }
         if !keyframeTest() { failures += 1 }
+        if !intraPeriodTest() { failures += 1 }
         if !renderTest() { failures += 1 }
         if !qualityTest() { failures += 1 }
 
@@ -1321,6 +1322,111 @@ enum SelfTest {
             say("  FAIL: keyframe: " + String(describing: error))
             return false
         }
+    }
+
+    // MARK: - the periodic intra
+
+    /// The period, proved by counting instead of by trusting the number that
+    /// went into the encoder.
+    ///
+    /// `intraPeriodSeconds` bounds how long a client that cannot ask for a
+    /// refresh waits, and nothing else here would notice it going wrong: the
+    /// picture still arrives, just later than the recovery design assumes. SVT
+    /// places the periodic intra where
+    /// `picture_number % (intra_period_length + 1) == 0`, so the distance
+    /// between two of them is one more than the number the encoder was handed.
+    /// That off-by-one is asserted rather than assumed - it is a frame of the
+    /// bound, and it is the sort of detail that is easy to be wrong about in a
+    /// comment.
+    ///
+    /// Two frame rates, because the constant is in seconds and the encoder is
+    /// given frames: the two agree only if the conversion is right, and a run
+    /// long enough to cross two periods is the only thing that can tell. Cheap
+    /// on purpose - a small picture at a low frame rate - so it can afford to be
+    /// in every self test.
+    private static func intraPeriodTest() -> Bool {
+        var ok = true
+        var summary: [String] = []
+        // The period this app ships, written out rather than read off
+        // `AV1Encoder.intraPeriodSeconds`, or this would only restate the
+        // constant instead of testing it. Moving the period is meant to turn
+        // this red so that it moves here, in the same commit, on purpose.
+        let shippedSeconds = 10
+        if AV1Encoder.intraPeriodSeconds != shippedSeconds {
+            say("  FAIL: periodic intra: the encoder's period is "
+                + String(AV1Encoder.intraPeriodSeconds) + " s, and this test states "
+                + String(shippedSeconds) + " s")
+            ok = false
+        }
+        for frameRate in [10, 20] {
+            var settings = StreamSettings()
+            settings.width = 320
+            settings.height = 240
+            settings.frameRate = frameRate
+            settings.bitrate = 800_000
+            settings.preset = 10
+            settings.rateControl = .cbr
+            settings.fecOverhead = 0
+            guard let clean = try? settings.validated(),
+                  let encoder = try? AV1Encoder(settings: clean) else {
+                say("  FAIL: periodic intra: no encoder at " + String(frameRate) + " fps")
+                return false
+            }
+            let width = clean.width, height = clean.height
+            let luma = width * height, chroma = (width / 2) * (height / 2)
+            var frame = [UInt8](repeating: 236, count: luma + chroma * 2)
+            for i in 0..<(chroma * 2) { frame[luma + i] = 128 }
+            // A bar that moves three pixels a frame: every picture differs, the
+            // histogram does not, so none of this is a scene change that SVT
+            // could turn into extra intras.
+            let gap = frameRate * shippedSeconds + 1
+            let frames = 2 * gap + 3
+            var keyframes: [Int] = []
+            var empty = 0
+            for index in 0..<frames {
+                let bar = (index * 3) % width
+                for y in 0..<height {
+                    let row = y * width
+                    for x in 0..<width { frame[row + x] = 236 }
+                    for step in 0..<40 where bar + step < width { frame[row + bar + step] = 30 }
+                }
+                do {
+                    let packets = try frame.withUnsafeMutableBytes {
+                        try encoder.encode(i420: $0.baseAddress!)
+                    }
+                    if packets.isEmpty {
+                        empty += 1
+                    } else if encoder.lastPacketWasKeyframe {
+                        keyframes.append(index)
+                    }
+                } catch {
+                    say("  FAIL: periodic intra: " + String(describing: error))
+                    return false
+                }
+            }
+            let expected = Array(stride(from: 0, to: frames, by: gap))
+            let atFiveSeconds = Array(stride(from: 0, to: frames, by: frameRate * 5 + 1))
+            summary.append(String(frameRate) + " fps: "
+                           + keyframes.map(String.init).joined(separator: ", ")
+                           + " (every " + String(format: "%.2f", Double(gap) / Double(frameRate)) + " s)")
+            if keyframes != expected {
+                say("  FAIL: periodic intra at " + String(frameRate) + " fps: keyframes at ["
+                    + keyframes.map(String.init).joined(separator: ", ") + "], not ["
+                    + expected.map(String.init).joined(separator: ", ") + "] - a "
+                    + String(shippedSeconds) + " s period is one every "
+                    + String(gap) + " pictures; a 5 s period would have been one every "
+                    + String(frameRate * 5 + 1) + " ("
+                    + atFiveSeconds.map(String.init).joined(separator: ", ") + ")")
+                ok = false
+            }
+            if empty > 0 {
+                say("  FAIL: periodic intra: " + String(empty) + " pictures produced no packet at "
+                    + String(frameRate) + " fps, so the keyframes cannot be placed")
+                ok = false
+            }
+        }
+        if ok { say("  periodic intra: " + summary.joined(separator: "; ")) }
+        return ok
     }
 
     // MARK: - input wire format

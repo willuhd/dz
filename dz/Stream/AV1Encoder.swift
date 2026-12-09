@@ -66,6 +66,41 @@ final class AV1Encoder {
     /// desktop through both and this is worth 3 dB at the same bitrate, which
     /// is the difference between text that is legible and text that is not.
     static let screenContentMode = true
+    /// Seconds between the keyframes the encoder emits whether or not anyone
+    /// asked for one: the floor of the recovery design, not its fast path.
+    ///
+    /// The fast path is `requestKeyframe`. A client that loses a frame asks over
+    /// the control channel and the next picture is an intra. That request used
+    /// to queue behind audio and clipboard payloads on the same stream and took
+    /// 1324 ms during an 8 MB paste; both have since left it (5a7f6af,
+    /// c573cebc) and the same instrument reads 8 ms. So the periodic intra is
+    /// what catches a client that cannot ask at all - no control channel, a peer
+    /// that has gone away - and this number is the whole of that wait.
+    ///
+    /// Ten seconds, measured rather than picked. At the profile this app ships
+    /// (1920x1080, 75 fps, 8 Mbps CBR, preset 10, screen content on, tune PSNR)
+    /// the periodic intras are 20.96% of the encoded bytes at a 5 s period and
+    /// 10.47% at 10 s: 1672 -> 836 kbps of an 8 Mbps budget spent on frames
+    /// that exist only to be a starting point. Measured over 4800 frames (64 s
+    /// of stream) per run at each period, summing the keyframe bytes against
+    /// the total. The per-intra size is the same at both (1.10-1.13 MB), so the
+    /// saving is exactly the count and the share halves.
+    ///
+    /// A constant, not a setting. Nothing in the measurement wants another value
+    /// for another profile: the cost of one intra does not depend on how often
+    /// it comes, so the share is proportional to 1/period at every resolution,
+    /// frame rate and bitrate the app runs at.
+    ///
+    /// Two things about that measurement worth knowing. SVT cannot invalidate a
+    /// reference frame without an intra picture (AUDIT #4 on the board), so the
+    /// periodic one cannot be removed, only spaced. And the intra it produces on
+    /// `requestKeyframe` is currently crushed at this profile - measured at
+    /// 2116 bytes and 8.97 dB against the 46 dB the stream holds, at every point
+    /// in the GOP and with a fresh decoder, identically before this period
+    /// changed. That is the request path's own defect, and until it is fixed the
+    /// periodic intra here is the only refresh known to produce a usable
+    /// picture.
+    static let intraPeriodSeconds = 10
 
     init(settings: StreamSettings,
          tune: Int = AV1Encoder.tune,
@@ -100,18 +135,17 @@ final class AV1Encoder {
         cfg.pred_structure = UInt8(lowDelay
                                    ? SVT_AV1_PRED_LOW_DELAY_B.rawValue
                                    : SVT_AV1_PRED_RANDOM_ACCESS.rawValue)
-        // No periodic keyframes. A keyframe is many times the size of a delta
-        // frame, and forcing one every couple of seconds spends the whole
-        // bitrate budget on that frame and starves the ones after it, which is
-        // visible as a hitch and as lower quality everywhere else. The client
-        // asks for one when it actually needs it, which is what a lost frame
-        // is. Sunshine configures libsvtav1 the same way, with keyint=-1.
-        // Five seconds rather than never. No periodic keyframe at all leaves
-        // recovery depending purely on an on-demand one being honoured, and a
-        // client that loses a frame then waits forever asking for the same
-        // thing. Five seconds is rare enough to stop costing quality on every
-        // second and often enough that a stalled client heals on its own.
-        cfg.intra_period_length = Int32(self.settings.frameRate * 5)
+        // No keyframes except the periodic one. A keyframe is many times the
+        // size of a delta frame, and forcing one every couple of seconds spends
+        // the whole bitrate budget on that frame and starves the ones after it,
+        // which is visible as a hitch and as lower quality everywhere else. The
+        // client asks for one when it actually needs it, which is what a lost
+        // frame is. Sunshine configures libsvtav1 the same way, with keyint=-1.
+        // Never is not an option either: recovery would then depend purely on an
+        // on-demand keyframe being honoured, and a client that cannot ask would
+        // never recover at all. So: rarely. How rarely is measured, and the
+        // reasoning is on AV1Encoder.intraPeriodSeconds.
+        cfg.intra_period_length = Int32(self.settings.frameRate * AV1Encoder.intraPeriodSeconds)
         // force_key_frames is deliberately not set: the library rejects it for
         // VBR and resets it to zero for low delay, telling you to use the input
         // picture type instead, which is what requestKeyframe does.
