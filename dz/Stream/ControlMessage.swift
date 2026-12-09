@@ -86,6 +86,16 @@ struct HostSessionState: Codable, Equatable {
     /// that answer, and it cannot be stale - and a host from before this path has
     /// no such field, which reads as nil and changes nothing at either end.
     var clipboardStream: Bool? = nil
+    /// Whether the host reads a clipboard payload packed rather than as base64
+    /// inside a Codable message - and so whether the client should send its own
+    /// copies packed.
+    ///
+    /// Optional in the shape binaryInput and audioUDP are optional: a host from
+    /// before the packed form has no such field, so a client that sees nil keeps
+    /// writing the JSON form, which every version decodes. The two directions
+    /// have a field each because each side says what it can READ, which is the
+    /// only thing the other side needs to know before it writes.
+    var binaryClipboard: Bool? = nil
 }
 
 /// One round trip on the control channel, timed against one clock.
@@ -216,6 +226,17 @@ struct ClientCapabilities: Codable, Equatable {
     /// The client reads an audio frame as a length-prefixed binary message
     /// rather than base64 inside JSON.
     var binaryAudio: Bool = true
+    /// The client reads a clipboard payload packed - magic, flags, stamp and the
+    /// image as itself - rather than base64 inside JSON, and the host may write
+    /// that form to it.
+    ///
+    /// Offered by every build that can decode it, unconditionally: unlike the
+    /// audio socket and the clipboard port below, this is a decoder rather than
+    /// something that can fail to bind. Optional so a client from before the
+    /// packed form reads as nil, which leaves the host writing JSON to it, and
+    /// so a host from before it ignores the key as it ignores any it does not
+    /// know.
+    var binaryClipboard: Bool? = nil
     /// The client's own audio socket, when it has one, so the host can send
     /// audio there instead of down the control stream.
     ///
@@ -235,6 +256,19 @@ struct ClientCapabilities: Codable, Equatable {
     /// version understands; a client whose port would not bind offers nothing,
     /// which comes to the same thing.
     var clipboardPort: UInt16? = nil
+}
+
+extension ClientCapabilities {
+    /// Whether this client reads the clipboard packed. Absent from a client from
+    /// before the packed form, and absent reads as no: the JSON form is what
+    /// every version decodes, so it is the one a peer that said nothing gets.
+    var readsPackedClipboard: Bool { binaryClipboard == true }
+}
+
+extension HostSessionState {
+    /// The same reading on the other side: whether this host reads the clipboard
+    /// packed, and so whether the client's own copies go out packed.
+    var readsPackedClipboard: Bool { binaryClipboard == true }
 }
 
 enum ControlMessage: Codable {
@@ -369,6 +403,27 @@ enum ControlFraming {
         return out
     }
 
+    /// One clipboard payload, packed or in the JSON form an older peer reads.
+    ///
+    /// The JSON form is what every version understands and is what an unpacked
+    /// call here writes; the packed one exists because base64 inside a Codable
+    /// message paid a third over the wire for an encoding that only made sense
+    /// while the clipboard shared a stream with input. Which one goes out is the
+    /// caller's decision, taken from what the peer said it can read, so this is
+    /// a choice of alphabet rather than a message the peer has to decode.
+    static func encode(clipboard payload: ClipboardPayload, packed: Bool) -> Data? {
+        guard packed else { return encode(.clipboard(payload)) }
+        let body = payload.packed
+        var out = Data(capacity: 4 + body.count)
+        let length = UInt32(body.count)
+        out.append(UInt8(truncatingIfNeeded: length >> 24))
+        out.append(UInt8(truncatingIfNeeded: length >> 16))
+        out.append(UInt8(truncatingIfNeeded: length >> 8))
+        out.append(UInt8(truncatingIfNeeded: length))
+        out.append(body)
+        return out
+    }
+
     static func encode(_ message: ControlMessage) -> Data? {
         guard let body = try? JSONEncoder().encode(message) else { return nil }
         var out = Data(capacity: 4 + body.count)
@@ -408,6 +463,10 @@ enum ControlFraming {
             }
             if body.first == audioMagic {
                 messages.append(.audio(Data(body.dropFirst())))
+                continue
+            }
+            if body.first == ClipboardPayload.packedMagic {
+                if let payload = ClipboardPayload(packed: body) { messages.append(.clipboard(payload)) }
                 continue
             }
             if let message = try? JSONDecoder().decode(ControlMessage.self, from: body) {

@@ -231,8 +231,14 @@ final class ControlChannel {
     func send(capabilities: ClientCapabilities) -> Bool { enqueue(.capabilities(capabilities)) }
     @discardableResult
     func send(stats: SessionStats) -> Bool { enqueue(.stats(stats)) }
+    /// Sends one clipboard payload, packed once the peer has said it reads that
+    /// form. The default is the JSON form, which is what every version decodes.
     @discardableResult
-    func send(clipboard: ClipboardPayload) -> Bool { enqueue(.clipboard(clipboard)) }
+    func send(clipboard: ClipboardPayload, packed: Bool = false) -> Bool {
+        guard let framed = ControlFraming.encode(clipboard: clipboard, packed: packed) else { return false }
+        writeQueue.async { [weak self] in self?.write(framed) }
+        return true
+    }
 
     /// Sends a clipboard payload and says whether the connection took it.
     ///
@@ -242,8 +248,9 @@ final class ControlChannel {
     /// could not finish, which is a paste that did not happen; the caller is the
     /// only one that can send it somewhere else.
     @discardableResult
-    func send(clipboard: ClipboardPayload, then: @escaping (Bool) -> Void) -> Bool {
-        guard let framed = ControlFraming.encode(.clipboard(clipboard)) else {
+    func send(clipboard: ClipboardPayload, packed: Bool = false,
+              then: @escaping (Bool) -> Void) -> Bool {
+        guard let framed = ControlFraming.encode(clipboard: clipboard, packed: packed) else {
             then(false)
             return false
         }
@@ -358,9 +365,9 @@ final class ControlChannel {
 /// A paste is bulk and ordered, so it wants its own connection rather than a
 /// bigger share of the control one: TCP already orders and delivers it, and
 /// nothing latency-critical is queued behind it there. The framing is the
-/// control stream's, unchanged - a four byte length and the same JSON body - so
-/// the payload shape, the size cap and the echo guard are identical on both
-/// paths and a paste that moves here is the same bytes it was. What it does not
+/// control stream's, unchanged - a four byte length and the same body, packed or
+/// JSON - so the payload shape, the size cap and the echo guard are identical on
+/// both paths and a paste that moves here is the same bytes it was. What it does not
 /// carry is every other kind: one it does not know is dropped, which is what
 /// every other addition here does rather than failing the connection.
 ///
@@ -405,15 +412,20 @@ final class ClipboardStream {
     /// A peer is connected, so a paste has somewhere to go.
     var isConnected: Bool { channel.isConnected }
 
+    /// Sends one payload, packed once the peer has said it reads that form. The
+    /// default is the JSON form, which is what every version decodes.
     @discardableResult
-    func send(_ payload: ClipboardPayload) -> Bool { channel.send(clipboard: payload) }
+    func send(_ payload: ClipboardPayload, packed: Bool = false) -> Bool {
+        channel.send(clipboard: payload, packed: packed)
+    }
 
     /// Sends one payload and reports, on the write queue, whether the connection
     /// took it. A false answer has to be retried on the control stream: the
     /// alternative is a paste that vanished.
     @discardableResult
-    func send(_ payload: ClipboardPayload, then: @escaping (Bool) -> Void) -> Bool {
-        channel.send(clipboard: payload, then: then)
+    func send(_ payload: ClipboardPayload, packed: Bool = false,
+              then: @escaping (Bool) -> Void) -> Bool {
+        channel.send(clipboard: payload, packed: packed, then: then)
     }
 
     func close() { channel.close() }

@@ -83,6 +83,10 @@ final class HostSession {
     private var clipboardSenderPort: UInt16 = 0
     /// The client's clipboard port, zero until it advertises one.
     private var clientClipboardPort: UInt16 = 0
+    /// Whether the client reads the clipboard packed. Behind the same lock as
+    /// the port it arrived with, because the clipboard's own queue reads it when
+    /// a paste goes out and the control thread writes it when capabilities land.
+    private var clientBinaryClipboard = false
     /// Where that connection is opened. Its own queue, never the control
     /// thread: a connect that waits for its deadline must not stop input.
     private let clipboardQueue = DispatchQueue(label: "dz.clipboard.connect", qos: .userInitiated)
@@ -203,6 +207,11 @@ final class HostSession {
                                      error: configurationError)
         state.binaryInput = true
         state.rtt = true
+        // What this host reads, not what this session agreed: the packed form is
+        // this build's, and a client that sees it sends its own copies packed. A
+        // host from before it has no such field, and the client keeps writing
+        // JSON, which is what every version decodes.
+        state.binaryClipboard = true
         // What is true, not what was offered. The audio socket exists from the
         // client's bind alone, which says nothing about whether a datagram
         // reaches it, so the second half is the verdict the once-a-second
@@ -249,6 +258,7 @@ final class HostSession {
                 self.clientBinaryAudio = caps.binaryAudio
                 self.clientAudioPort = caps.audioPort ?? 0
                 self.clientClipboardPort = caps.clipboardPort ?? 0
+                self.clientBinaryClipboard = caps.readsPackedClipboard
                 self.stateLock.unlock()
                 self.openAudioSocket()
                 self.openClipboardSocket()
@@ -644,17 +654,23 @@ final class HostSession {
         senderLock.lock()
         let stream = clipboardSender
         senderLock.unlock()
+        // Which alphabet, decided where the paste is handed over and not where
+        // the connection was opened: a client that said it reads the packed form
+        // gets it on either path, and one from before that keeps the JSON.
+        stateLock.lock()
+        let packed = clientBinaryClipboard
+        stateLock.unlock()
         // A connection that is up is not a connection that will take the frame:
         // the write is asynchronous, and the one that fails closes the
         // connection and loses the paste with it. So this one paste is retried
         // on the stream that always carries it, which is the difference between
         // a clipboard that is slower than it was and one that is silent.
-        if let stream, stream.isConnected, stream.send(payload, then: { [weak self] sent in
+        if let stream, stream.isConnected, stream.send(payload, packed: packed, then: { [weak self] sent in
             guard !sent else { return }
             NSLog("dz: the clipboard connection did not take the paste; sending it on the control stream")
-            _ = self?.control?.send(clipboard: payload)
+            _ = self?.control?.send(clipboard: payload, packed: packed)
         }) { return }
-        _ = control?.send(clipboard: payload)
+        _ = control?.send(clipboard: payload, packed: packed)
     }
 
     private func currentAudioSender() -> AudioSender? {
@@ -1436,13 +1452,19 @@ final class ClientSession {
     /// it. The other end applies a paste whichever stream it arrives on, so one
     /// that races the connection opening is applied rather than lost.
     private func sendClipboard(_ payload: ClipboardPayload) {
+        // What the host said it reads, not what this client can write: a host
+        // from before the packed form has no such field, and the JSON form is
+        // what it decodes.
+        stateLock.lock()
+        let packed = hostState?.readsPackedClipboard == true
+        stateLock.unlock()
         if let clipboardStream, clipboardStream.isConnected,
-           clipboardStream.send(payload, then: { [weak self] sent in
+           clipboardStream.send(payload, packed: packed, then: { [weak self] sent in
                guard !sent else { return }
                NSLog("dz: the clipboard connection did not take the paste; sending it on the control stream")
-               _ = self?.control.send(clipboard: payload)
+               _ = self?.control.send(clipboard: payload, packed: packed)
            }) { return }
-        _ = control.send(clipboard: payload)
+        _ = control.send(clipboard: payload, packed: packed)
     }
 
     /// Releases the pointer, for a user who needs out of a fullscreen session.
@@ -1456,8 +1478,11 @@ final class ClientSession {
         // What this client can read, before anything is asked of the host. The
         // audio socket and the clipboard port are offered only when they
         // actually bound, so a host that takes up either offer is sending to
-        // something that is listening.
+        // something that is listening; the packed clipboard is offered
+        // unconditionally, because it is a decoder and there is nothing for it
+        // to fail to bind.
         _ = control.send(capabilities: ClientCapabilities(
+            binaryClipboard: true,
             audioPort: audioReceiver == nil ? nil : audioPort,
             clipboardPort: clipboardStream == nil ? nil : clipboardPort))
         // The clipboard's connection waits for the host here. The accept blocks,

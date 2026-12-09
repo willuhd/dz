@@ -21,6 +21,14 @@
 //  pasteboard rather than data, so it cannot cross the wire, and replacing it
 //  would throw away what the user just copied.
 //
+//  How it travels is packed, as itself, behind what the peer says it reads. The
+//  payload used to cross as base64 inside a Codable message - an encoding that
+//  was only there because the clipboard shared a stream with input - and an 8 MB
+//  screenshot paid 2,796,204 bytes of alphabet for it. The JSON form is still
+//  what a peer from before this reads, and is still what an unpacked send
+//  writes; what is packed is the same clip, so the digest and the cap are
+//  untouched.
+//
 
 import Cocoa
 
@@ -45,6 +53,124 @@ struct ClipboardPayload: Codable, Equatable {
         }
         return hasher.finalize()
     }
+}
+
+// MARK: – packed wire format
+
+/// The payload as the wire carries it: magic, flags, stamp, then whichever of
+/// the two flavours it holds, each given its length.
+///
+/// The JSON form is a Codable message with the image base64 inside it. That is a
+/// third of the alphabet on top of every byte of the image, and it is there for
+/// a reason that stopped being true when the clipboard got a connection of its
+/// own: it made the payload something a message stream could carry. An 8 MB
+/// screenshot framed as JSON is 11,184,874 bytes, of which 2,796,204 is base64
+/// and 58 is key names and quotes; packed it is 8,388,626, of which 14 is the
+/// header that replaces them and 4 is the frame length both forms carry.
+///
+/// What is written is exactly what the struct holds - the same text, the same
+/// PNG, the same stamp - so the digest that identifies a clip and the cap in
+/// front of it are unchanged. Only the alphabet and the keys around it are.
+extension ClipboardPayload {
+    /// Marks a frame as one packed payload. JSON always starts with '{'.
+    static let packedMagic: UInt8 = 0xB3
+    /// Magic, flags and stamp, before the first length.
+    static let packedHeader = 10
+    /// The header and one length: what a payload costs before its own bytes.
+    static let packedOverhead = packedHeader + 4
+
+    private static let textFlag: UInt8 = 1 << 0
+    private static let imageFlag: UInt8 = 1 << 1
+
+    /// The payload, without a frame around it.
+    ///
+    /// Both flavours are length-prefixed rather than ordered by presence alone,
+    /// so a body that is not one stops parsing where a field ends instead of
+    /// reading an image out of the middle of the text. The lengths are 32-bit
+    /// and the cap in front of this is 12 MB, so nothing truncates silently.
+    var packed: Data {
+        let textBytes: Data? = text.map { Data($0.utf8) }
+        let imageBytes = imagePNG
+        var flags: UInt8 = 0
+        if textBytes != nil { flags |= Self.textFlag }
+        if imageBytes != nil { flags |= Self.imageFlag }
+        var out = Data(capacity: Self.packedOverhead
+                       + (textBytes?.count ?? 0) + (imageBytes?.count ?? 0))
+        out.append(Self.packedMagic)
+        out.append(flags)
+        Self.store(stamp, into: &out)
+        for part in [textBytes, imageBytes].compactMap({ $0 }) {
+            Self.store(UInt32(part.count), into: &out)
+            out.append(part)
+        }
+        return out
+    }
+
+    /// Reads back what the packed form wrote, or nil for a body that is not one.
+    ///
+    /// A body that does not parse is skipped by the reader rather than ending
+    /// the connection, which is the same treatment every message kind gets when
+    /// a peer cannot read it. The shortest valid body is the header alone - a
+    /// clip holding neither flavour, which the pasteboard read never produces
+    /// but the format should still carry rather than lose - and a flag that
+    /// promises bytes the body does not have ends the parse instead of reading
+    /// past it.
+    init?(packed body: Data) {
+        let start = body.startIndex
+        let end = body.endIndex
+        guard body.count >= Self.packedHeader, body[start] == Self.packedMagic else { return nil }
+        let flags = body[start + 1]
+        guard flags & ~(Self.textFlag | Self.imageFlag) == 0 else { return nil }
+        var stamp: UInt64 = 0
+        for offset in 0..<8 { stamp = stamp << 8 | UInt64(body[start + 2 + offset]) }
+        var cursor = start + Self.packedHeader
+        // The next length and the bytes it names, or nil if the body stops short.
+        func take() -> Data? {
+            guard end - cursor >= 4 else { return nil }
+            var length = 0
+            for offset in 0..<4 { length = length << 8 | Int(body[cursor + offset]) }
+            cursor += 4
+            guard end - cursor >= length else { return nil }
+            defer { cursor += length }
+            return body.subdata(in: cursor..<(cursor + length))
+        }
+        var text: String?
+        var image: Data?
+        if flags & Self.textFlag != 0 {
+            guard let bytes = take(), let string = String(data: bytes, encoding: .utf8) else { return nil }
+            text = string
+        }
+        if flags & Self.imageFlag != 0 {
+            guard let bytes = take() else { return nil }
+            image = bytes
+        }
+        self.init(text: text, imagePNG: image, stamp: stamp)
+    }
+
+    private static func store(_ value: UInt64, into out: inout Data) {
+        for shift in stride(from: 56, through: 0, by: -8) {
+            out.append(UInt8(truncatingIfNeeded: value >> UInt64(shift)))
+        }
+    }
+
+    private static func store(_ value: UInt32, into out: inout Data) {
+        for shift in stride(from: 24, through: 0, by: -8) {
+            out.append(UInt8(truncatingIfNeeded: value >> UInt32(shift)))
+        }
+    }
+}
+
+extension ClipboardPayload {
+    /// What this clip costs the JSON form, which is the size the cap is about.
+    var jsonEstimate: Int { (text?.utf8.count ?? 0) + (imagePNG?.count ?? 0) * 4 / 3 }
+
+    /// Whether the clip is offered to the peer at all.
+    ///
+    /// Half the frame cap, and deliberately still measured on the JSON form: the
+    /// packed wire is a third smaller, so a cap read from it would take clips
+    /// this one refuses, and this is a change to how the bytes travel rather
+    /// than to which clips sync.
+    var fitsTheChannel: Bool { jsonEstimate < ControlFraming.maxFrameBytes / 2 }
 }
 
 final class ClipboardSync {
@@ -92,8 +218,8 @@ final class ClipboardSync {
         }
         guard let payload = item.payload else { return }
         // Our own write, or the same clip from the other machine's writer.
-        guard payload.digest != knownDigest else { return }
-        knownDigest = payload.digest
+        guard !isEcho(payload) else { return }
+        remember(payload)
         onCopy?(payload)
     }
 
@@ -112,9 +238,8 @@ final class ClipboardSync {
         }
         // Sending more than the channel will carry is worse than not syncing:
         // the peer treats an oversized frame as a broken stream.
-        let estimated = (payload.text?.utf8.count ?? 0) + (payload.imagePNG?.count ?? 0) * 4 / 3
-        guard estimated < ControlFraming.maxFrameBytes / 2 else {
-            NSLog("dz: clipboard item is %d bytes, too large to sync", estimated)
+        guard payload.fitsTheChannel else {
+            NSLog("dz: clipboard item is %d bytes, too large to sync", payload.jsonEstimate)
             return (nil, nil)
         }
         return (payload, nil)
@@ -143,7 +268,7 @@ final class ClipboardSync {
             // again would bump the counter for nothing and hand the peer
             // something to send straight back.
             if let current = item.payload, current.digest == payload.digest {
-                self.knownDigest = payload.digest
+                self.remember(payload)
                 self.lastSeenChange = self.pasteboard.changeCount
                 return
             }
@@ -153,8 +278,19 @@ final class ClipboardSync {
             } else if let png = payload.imagePNG {
                 self.pasteboard.setData(png, forType: .png)
             }
-            self.knownDigest = payload.digest
+            self.remember(payload)
             self.lastSeenChange = self.pasteboard.changeCount
         }
     }
+
+    /// Whether this clip is the one this side last announced or applied.
+    ///
+    /// The echo guard, in the one place both directions read it: the poll skips
+    /// what it says was already announced, and nothing about written out here is
+    /// about which form the clip crossed in - the digest is over the bytes, and
+    /// the packed wire carries the same bytes.
+    func isEcho(_ payload: ClipboardPayload) -> Bool { payload.digest == knownDigest }
+
+    /// The clip this side last announced or applied, whichever it was.
+    func remember(_ payload: ClipboardPayload) { knownDigest = payload.digest }
 }

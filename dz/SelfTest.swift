@@ -35,6 +35,7 @@ enum SelfTest {
         if !largeFrameTest() { failures += 1 }
         if !clipboardTest() { failures += 1 }
         if !clipboardPathTest() { failures += 1 }
+        if !clipboardPackedTest() { failures += 1 }
         if !orderingTest() { failures += 1 }
         if !audioTest() { failures += 1 }
         if !audioPathTest() { failures += 1 }
@@ -2388,6 +2389,380 @@ enum SelfTest {
         return ok
     }
 
+    // MARK: - the clipboard, packed
+
+    /// The paste without the base64.
+    ///
+    /// The clipboard crossed as base64 inside a Codable JSON message, an
+    /// encoding that only existed because the payload shared a stream with
+    /// input, and an 8 MiB screenshot paid 2,796,204 bytes of alphabet for it.
+    /// Behind a capability the same payload now crosses packed: a magic byte,
+    /// flags, the stamp, then the image as itself. The JSON form is kept,
+    /// because it is what a peer from before this decodes.
+    ///
+    /// What this case holds fixed is everything that is not the alphabet. The
+    /// same bytes come out the far side, the clip keeps the identity the echo
+    /// guard compares, the cap refuses the same clips, and each kind of older
+    /// peer is still written something it decodes.
+    ///
+    /// The red control is the wire cost itself, and it is measured rather than
+    /// asserted from memory: send the paste unpacked and the bytes on the wire
+    /// are the JSON size, so the three checks below that say the alphabet is
+    /// gone all go red. Verified by making the sender ignore the flag.
+    private static func clipboardPackedTest() -> Bool {
+        var ok = true
+        func f(_ value: Double, _ places: Int = 2) -> String {
+            String(format: "%." + String(places) + "f", value)
+        }
+
+        // 1. What a paste costs the wire, measured at a real socket.
+        //
+        // The relay is the link: whatever it forwards is what the paste cost,
+        // and it has to be the frame the framing built, byte for byte, or the
+        // number is about something other than what the app sends.
+        do {
+            // One-digit stamp, so this is the frame the board quotes
+            // (11,184,874); the app's own sixteen-digit stamp is fifteen bytes
+            // more in the JSON suffix and nothing in the packed header.
+            let image = Data(repeating: 0xA7, count: 8 * 1024 * 1024)
+            let payload = ClipboardPayload(text: nil, imagePNG: image, stamp: 7)
+            let jsonFrame = ControlFraming.encode(clipboard: payload, packed: false) ?? Data()
+            let packedFrame = ControlFraming.encode(clipboard: payload, packed: true) ?? Data()
+
+            let link = ThrottledLink(bytesPerSecond: 1_000_000_000)
+            try link.open(port: 47_181, upstream: 47_182)
+            defer { link.close() }
+            let client = try ClipboardStream.listen(port: 47_182)
+            let arrived = DispatchSemaphore(value: 0)
+            let lock = NSLock()
+            var heard: [ClipboardPayload] = []
+            client.onPayload = { remote in
+                lock.lock(); heard.append(remote); lock.unlock()
+                arrived.signal()
+            }
+            DispatchQueue.global().async { _ = try? client.acceptAndRead() }
+            Thread.sleep(forTimeInterval: 0.2)
+            let host = try ClipboardStream.connect(host: "127.0.0.1", port: 47_181)
+            host.startReading()
+            Thread.sleep(forTimeInterval: 0.3)
+
+            func paste(_ packed: Bool) -> (wire: Int, payload: ClipboardPayload?) {
+                lock.lock(); heard.removeAll(); lock.unlock()
+                while arrived.wait(timeout: .now()) == .success {}
+                link.resetCount()
+                _ = host.send(payload, packed: packed)
+                _ = arrived.wait(timeout: .now() + 30)
+                Thread.sleep(forTimeInterval: 0.05)
+                lock.lock()
+                let got = heard.last
+                lock.unlock()
+                return (link.bytesForwarded, got)
+            }
+            let asJSON = paste(false)
+            let asPacked = paste(true)
+            host.close()
+            client.close()
+
+            let ratio = Double(asJSON.wire) / Double(max(1, asPacked.wire))
+            say("  clipboard packed: an 8 MiB image is " + String(jsonFrame.count)
+                + " bytes as JSON and " + String(packedFrame.count) + " packed; on the wire "
+                + String(asJSON.wire) + " and " + String(asPacked.wire) + ", " + f(ratio, 4) + ":1")
+
+            if asJSON.wire != jsonFrame.count || asPacked.wire != packedFrame.count {
+                say("  FAIL: clipboard packed: the wire is not the frame the framing built")
+                ok = false
+            }
+            // The image, not the alphabet: a header is all the packed form costs.
+            if asPacked.wire > image.count + 64 {
+                say("  FAIL: clipboard packed: the packed paste is carrying more than its image"
+                    + " (" + String(asPacked.wire) + " bytes for " + String(image.count) + ")")
+                ok = false
+            }
+            // And the JSON form is a third longer than the packed one, which is
+            // the number this whole change is about.
+            if asJSON.wire * 3 < asPacked.wire * 4 {
+                say("  FAIL: clipboard packed: the JSON form is not a third longer"
+                    + " (" + String(asJSON.wire) + " against " + String(asPacked.wire) + ")")
+                ok = false
+            }
+            if asJSON.payload != payload || asPacked.payload != payload {
+                say("  FAIL: clipboard packed: the paste did not cross byte-identical")
+                ok = false
+            }
+            // The identity the echo guard compares, on the far side of both.
+            if asPacked.payload?.digest != payload.digest {
+                say("  FAIL: clipboard packed: the clip changed identity crossing packed")
+                ok = false
+            }
+            if asJSON.payload?.digest != asPacked.payload?.digest {
+                say("  FAIL: clipboard packed: the two forms disagree about the clip's identity")
+                ok = false
+            }
+
+            // The other two shapes the payload can hold - text alone, and both
+            // flavours in one clip, which the app never writes but the format
+            // has to carry without reading one out of the middle of the other.
+            func shape(_ clip: ClipboardPayload) -> Bool {
+                guard let frame = ControlFraming.encode(clipboard: clip, packed: true) else { return false }
+                var buffer = frame
+                var corrupt = false
+                let messages = ControlFraming.drain(&buffer, corrupted: &corrupt)
+                guard !corrupt, let message = messages.first,
+                      case .clipboard(let back) = message else { return false }
+                return back == clip && back.digest == clip.digest
+            }
+            let textClip = ClipboardPayload(text: String(repeating: "paste ", count: 600),
+                                            imagePNG: nil, stamp: 8)
+            let bothClip = ClipboardPayload(text: "a caption",
+                                            imagePNG: Data(repeating: 0x7E, count: 777), stamp: 9)
+            // Neither flavour: the pasteboard read never produces one, but the
+            // shortest body the format can write has to come back as itself.
+            let emptyClip = ClipboardPayload(text: nil, imagePNG: nil, stamp: 10)
+            say("  clipboard packed: a text clip is "
+                + String(ControlFraming.encode(clipboard: textClip, packed: true)?.count ?? 0)
+                + " bytes packed against "
+                + String(ControlFraming.encode(clipboard: textClip, packed: false)?.count ?? 0)
+                + " as JSON; both flavours and an empty clip "
+                + (shape(bothClip) && shape(emptyClip) ? "round trip" : "DO NOT round trip"))
+            if !shape(textClip) || !shape(bothClip) || !shape(emptyClip) {
+                say("  FAIL: clipboard packed: a text clip or a clip with both flavours did not round trip")
+                ok = false
+            }
+        } catch {
+            say("  FAIL: clipboard packed, the wire: " + String(describing: error))
+            ok = false
+        }
+
+        // 2. The cap, and the clip that sits on it.
+        do {
+            // The guard in front of the pasteboard read, walked to its own edge:
+            // the largest image it takes, and the first one it refuses.
+            var low = 0
+            var high = ControlFraming.maxFrameBytes / 2
+            while low + 1 < high {
+                let middle = (low + high) / 2
+                let probe = ClipboardPayload(text: nil, imagePNG: Data(count: middle), stamp: 1)
+                if probe.fitsTheChannel { low = middle } else { high = middle }
+            }
+            let atCap = ClipboardPayload(text: nil, imagePNG: Data(count: low), stamp: 1)
+            let overCap = ClipboardPayload(text: nil, imagePNG: Data(count: high), stamp: 1)
+            let jsonFrame = ControlFraming.encode(clipboard: atCap, packed: false) ?? Data()
+            let packedFrame = ControlFraming.encode(clipboard: atCap, packed: true) ?? Data()
+
+            var jsonBuffer = jsonFrame
+            var jsonCorrupt = false
+            let jsonMessages = ControlFraming.drain(&jsonBuffer, corrupted: &jsonCorrupt)
+            var packedBuffer = packedFrame
+            var packedCorrupt = false
+            let packedMessages = ControlFraming.drain(&packedBuffer, corrupted: &packedCorrupt)
+            var jsonBack: ClipboardPayload?
+            if let message = jsonMessages.first, case .clipboard(let got) = message { jsonBack = got }
+            var packedBack: ClipboardPayload?
+            if let message = packedMessages.first, case .clipboard(let got) = message { packedBack = got }
+
+            say("  clipboard packed: cap " + String(low) + " bytes of image accepted, "
+                + String(high) + " refused (estimate " + String(atCap.jsonEstimate)
+                + " against " + String(overCap.jsonEstimate) + "); at the cap the frames are "
+                + String(jsonFrame.count) + " and " + String(packedFrame.count)
+                + " against a " + String(ControlFraming.maxFrameBytes) + " byte cap")
+
+            if !atCap.fitsTheChannel {
+                say("  FAIL: clipboard packed: a clip at the cap was refused")
+                ok = false
+            }
+            if overCap.fitsTheChannel {
+                say("  FAIL: clipboard packed: a clip over the cap was accepted")
+                ok = false
+            }
+            if jsonFrame.count >= ControlFraming.maxFrameBytes
+                || packedFrame.count >= ControlFraming.maxFrameBytes {
+                say("  FAIL: clipboard packed: a clip the guard took does not fit the frame cap")
+                ok = false
+            }
+            if jsonCorrupt || packedCorrupt || jsonBack?.imagePNG?.count != low
+                || packedBack?.imagePNG?.count != low {
+                say("  FAIL: clipboard packed: the clip at the cap did not come back whole")
+                ok = false
+            }
+            // And the frame cap itself, which is the answer that ends a session
+            // rather than a paste: one byte over is corruption, not a clip.
+            var over = Data()
+            let length = UInt32(ControlFraming.maxFrameBytes + 1)
+            over.append(UInt8(truncatingIfNeeded: length >> 24))
+            over.append(UInt8(truncatingIfNeeded: length >> 16))
+            over.append(UInt8(truncatingIfNeeded: length >> 8))
+            over.append(UInt8(truncatingIfNeeded: length))
+            var overBuffer = over
+            var overCorrupt = false
+            _ = ControlFraming.drain(&overBuffer, corrupted: &overCorrupt)
+            if !overCorrupt {
+                say("  FAIL: clipboard packed: a frame over the cap was not refused")
+                ok = false
+            }
+        }
+
+        // 3. The echo guard, which is the identity and not the stream.
+        do {
+            let sync = ClipboardSync()
+            let clip = ClipboardPayload(text: "copy, then echo", imagePNG: nil, stamp: 3)
+            if sync.isEcho(clip) {
+                say("  FAIL: clipboard packed: a clip was an echo before anything was announced")
+                ok = false
+            }
+            sync.remember(clip)
+            if !sync.isEcho(clip) {
+                say("  FAIL: clipboard packed: the clip this side announced was not an echo")
+                ok = false
+            }
+            // Universal Control hands the same bytes back with a new stamp; the
+            // identity is the content, so that is still the same clip.
+            var restamped = clip
+            restamped.stamp = 99
+            if !sync.isEcho(restamped) {
+                say("  FAIL: clipboard packed: the same clip with a new stamp was not an echo")
+                ok = false
+            }
+            if sync.isEcho(ClipboardPayload(text: "copy, then echo!", imagePNG: nil, stamp: 3)) {
+                say("  FAIL: clipboard packed: a different clip was taken for the one announced")
+                ok = false
+            }
+            // And the identity a clip leaves with is the one it arrives with,
+            // whichever form it crossed in.
+            let image = ClipboardPayload(text: nil, imagePNG: Data(repeating: 0x31, count: 4096),
+                                         stamp: 5)
+            let another = ClipboardSync()
+            another.remember(image)
+            var crossed = ControlFraming.encode(clipboard: image, packed: true) ?? Data()
+            var corrupt = false
+            let messages = ControlFraming.drain(&crossed, corrupted: &corrupt)
+            var back: ClipboardPayload?
+            if let message = messages.first, case .clipboard(let got) = message { back = got }
+            if let back, !another.isEcho(back) {
+                say("  FAIL: clipboard packed: the clip lost its identity on the packed wire")
+                ok = false
+            }
+        }
+
+        // 4. The negotiation: what each kind of peer is read as, and what it is
+        //    then written - the older peer's bytes checked with the older
+        //    peer's decoder, which is JSON and a brace.
+        do {
+            let port: UInt16 = 47_183
+            let hostChannel = try ControlChannel.listen(port: port)
+            let offered = DispatchSemaphore(value: 0)
+            let lock = NSLock()
+            var heardCapabilities: [ClientCapabilities] = []
+            hostChannel.onMessage = { message in
+                if case .capabilities(let caps) = message {
+                    lock.lock(); heardCapabilities.append(caps); lock.unlock()
+                    offered.signal()
+                }
+            }
+            DispatchQueue.global().async { _ = try? hostChannel.acceptAndRead() }
+            Thread.sleep(forTimeInterval: 0.2)
+            let clientChannel = try ControlChannel(host: "127.0.0.1", port: port)
+            // A client from before the packed form writes no such key at all,
+            // which is exactly what an all-default capability encodes to.
+            _ = clientChannel.send(capabilities: ClientCapabilities())
+            _ = offered.wait(timeout: .now() + 2)
+            _ = clientChannel.send(capabilities: ClientCapabilities(binaryClipboard: true))
+            _ = offered.wait(timeout: .now() + 2)
+            clientChannel.close()
+            hostChannel.close()
+            lock.lock()
+            let onTheWire = heardCapabilities
+            lock.unlock()
+            let oldClient = onTheWire.first
+            let newClient = onTheWire.count > 1 ? onTheWire[1] : nil
+
+            let encoder = JSONEncoder()
+            let decoder = JSONDecoder()
+            var state = HostSessionState(hostName: "loopback", displays: [], displayID: 1,
+                                        settings: StreamSettings(), configured: true, error: nil)
+            let oldHost = try decoder.decode(HostSessionState.self, from: encoder.encode(state))
+            state.binaryClipboard = true
+            let newHost = try decoder.decode(HostSessionState.self, from: encoder.encode(state))
+            // The older peer's message really is the older peer's: no key.
+            if String(data: try encoder.encode(ClientCapabilities()), encoding: .utf8)?
+                .contains("binaryClipboard") == true {
+                say("  FAIL: clipboard packed: a client from before the form still writes the key")
+                ok = false
+            }
+
+            // The paste, in whatever form the peer's own answer selects - the
+            // decision the two ends make from this field and nothing else - and
+            // then read with that peer's decoder.
+            let paste = ClipboardPayload(text: nil, imagePNG: Data(repeating: 0x44, count: 1024),
+                                         stamp: 6)
+            func written(_ packed: Bool) -> (bytes: Int, json: Bool, decoded: ClipboardPayload?) {
+                guard let frame = ControlFraming.encode(clipboard: paste, packed: packed) else {
+                    return (0, false, nil)
+                }
+                var buffer = frame
+                var corrupt = false
+                let messages = ControlFraming.drain(&buffer, corrupted: &corrupt)
+                var got: ClipboardPayload?
+                if let message = messages.first, case .clipboard(let payload) = message { got = payload }
+                return (frame.count, frame.dropFirst(4).first == UInt8(ascii: "{"), got)
+            }
+            let toOldClient = written(oldClient?.readsPackedClipboard == true)
+            let toNewClient = written(newClient?.readsPackedClipboard == true)
+            let toOldHost = written(oldHost.readsPackedClipboard)
+            let toNewHost = written(newHost.readsPackedClipboard)
+
+            say("  clipboard packed, negotiation: old client reads "
+                + (oldClient?.binaryClipboard == nil ? "no form" : "packed")
+                + " (written " + String(toOldClient.bytes) + " bytes, "
+                + (toOldClient.json ? "JSON" : "packed") + "), new client reads "
+                + (newClient?.binaryClipboard == true ? "packed" : "no form")
+                + " (written " + String(toNewClient.bytes) + " bytes, "
+                + (toNewClient.json ? "JSON" : "packed") + "); old host reads "
+                + (oldHost.binaryClipboard == nil ? "no form" : "packed")
+                + " (written " + String(toOldHost.bytes) + " bytes, "
+                + (toOldHost.json ? "JSON" : "packed") + "), new host reads "
+                + (newHost.binaryClipboard == true ? "packed" : "no form")
+                + " (written " + String(toNewHost.bytes) + " bytes, "
+                + (toNewHost.json ? "JSON" : "packed") + ")")
+
+            if oldClient?.binaryClipboard != nil || oldClient?.readsPackedClipboard != false {
+                say("  FAIL: clipboard packed: a client from before the form was read as offering it")
+                ok = false
+            }
+            if newClient?.binaryClipboard != true || newClient?.readsPackedClipboard != true {
+                say("  FAIL: clipboard packed: a client that reads the packed form was not heard")
+                ok = false
+            }
+            if oldHost.binaryClipboard != nil || oldHost.readsPackedClipboard != false
+                || newHost.binaryClipboard != true || newHost.readsPackedClipboard != true {
+                say("  FAIL: clipboard packed: the host's answer does not degrade")
+                ok = false
+            }
+            // The old peer has to get a frame its decoder takes: JSON, and it
+            // parses. That is the whole compatibility claim.
+            if !toOldClient.json || toOldClient.decoded != paste
+                || !toOldHost.json || toOldHost.decoded != paste {
+                say("  FAIL: clipboard packed: an older peer was written something it cannot decode")
+                ok = false
+            }
+            // The new one gets packed, which means the alphabet is gone - and
+            // still decodes to the same clip.
+            if toNewClient.json || toNewClient.decoded != paste
+                || toNewHost.json || toNewHost.decoded != paste {
+                say("  FAIL: clipboard packed: a peer that reads the packed form was written JSON")
+                ok = false
+            }
+            if toNewClient.bytes >= toOldClient.bytes || toNewHost.bytes >= toOldHost.bytes {
+                say("  FAIL: clipboard packed: the packed form is not smaller than the JSON one")
+                ok = false
+            }
+        } catch {
+            say("  FAIL: clipboard packed, the negotiation: " + String(describing: error))
+            ok = false
+        }
+
+        return ok
+    }
+
     // MARK: - capture
 
     /// Whether screen capture can run at all on this machine. Exit 0 captured
@@ -2910,6 +3285,14 @@ final class ThrottledLink {
     /// When the next byte may go, shared by every connection on this link.
     private var free: UInt64 = 0
     private var listeners: [Int32] = []
+    /// Bytes the connection's own direction carried, which is the wire cost of
+    /// whatever was sent through this link. Counted rather than inferred: the
+    /// relay forwards complete TCP bytes, so the total is the frame the app
+    /// wrote, with no per-connection header and nothing imagined.
+    private var forwarded = 0
+
+    var bytesForwarded: Int { lock.lock(); defer { lock.unlock() }; return forwarded }
+    func resetCount() { lock.lock(); forwarded = 0; lock.unlock() }
 
     init(bytesPerSecond: Double) { self.bytesPerSecond = max(1, bytesPerSecond) }
 
@@ -2946,11 +3329,13 @@ final class ThrottledLink {
                 }
                 setsockopt(upstreamFd, SOL_SOCKET, SO_NOSIGPIPE, &one,
                            socklen_t(MemoryLayout<Int32>.size))
+                // Counted one way only: the direction a paste travels, which
+                // is the one this link is asked to price.
                 Thread.detachNewThread { [weak self] in
-                    self?.pump(peer, upstreamFd)
+                    self?.pump(peer, upstreamFd, counted: true)
                 }
                 Thread.detachNewThread { [weak self] in
-                    self?.pump(upstreamFd, peer)
+                    self?.pump(upstreamFd, peer, counted: false)
                 }
             }
         }
@@ -2985,11 +3370,16 @@ final class ThrottledLink {
     /// Forwards until the source closes, paying the bucket for every byte
     /// before it goes out again. The sleep is the rate: the sender upstream of
     /// this fills its socket and waits, which is the queue the test is about.
-    private func pump(_ source: Int32, _ dest: Int32) {
+    private func pump(_ source: Int32, _ dest: Int32, counted: Bool) {
         var buffer = [UInt8](repeating: 0, count: 16 * 1024)
         while true {
             let count = recv(source, &buffer, buffer.count, 0)
             if count <= 0 { break }
+            if counted {
+                lock.lock()
+                forwarded += count
+                lock.unlock()
+            }
             let duration = UInt64(Double(count) / bytesPerSecond * 1_000_000)
             lock.lock()
             let at = max(ClipboardPauseProbe.now(), free)
