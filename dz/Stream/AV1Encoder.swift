@@ -67,40 +67,67 @@ final class AV1Encoder {
     /// is the difference between text that is legible and text that is not.
     static let screenContentMode = true
     /// Seconds between the keyframes the encoder emits whether or not anyone
-    /// asked for one: the floor of the recovery design, not its fast path.
+    /// asked for one: the outage bound, because at this build it is also the
+    /// only refresh that produces a picture.
     ///
-    /// The fast path is `requestKeyframe`. A client that loses a frame asks over
-    /// the control channel and the next picture is an intra. That request used
-    /// to queue behind audio and clipboard payloads on the same stream and took
-    /// 1324 ms during an 8 MB paste; both have since left it (5a7f6af,
-    /// c573cebc) and the same instrument reads 8 ms. So the periodic intra is
-    /// what catches a client that cannot ask at all - no control channel, a peer
-    /// that has gone away - and this number is the whole of that wait.
+    /// Five, and ten was reverted here, because the premise of the stretch did
+    /// not survive measurement - not its number. The number is real: at the
+    /// profile this app ships (1920x1080, 75 fps, 8 Mbps CBR, preset 10, screen
+    /// content on, tune PSNR) the periodic intras are 20.96% of the encoded
+    /// bytes at a 5 s period and 10.47% at 10 s - 1672 -> 836 kbps of an 8 Mbps
+    /// budget, 2163 -> 1098 kbps on the harder of the two synthetic sources -
+    /// summing keyframe bytes against the total over 4800 frames (64 s) per run,
+    /// with one 1.10-1.13 MB intra at either period, so the saving is exactly
+    /// the count (.agents/tmp/p3, fdc17f9).
     ///
-    /// Ten seconds, measured rather than picked. At the profile this app ships
-    /// (1920x1080, 75 fps, 8 Mbps CBR, preset 10, screen content on, tune PSNR)
-    /// the periodic intras are 20.96% of the encoded bytes at a 5 s period and
-    /// 10.47% at 10 s: 1672 -> 836 kbps of an 8 Mbps budget spent on frames
-    /// that exist only to be a starting point. Measured over 4800 frames (64 s
-    /// of stream) per run at each period, summing the keyframe bytes against
-    /// the total. The per-intra size is the same at both (1.10-1.13 MB), so the
-    /// saving is exactly the count and the share halves.
+    /// The premise was "the request path is the fast path, so the period only
+    /// bites when a request cannot be served". Measured (.agents/tmp/k1), the
+    /// request is fast to ask and does not deliver a refresh: the keyframe that
+    /// answers `requestKeyframe` is a genuine IDR - the packet is
+    /// EB_AV1_KEY_PICTURE and a fresh dav1d decodes it alone - coded at the
+    /// worst QP the rate controller allows. QP 59, 95,408 bytes, 20.88 dB
+    /// against the 48.04 dB the stream holds at 1080p; QP 63, 2,132 bytes,
+    /// 9.15 dB against 40.61 dB on the denser source; 26.35-28.65 dB against
+    /// 52-53 at 1280x720. Climbing back takes 20-30 pictures, and on the dense
+    /// source the picture collapses twice more on the way while spending 1.3 MB
+    /// - more than the intra it replaced would have cost.
+    ///
+    /// The cause is measured, not guessed. SVT's `this_key_frame_forced` means
+    /// "this intra landed on the encoder's own schedule": an off-schedule
+    /// request misses that branch, falls through to `av1_rc_regulate_q` and is
+    /// clamped to a `top_index` that was raised for exactly this case. The
+    /// intra's budget has no pixel term, so the defect scales with pixels per
+    /// bit - which is why p3 and k1 read differently at the small sizes and
+    /// agree at 1080p: 46.31 dB at 640x360 (p3 read 29.4), 26-29 dB at
+    /// 1280x720 (p3 read 15.5), and 2,116 bytes / 8.97 dB against 2,132 bytes /
+    /// 9.15 dB on the dense 1080p run. Nearly fine at 360p, destroyed at 1080p.
+    /// The packet is byte-identical at a 5 s and a 10 s period, so it pre-dates
+    /// the stretch: reverting the period does not fix it, it withdraws the
+    /// assumption that a request can stand in for it.
+    ///
+    /// "8 ms" was never the right frame either. The periodic intra at this
+    /// profile is 1,083,251 bytes - 1.08 s of an 8 Mbps link once the pacer
+    /// spreads it over its wire time (3f90c7b) - and a requested intra that
+    /// compressed properly is 1.0-1.2 s. A usable refresh cannot arrive faster
+    /// than about a second here, so the periodic intra is the only switch known
+    /// to produce a picture at the stream's quality, the period IS the outage
+    /// bound, and 10 s doubles it.
+    ///
+    /// The 836 kbps is real and is not dismissed: take it again once a requested
+    /// intra is usable. A one-line SVT patch does that and is measured at
+    /// .agents/tmp/k1 - `rc->this_key_frame_forced = pcs->picture_number != 0;`
+    /// gives 993,106 bytes / QP 11 / 48.39 dB at 1080p and 45.81 dB where the
+    /// dense source's stream sits at 43.76, within 0.2-1.9 dB of the stream -
+    /// but it means a patch file for the pinned library and a codec rebuild for
+    /// every checkout. That is a standing decision, not this commit's lane.
     ///
     /// A constant, not a setting. Nothing in the measurement wants another value
     /// for another profile: the cost of one intra does not depend on how often
     /// it comes, so the share is proportional to 1/period at every resolution,
-    /// frame rate and bitrate the app runs at.
-    ///
-    /// Two things about that measurement worth knowing. SVT cannot invalidate a
+    /// frame rate and bitrate the app runs at. And SVT cannot invalidate a
     /// reference frame without an intra picture (AUDIT #4 on the board), so the
-    /// periodic one cannot be removed, only spaced. And the intra it produces on
-    /// `requestKeyframe` is currently crushed at this profile - measured at
-    /// 2116 bytes and 8.97 dB against the 46 dB the stream holds, at every point
-    /// in the GOP and with a fresh decoder, identically before this period
-    /// changed. That is the request path's own defect, and until it is fixed the
-    /// periodic intra here is the only refresh known to produce a usable
-    /// picture.
-    static let intraPeriodSeconds = 10
+    /// periodic one cannot be removed, only spaced.
+    static let intraPeriodSeconds = 5
 
     init(settings: StreamSettings,
          tune: Int = AV1Encoder.tune,

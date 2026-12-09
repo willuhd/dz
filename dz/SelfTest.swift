@@ -1329,10 +1329,12 @@ enum SelfTest {
     /// The period, proved by counting instead of by trusting the number that
     /// went into the encoder.
     ///
-    /// `intraPeriodSeconds` bounds how long a client that cannot ask for a
-    /// refresh waits, and nothing else here would notice it going wrong: the
-    /// picture still arrives, just later than the recovery design assumes. SVT
-    /// places the periodic intra where
+    /// `intraPeriodSeconds` bounds how long a client waits for a usable
+    /// refresh - the periodic intra is the only one that produces a picture at
+    /// the stream's quality, which is why it is the bound and not a fallback
+    /// (see AV1Encoder.intraPeriodSeconds) - and nothing else here would notice
+    /// it going wrong: the picture still arrives, just later than the recovery
+    /// design assumes. SVT places the periodic intra where
     /// `picture_number % (intra_period_length + 1) == 0`, so the distance
     /// between two of them is one more than the number the encoder was handed.
     /// That off-by-one is asserted rather than assumed - it is a frame of the
@@ -1351,7 +1353,7 @@ enum SelfTest {
         // `AV1Encoder.intraPeriodSeconds`, or this would only restate the
         // constant instead of testing it. Moving the period is meant to turn
         // this red so that it moves here, in the same commit, on purpose.
-        let shippedSeconds = 10
+        let shippedSeconds = 5
         if AV1Encoder.intraPeriodSeconds != shippedSeconds {
             say("  FAIL: periodic intra: the encoder's period is "
                 + String(AV1Encoder.intraPeriodSeconds) + " s, and this test states "
@@ -1405,7 +1407,7 @@ enum SelfTest {
                 }
             }
             let expected = Array(stride(from: 0, to: frames, by: gap))
-            let atFiveSeconds = Array(stride(from: 0, to: frames, by: frameRate * 5 + 1))
+            let atTenSeconds = Array(stride(from: 0, to: frames, by: frameRate * 10 + 1))
             summary.append(String(frameRate) + " fps: "
                            + keyframes.map(String.init).joined(separator: ", ")
                            + " (every " + String(format: "%.2f", Double(gap) / Double(frameRate)) + " s)")
@@ -1414,9 +1416,9 @@ enum SelfTest {
                     + keyframes.map(String.init).joined(separator: ", ") + "], not ["
                     + expected.map(String.init).joined(separator: ", ") + "] - a "
                     + String(shippedSeconds) + " s period is one every "
-                    + String(gap) + " pictures; a 5 s period would have been one every "
-                    + String(frameRate * 5 + 1) + " ("
-                    + atFiveSeconds.map(String.init).joined(separator: ", ") + ")")
+                    + String(gap) + " pictures; a 10 s period would have been one every "
+                    + String(frameRate * 10 + 1) + " ("
+                    + atTenSeconds.map(String.init).joined(separator: ", ") + ")")
                 ok = false
             }
             if empty > 0 {
