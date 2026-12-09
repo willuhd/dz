@@ -55,9 +55,19 @@ final class HostSession {
     /// Where the control connection said the peer is, so the audio socket can be
     /// opened when the client's capabilities arrive rather than at connect time.
     private var peerAddress: String?
-    /// Blocks frames and adds parity. Only ever touched on audioQueue, which is
-    /// where every frame is packed, so it needs no lock of its own.
+    /// Blocks frames and adds parity. Packed on audioQueue and reset on a
+    /// disconnect from the control queue, so it owns a lock; the reset is also
+    /// sent through audioQueue below, because that is the queue the rest of its
+    /// state belongs to.
     private var audioBlock = AudioBlockEncoder()
+    /// What the audio path has to prove before it is believed: the socket being
+    /// open only says the client bound a port.
+    private var audioLiveness = AudioLiveness()
+    /// The client's running total of audio datagrams, as its report says.
+    private var clientAudioTotal = 0
+    /// What the sender had sent at the last look, so a window can say whether
+    /// audio went out at all.
+    private var audioSentAtLastLook = 0
     private var control: ControlChannel?
     private var audioPipe: AudioPipe?
     private var audioSource: AudioSource?
@@ -73,10 +83,6 @@ final class HostSession {
     private var clipboardSenderPort: UInt16 = 0
     /// The client's clipboard port, zero until it advertises one.
     private var clientClipboardPort: UInt16 = 0
-    /// Whether the clipboard is riding that connection right now. Behind
-    /// stateLock because it is written when the socket opens and read when the
-    /// state the client is told is built.
-    private var clipboardOnOwnStream = false
     /// Where that connection is opened. Its own queue, never the control
     /// thread: a connect that waits for its deadline must not stop input.
     private let clipboardQueue = DispatchQueue(label: "dz.clipboard.connect", qos: .userInitiated)
@@ -197,8 +203,17 @@ final class HostSession {
                                      error: configurationError)
         state.binaryInput = true
         state.rtt = true
-        state.audioUDP = clientAudioPort != 0
-        state.clipboardStream = clipboardOnOwnStream
+        // What is true, not what was offered. The audio socket exists from the
+        // client's bind alone, which says nothing about whether a datagram
+        // reaches it, so the second half is the verdict the once-a-second
+        // report draws; the clipboard's connection is a TCP stream and answers
+        // for itself.
+        senderLock.lock()
+        let audioSocket = audioSender != nil
+        let clipboardLive = clipboardSender?.isConnected == true
+        senderLock.unlock()
+        state.audioUDP = audioSocket && !audioLiveness.dead
+        state.clipboardStream = clipboardLive
         return state
     }
 
@@ -285,9 +300,6 @@ final class HostSession {
                 self.clipboardSenderPort = 0
                 self.peerAddress = nil
                 self.senderLock.unlock()
-                self.stateLock.lock()
-                self.clipboardOnOwnStream = false
-                self.stateLock.unlock()
                 // Nothing to send to, so stop capturing and encoding. Left
                 // running, a host with no client kept reading the screen,
                 // converting it and encoding audio for nobody.
@@ -323,6 +335,9 @@ final class HostSession {
             stats.targetBitrate = self.appliedBitrate
             self.stateLock.unlock()
             _ = channel.send(stats: stats)
+            // The same tick, the same second: whether the audio path the panel
+            // was told about is real. Nothing else looks, and nothing else can.
+            self.judgeAudioPath()
         }
         timer.resume()
         statsTimer = timer
@@ -347,21 +362,39 @@ final class HostSession {
             if let encoder { for packet in (try? encoder.finish()) ?? [] { _ = packet } }
             encoder = nil
         }
-        audioPipe = nil
-        audioBlock.reset()
+        // The reset goes on the audio queue: an audio callback may be inside
+        // push() right now, and the encoder's own lock would serialise the two
+        // but leave either order - queuing it means the block that is being
+        // filled is finished before it is dropped. The pipe is read from the
+        // same queue, so it is cleared there too.
+        audioQueue.sync {
+            self.stateLock.lock(); self.audioPipe = nil; self.stateLock.unlock()
+            self.audioBlock.reset()
+        }
         stateLock.lock()
         configured = false
         // Nobody is connected, so nobody has advertised an audio socket or a
-        // clipboard port: the next client negotiates its own.
+        // clipboard port: the next client negotiates its own, and the audio
+        // path's verdict starts again with it.
         clientAudioPort = 0
         clientClipboardPort = 0
-        clipboardOnOwnStream = false
+        clientAudioTotal = 0
+        audioSentAtLastLook = 0
+        audioLiveness = AudioLiveness()
         stateLock.unlock()
     }
 
     /// The client says what actually arrived. The host has no other way to
     /// know: it can see what it sent, not what the link dropped.
     private func acceptLinkReport(_ report: LinkReport) {
+        if let audio = report.audio {
+            // Delta, like every other counter on this report, and this is what
+            // the audio path's verdict is drawn from: the host can see what it
+            // sent, never what arrived.
+            stateLock.lock()
+            clientAudioTotal += Int(audio)
+            stateLock.unlock()
+        }
         stateLock.lock()
         congestion.absorb(report)
         let overhead = congestion.overhead(keyframe: false)
@@ -372,8 +405,15 @@ final class HostSession {
         if retune { lastRetuneAt = Date() }
         stateLock.unlock()
 
-        NSLog("dz: link received=%d erased=%d dropped=%d released=%d -> parity %.3f, rate %d",
+        // The audio path's own counters ride on the same report, so the log
+        // line that already says what the link lost says what audio lost too.
+        // These are the numbers the audit found nowhere: the receiver's
+        // underruns, the frames parity rebuilt, and the ones that arrived after
+        // being given up on.
+        NSLog("dz: link received=%d erased=%d dropped=%d released=%d audio=%d repaired=%d underruns=%d late=%d -> parity %.3f, rate %d",
               report.received, report.erased ?? 0, report.dropped, report.released ?? 0,
+              report.audio ?? 0, report.audioRecovered ?? 0,
+              report.audioUnderruns ?? 0, report.audioLate ?? 0,
               overhead, retune ? wanted : current)
         if retune { applyBitrate(wanted) }
     }
@@ -439,6 +479,56 @@ final class HostSession {
 
     /// Closes a block that a quiet stream left open.
     ///
+    /// Judges the audio path once a second, and gives up on it when it has
+    /// stopped delivering.
+    ///
+    /// Called from the stats timer, which is the only thing on this end that
+    /// runs whether or not there is audio to send. The two numbers are this
+    /// host's send counter and the client's receive total; neither end can see
+    /// both, which is why the report exists.
+    private func judgeAudioPath() {
+        senderLock.lock()
+        let sender = audioSender
+        senderLock.unlock()
+        guard let sender else { return }
+        let sent = sender.sent
+        stateLock.lock()
+        let pushed = sent > audioSentAtLastLook
+        audioSentAtLastLook = sent
+        guard !audioLiveness.dead else {
+            stateLock.unlock()
+            return
+        }
+        audioLiveness.observe(clientTotal: clientAudioTotal, sent: pushed)
+        let dead = audioLiveness.dead
+        stateLock.unlock()
+        guard dead else { return }
+        fallBackToControlStream()
+    }
+
+    /// Puts audio back on the control stream, for the rest of the session.
+    ///
+    /// Sticky rather than probing: a port that dropped a second of datagrams
+    /// will drop the next second too, and flapping between two paths delivers
+    /// the same frames twice, once in order and once late. The control stream
+    /// is the path every version already reads, so a slow session is the worst
+    /// case here rather than a silent one - and it is what the client's own
+    /// socket was supposed to be better than.
+    private func fallBackToControlStream() {
+        senderLock.lock()
+        audioSender?.close()
+        audioSender = nil
+        audioSenderPort = 0
+        senderLock.unlock()
+        NSLog("dz: the client's audio socket has taken nothing for %d s; audio is back on the control stream",
+              Int32(AudioLiveness.deadAfter))
+        // The panel and the client both read this field, and it now says what
+        // is true: sending the state again is how they find out it changed.
+        _ = control?.send(hostState: self.state)
+    }
+
+    /// Closes a block that a quiet stream left open.
+    ///
     /// Called on every capture callback that produced no audio. The comparison
     /// is against the block's own last frame rather than against a timer: half
     /// the callbacks carry less than a frame, and only a real gap in what the
@@ -478,6 +568,14 @@ final class HostSession {
         }
         audioSender = created
         audioSenderPort = port
+        // A fresh socket has proved nothing yet. Note the port may not be the same
+        // one the client's report will describe; what matters is that the two
+        // totals it is judged from both start from this moment.
+        stateLock.lock()
+        clientAudioTotal = 0
+        audioSentAtLastLook = 0
+        audioLiveness = AudioLiveness()
+        stateLock.unlock()
         NSLog("dz: audio to %@:%d, off the control stream", peer, Int(port))
     }
 
@@ -527,12 +625,12 @@ final class HostSession {
             clipboardSender = opened
             clipboardSenderPort = opened == nil ? 0 : port
             senderLock.unlock()
-            stateLock.lock()
-            clipboardOnOwnStream = opened != nil
-            stateLock.unlock()
             if let peer, opened != nil {
                 NSLog("dz: clipboard to %@:%d, off the control stream", peer, Int(port))
             }
+            // What the client is told about this path is read from the
+            // connection itself (state.clipboardStream), so a connection that
+            // dies later is reported as dead rather than as opened.
         }
     }
 
@@ -543,15 +641,19 @@ final class HostSession {
     /// that has gone away puts the next paste back on the stream that always
     /// worked instead of losing it.
     private func sendClipboard(_ payload: ClipboardPayload) {
-        stateLock.lock()
-        let own = clipboardOnOwnStream
-        stateLock.unlock()
-        if own {
-            senderLock.lock()
-            let stream = clipboardSender
-            senderLock.unlock()
-            if let stream, stream.isConnected, stream.send(payload) { return }
-        }
+        senderLock.lock()
+        let stream = clipboardSender
+        senderLock.unlock()
+        // A connection that is up is not a connection that will take the frame:
+        // the write is asynchronous, and the one that fails closes the
+        // connection and loses the paste with it. So this one paste is retried
+        // on the stream that always carries it, which is the difference between
+        // a clipboard that is slower than it was and one that is silent.
+        if let stream, stream.isConnected, stream.send(payload, then: { [weak self] sent in
+            guard !sent else { return }
+            NSLog("dz: the clipboard connection did not take the paste; sending it on the control stream")
+            _ = self?.control?.send(clipboard: payload)
+        }) { return }
         _ = control?.send(clipboard: payload)
     }
 
@@ -654,16 +756,24 @@ final class HostSession {
         audioSource = nil
         // Zero kbps is off: no capture stream, no encoder, no messages. Capture
         // is the expensive half and it runs whether or not anything is audible.
-        audioPipe = accepted.audioKbps > 0 ? try? AudioPipe(bitrate: accepted.audioKbps * 1000) : nil
+        // The pipe is owned by audioQueue, so the capture callback that runs on
+        // the capture queue does not read it: it reads it inside the block it
+        // hands to the queue, which is the only place it is pushed anyway.
+        let pipe = accepted.audioKbps > 0 ? try? AudioPipe(bitrate: accepted.audioKbps * 1000) : nil
+        stateLock.lock(); audioPipe = pipe; stateLock.unlock()
         if accepted.audioKbps > 0 {
             let nextAudio = AudioSource(displayID: display)
             // Audio leaves on its own socket when the client offered one, and on
             // the control stream when it did not. This closure only decides what
             // to encode and when; where it goes is sendAudio's.
             nextAudio.onAudio = { [weak self] buffer in
-                guard let self, let pipe = self.audioPipe, self.currentSender() != nil else { return }
+                guard let self, self.currentSender() != nil else { return }
                 guard let samples = AudioInput.samples(from: buffer), !samples.isEmpty else { return }
                 self.audioQueue.async {
+                    self.stateLock.lock()
+                    let pipe = self.audioPipe
+                    self.stateLock.unlock()
+                    guard let pipe else { return }
                     let packets = pipe.push(samples)
                     guard !packets.isEmpty else {
                         // The silence gate is holding the stream back. Null
@@ -970,6 +1080,13 @@ final class ClientSession {
     /// Last counters sent to the host.
     private var reportedCounters: (received: Int, recovered: Int, dropped: Int,
                                     malformed: Int, resets: Int, erased: Int, released: Int)?
+    /// Last audio counters sent, the same delta-from-zero shape. They are what
+    /// tells the host its datagrams are arriving, so a host-side heartbeat
+    /// cannot be drawn from a report that is missing them.
+    private var reportedAudio: (received: Int, recovered: Int, underruns: Int, late: Int)?
+    /// The last second the client logged its audio counters, so a steady second
+    /// of trouble does not become fifty lines.
+    private var lastAudioLog = 0
 
     /// The frame waiting for the main thread, and whether a dispatch is out.
     private var pendingDisplay: CVPixelBuffer?
@@ -1159,6 +1276,14 @@ final class ClientSession {
             // link lost, and frames that reached the decoder.
             let erased = self.assembler.erased
             let released = self.assembler.released
+            // The audio path's counters, taken on the same tick. The host has
+            // no other way to learn that a datagram reached this end, and the
+            // numbers themselves are what a person needs to see when the path
+            // is bad: how many frames were rebuilt, given up on, and arrived too
+            // late to use.
+            let audio = self.audioPlayout.stats
+            let lastAudio = self.reportedAudio
+            self.reportedAudio = (audio.received, audio.recovered, audio.underruns, audio.late)
             guard let last = self.reportedCounters else {
                 self.reportedCounters = (received, recovered, dropped, malformed, resets, erased, released)
                 return
@@ -1176,6 +1301,12 @@ final class ClientSession {
                                     resets: delta(resets, last.resets))
             report.erased = delta(erased, last.erased)
             report.released = delta(released, last.released)
+            if let lastAudio {
+                report.audio = delta(audio.received, lastAudio.received)
+                report.audioRecovered = delta(audio.recovered, lastAudio.recovered)
+                report.audioUnderruns = delta(audio.underruns, lastAudio.underruns)
+                report.audioLate = delta(audio.late, lastAudio.late)
+            }
             self.reportedCounters = (received, recovered, dropped, malformed, resets, erased, released)
             self.stateLock.lock()
             let hostStats = self.hostStats
@@ -1183,6 +1314,22 @@ final class ClientSession {
             // A report is only meaningful once the host has told us what it is
             // sending; before that there is nothing to compare it against.
             if hostStats != nil { _ = self.control.send(link: report) }
+            // The audio path's own report to this side: nothing else on this end
+            // reads the playout's counters, and a silent session used to leave
+            // no trace of why. One line every five seconds, and only while the
+            // path is doing something worth reporting.
+            if audio.received > 0, audio.underruns + audio.recovered + audio.late > 0 {
+                let second = Int(Date().timeIntervalSince1970)
+                if second % 5 == 0, second != self.lastAudioLog {
+                    self.lastAudioLog = second
+                    NSLog("dz: audio received=%d delivered=%d repaired=%d underruns=%d late=%d",
+                          Int32(truncatingIfNeeded: audio.received),
+                          Int32(truncatingIfNeeded: audio.delivered),
+                          Int32(truncatingIfNeeded: audio.recovered),
+                          Int32(truncatingIfNeeded: audio.underruns),
+                          Int32(truncatingIfNeeded: audio.late))
+                }
+            }
         }
         timer.resume()
         linkReportTimer = timer
@@ -1290,7 +1437,11 @@ final class ClientSession {
     /// that races the connection opening is applied rather than lost.
     private func sendClipboard(_ payload: ClipboardPayload) {
         if let clipboardStream, clipboardStream.isConnected,
-           clipboardStream.send(payload) { return }
+           clipboardStream.send(payload, then: { [weak self] sent in
+               guard !sent else { return }
+               NSLog("dz: the clipboard connection did not take the paste; sending it on the control stream")
+               _ = self?.control.send(clipboard: payload)
+           }) { return }
         _ = control.send(clipboard: payload)
     }
 

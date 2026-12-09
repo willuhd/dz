@@ -467,6 +467,18 @@ struct AudioPacket: Equatable {
 /// above zero, two at the 25% the fraction must exceed to ask for them. That is
 /// the granularity of a small block, not a different policy.
 final class AudioBlockEncoder {
+    /// Two threads, and they do not wait for each other.
+    ///
+    /// Every frame is packed on the audio queue. A client disconnect resets this
+    /// from the control queue, where an audio callback may already be half way
+    /// through push(), and a block that was cut in half while being flushed
+    /// crashed the process: driving those two threads produced
+    /// "UnsafeMutablePointer.initialize overlapping range",
+    /// "__DataStorage deallocated with non-zero retain count" and SIGSEGV on
+    /// every run. The comment here used to say this is only ever touched on
+    /// audioQueue and needs no lock, and reset() was not. So it has one, and
+    /// every entry point takes it.
+    private let lock = NSLock()
     private var shards: [Data] = []
     private var baseSequence: UInt16 = 0
     private var baseStamp: UInt64 = 0
@@ -474,17 +486,22 @@ final class AudioBlockEncoder {
     /// Frames that did not fit a datagram, and blocks whose parity did not.
     /// Neither can happen at the profile's own ceiling; both are counted rather
     /// than left to be discovered as a missing frame.
-    private(set) var overlong = 0
+    private var overlongCount = 0
 
-    var isOpen: Bool { !shards.isEmpty }
+    var overlong: Int { lock.lock(); defer { lock.unlock() }; return overlongCount }
+
+    var isOpen: Bool { lock.lock(); defer { lock.unlock() }; return !shards.isEmpty }
     /// When the last frame was added, so a block left open by a quiet stream can
     /// be closed rather than held.
-    private(set) var lastFrameMicros: UInt64 = 0
+    var lastFrameMicros: UInt64 { lock.lock(); defer { lock.unlock() }; return lastFrameTime }
+
+    private var lastFrameTime: UInt64 = 0
 
     func reset() {
+        lock.lock(); defer { lock.unlock() }
         shards.removeAll()
         sequence = 0
-        lastFrameMicros = 0
+        lastFrameTime = 0
     }
 
     /// Closes a half-filled block.
@@ -498,6 +515,7 @@ final class AudioBlockEncoder {
     /// same field, read as "this is all there is" instead of "this is the
     /// maximum".
     func flush(timestampMicros: UInt64, parityOverhead: Double) -> [AudioPacket] {
+        lock.lock(); defer { lock.unlock() }
         guard !shards.isEmpty else { return [] }
         let count = UInt8(shards.count)
         var out: [AudioPacket] = []
@@ -507,7 +525,7 @@ final class AudioBlockEncoder {
         if parity > 0 {
             for (offset, block) in FEC.encode(data: shards, parity: parity).enumerated() {
                 guard AudioWire.headerSize + block.count <= AudioWire.maxDatagram else {
-                    overlong += 1
+                    overlongCount += 1
                     continue
                 }
                 out.append(AudioPacket(flags: .parity, sequence: baseSequence,
@@ -517,16 +535,17 @@ final class AudioBlockEncoder {
             }
         }
         shards.removeAll(keepingCapacity: true)
-        lastFrameMicros = timestampMicros
+        lastFrameTime = timestampMicros
         return out
     }
 
     /// The datagrams one frame produces: its own shard, and the block's parity
     /// when this frame closes a block.
     func push(_ frame: Data, timestampMicros: UInt64, parityOverhead: Double) -> [AudioPacket] {
+        lock.lock(); defer { lock.unlock() }
         let shard = AudioPacket.shard(frame)
         guard AudioWire.headerSize + shard.count <= AudioWire.maxDatagram else {
-            overlong += 1
+            overlongCount += 1
             return []
         }
         if shards.isEmpty {
@@ -539,14 +558,14 @@ final class AudioBlockEncoder {
                                timestampMicros: timestampMicros, payload: shard)]
         shards.append(shard)
         sequence &+= 1
-        lastFrameMicros = timestampMicros
+        lastFrameTime = timestampMicros
         guard shards.count == AudioWire.blockFrames else { return out }
 
         let parity = FEC.parityCount(for: shards.count, overhead: parityOverhead)
         if parity > 0 {
             for (offset, block) in FEC.encode(data: shards, parity: parity).enumerated() {
                 guard AudioWire.headerSize + block.count <= AudioWire.maxDatagram else {
-                    overlong += 1
+                    overlongCount += 1
                     continue
                 }
                 out.append(AudioPacket(flags: .parity, sequence: baseSequence,
@@ -561,9 +580,18 @@ final class AudioBlockEncoder {
 }
 
 /// One-way audio sender: the host's own socket on the audio port.
+///
+/// Every method here is called from the audio queue and from nowhere else, so
+/// the counters are plain properties. What they say is limited on purpose: a
+/// sendto only fails when the socket itself is broken. A filtered port accepts
+/// every datagram and delivers none, so "delivered" is not a thing this end can
+/// measure - that is what AudioLiveness is for.
 final class AudioSender {
     private var fd: Int32 = -1
     private var to = sockaddr_in()
+    /// Datagrams the socket took, and ones it refused.
+    private(set) var sent = 0
+    private(set) var failed = 0
 
     init(host: String, port: UInt16) throws {
         fd = socket(AF_INET, SOCK_DGRAM, 0)
@@ -586,18 +614,29 @@ final class AudioSender {
         }
     }
 
-    func send(_ packet: AudioPacket) {
-        guard fd >= 0 else { return }
+    /// Hands one datagram to the kernel and says whether it took it whole.
+    ///
+    /// The answer used to be discarded here. It cannot see the failure this path
+    /// actually has - dropped datagrams - but a socket that has gone away is
+    /// worth counting rather than pretending.
+    @discardableResult
+    func send(_ packet: AudioPacket) -> Bool {
+        guard fd >= 0 else { failed += 1; return false }
         let datagram = packet.encoded()
+        var written = -1
         datagram.withUnsafeBytes { raw in
             guard let base = raw.baseAddress else { return }
             var addr = to
             withUnsafePointer(to: &addr) { pointer in
                 pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
-                    _ = sendto(fd, base, datagram.count, 0, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
+                    written = sendto(fd, base, datagram.count, 0, sa,
+                                     socklen_t(MemoryLayout<sockaddr_in>.size))
                 }
             }
         }
+        guard written == datagram.count else { failed += 1; return false }
+        sent += 1
+        return true
     }
 
     func send(_ packets: [AudioPacket]) { for packet in packets { send(packet) } }
@@ -607,6 +646,55 @@ final class AudioSender {
     }
 
     deinit { close() }
+}
+
+/// Whether the audio path is delivering, judged from the one end that can see a
+/// datagram arrive.
+///
+/// The host's socket being open proves only that the client bound a port. A
+/// filtered UDP port accepts every datagram and delivers none - measured at 100
+/// of 100 - so the host saw a working socket, the panel was told the fast path
+/// was on, and the session was silent from the first second to the last. The
+/// only counter that could have noticed lived on the client and nothing read it.
+///
+/// The client now reports its own audio totals once a second on the control
+/// stream, which is a connection that is working by definition if the report
+/// arrives at all. So the measurement both ends can make is: this host sent
+/// audio in a window, and the client's total did not move. One such window is a
+/// lost report or an overtaking datagram; two in a row, with frames still going
+/// out, is a port that is not delivering.
+struct AudioLiveness: Equatable {
+    /// Windows of "sent, and nothing arrived" before the path is dead. One
+    /// second each, so the user is silent for about two rather than for the
+    /// session.
+    static let deadAfter = 2
+
+    /// Whether a report has ever shown this host's audio arriving.
+    private(set) var confirmed = false
+    /// Consecutive windows that carried audio and no arrival.
+    private(set) var stalled = 0
+    /// The path is dead: fall back to the control stream and stay there.
+    private(set) var dead = false
+    /// The client's total as of the previous report, or -1 before the first.
+    private var lastTotal = -1
+
+    /// One window of the judge: the client's running total of datagrams it has
+    /// received on its own socket, and whether audio went out since the last
+    /// look. A quiet system sends nothing, which is why the window is keyed on
+    /// sends rather than on time alone.
+    mutating func observe(clientTotal: Int, sent: Bool) {
+        guard !dead else { return }
+        let grew = lastTotal >= 0 && clientTotal > lastTotal
+        lastTotal = clientTotal
+        if grew {
+            confirmed = true
+            stalled = 0
+            return
+        }
+        guard sent else { return }
+        stalled += 1
+        if stalled >= Self.deadAfter { dead = true }
+    }
 }
 
 /// One-way audio receiver: the client's socket on the audio port.

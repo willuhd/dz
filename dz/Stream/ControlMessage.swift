@@ -66,16 +66,22 @@ struct HostSessionState: Codable, Equatable {
     /// host from spending a message per second on nothing.
     var rtt: Bool? = nil
     /// Whether the host is sending audio on the client's own audio socket
-    /// instead of down the control stream. Optional for the same reason: a host
-    /// that predates the audio path has no such field, and the client keeps
-    /// reading audio off the control stream, which every version understands.
+    /// instead of down the control stream - and whether that socket is
+    /// delivering, since a host that could only report the offer left a
+    /// filtered port saying the fast path was on for the whole session while
+    /// nothing arrived. Optional for the same reason: a host that predates the
+    /// audio path has no such field, and the client keeps reading audio off the
+    /// control stream, which every version understands.
     var audioUDP: Bool? = nil
     /// Whether the host is reading and writing the clipboard on the client's own
     /// connection instead of down the control stream.
     ///
     /// The same shape as audioUDP: the client offered a port, the host opened
-    /// it, and this is the host reporting what it is doing, so a reader can tell
-    /// a session on the second connection from one still on the control stream.
+    /// it, and this is the host reporting what is happening, so a reader can
+    /// tell a session on the second connection from one still on the control
+    /// stream. It is read from the connection itself rather than remembered
+    /// from the moment it opened, so a connection that dies stops saying it is
+    /// there.
     /// A client does not need it to choose a stream - a peer on its own socket is
     /// that answer, and it cannot be stale - and a host from before this path has
     /// no such field, which reads as nil and changes nothing at either end.
@@ -183,6 +189,22 @@ struct LinkReport: Codable, Equatable {
     /// Frames handed to the decoder in the same window, so the host can weigh
     /// the frames it lost against the frames that arrived.
     var released: UInt32? = nil
+    /// Datagrams the client's audio socket received in this window.
+    ///
+    /// This is the audio path's only proof of life. The host can see what it
+    /// sent to that socket and nothing else: a filtered port accepts every
+    /// datagram, so a socket that is open and a socket that is delivering look
+    /// identical from there. The client is the one end that can see an arrival,
+    /// so it reports the count and the host falls back to the control stream
+    /// when audio goes out and this stays at zero.
+    var audio: UInt32? = nil
+    /// Frames the playout buffer rebuilt from parity in this window.
+    var audioRecovered: UInt32? = nil
+    /// Frames it gave up on in this window: the number that says what the path
+    /// sounds like rather than what it carried.
+    var audioUnderruns: UInt32? = nil
+    /// Frames that arrived after they had been given up on.
+    var audioLate: UInt32? = nil
 }
 
 /// What the client can read, said once so the host does not have to guess.

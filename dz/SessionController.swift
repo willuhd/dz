@@ -87,6 +87,21 @@ final class SessionController: NSObject {
                 out["gated"] = counters.gated
                 out["gaps"] = counters.gaps
             }
+            // The audio path: the host says which socket it is sending on,
+            // and the playout's own counters are the only place a repair, a
+            // given-up frame or a late one is visible. Same shape as the video
+            // numbers above, and here rather than in the page because the page
+            // is a generated document: this is the data the panel is handed.
+            out["audioUDP"] = client?.hostState?.audioUDP == true
+            if let audio = client?.audioPath {
+                out["audioReceived"] = audio.received
+                out["audioDelivered"] = audio.delivered
+                out["audioRecovered"] = audio.recovered
+                out["audioUnderruns"] = audio.underruns
+                out["audioLate"] = audio.late
+                out["audioBuffered"] = audio.buffered
+                out["audioBlocks"] = audio.blocks
+            }
             if let stats = client?.hostStats {
                 out["sent"] = stats.packetsSent
                 out["mbps"] = stats.mbps

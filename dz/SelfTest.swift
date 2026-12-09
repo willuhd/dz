@@ -1638,7 +1638,47 @@ enum SelfTest {
             ok = false
         }
 
-        // 4. The negotiation, and what an older peer reads.
+        // 4. The verdict on the path itself.
+        //
+        //    Its own case because nothing else in this file can see it: the host
+        //    has a socket, the socket takes every datagram, and a filtered port
+        //    delivers none of them. What decides is the client's total moving
+        //    while this host sends, so that is what is driven here.
+        do {
+            // A quiet system sends nothing, and must never be condemned.
+            var quiet = AudioLiveness()
+            for _ in 0..<5 { quiet.observe(clientTotal: 0, sent: false) }
+            // Audio goes out and nothing arrives: one window is not enough, two
+            // in a row is dead.
+            var stalled = AudioLiveness()
+            stalled.observe(clientTotal: 0, sent: true)
+            let afterOne = stalled.dead
+            stalled.observe(clientTotal: 0, sent: true)
+            let afterTwo = stalled.dead
+            // And a path that is delivering is never condemned, however long it
+            // runs.
+            var live = AudioLiveness()
+            var total = 0
+            for _ in 0..<10 {
+                total += 24
+                live.observe(clientTotal: total, sent: true)
+            }
+            say("  audio path, liveness: quiet " + (quiet.dead ? "condemned" : "kept") + ", sent with "
+                + "nothing arriving " + (afterOne ? "dead after one" : "alive after one")
+                + " then " + (afterTwo ? "dead after two" : "alive after two")
+                + ", delivering " + (live.confirmed ? "confirmed" : "never confirmed")
+                + (live.dead ? ", condemned" : ", kept"))
+            if quiet.dead || afterOne || !afterTwo {
+                say("  FAIL: audio path: the liveness verdict does not match what the link did")
+                ok = false
+            }
+            if !live.confirmed || live.dead {
+                say("  FAIL: audio path: a delivering path was not believed")
+                ok = false
+            }
+        }
+
+        // 5. The negotiation, and what an older peer reads.
         do {
             let port: UInt16 = 47_183
             let host = try ControlChannel.listen(port: port)

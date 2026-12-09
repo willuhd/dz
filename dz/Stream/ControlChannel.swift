@@ -42,6 +42,16 @@ final class ControlChannel {
     private let lock = NSLock()
     private let writeQueue = DispatchQueue(label: "dz.control.write", qos: .userInteractive)
     private var buffer = Data()
+    /// Whether the connection should be probed when the peer goes quiet.
+    ///
+    /// Set by the clipboard's connection, which carries a paste every few
+    /// minutes at most: without a probe, a peer that disappeared without closing
+    /// looks exactly like one with nothing to say, for ever. TCP's keepalive is
+    /// the heartbeat for a reliable stream - the kernel sends the probe and
+    /// closes the connection when nothing answers - where the audio path's UDP
+    /// socket needed one built on the client's counters, because nothing in the
+    /// kernel notices a datagram that never arrives.
+    var keepalive = false
 
     init(host: String, port: UInt16, timeout: TimeInterval = 4) throws {
         let fd = socket(AF_INET, SOCK_STREAM, 0)
@@ -126,6 +136,21 @@ final class ControlChannel {
         setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, socklen_t(MemoryLayout<Int32>.size))
         var tv = timeval(tv_sec: 2, tv_usec: 0)
         setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+        if keepalive { setKeepalive(fd) }
+    }
+
+    /// Two seconds of quiet, then a probe every second, three unanswered and the
+    /// connection is closed. The defaults are two hours, which on a clipboard
+    /// connection is the same as never.
+    private func setKeepalive(_ fd: Int32) {
+        var one: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &one, socklen_t(MemoryLayout<Int32>.size))
+        var idle: Int32 = 2
+        setsockopt(fd, IPPROTO_TCP, TCP_KEEPALIVE, &idle, socklen_t(MemoryLayout<Int32>.size))
+        var interval: Int32 = 1
+        setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &interval, socklen_t(MemoryLayout<Int32>.size))
+        var probes: Int32 = 3
+        setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &probes, socklen_t(MemoryLayout<Int32>.size))
     }
 
     /// Accepts the next client and reads from it until it goes away. Blocks, so
@@ -208,6 +233,23 @@ final class ControlChannel {
     func send(stats: SessionStats) -> Bool { enqueue(.stats(stats)) }
     @discardableResult
     func send(clipboard: ClipboardPayload) -> Bool { enqueue(.clipboard(clipboard)) }
+
+    /// Sends a clipboard payload and says whether the connection took it.
+    ///
+    /// The write is asynchronous - it has to be, or a paste would block the
+    /// thread that asked for it - so the answer arrives on the write queue.
+    /// A false answer is a connection that has just been closed under a frame it
+    /// could not finish, which is a paste that did not happen; the caller is the
+    /// only one that can send it somewhere else.
+    @discardableResult
+    func send(clipboard: ClipboardPayload, then: @escaping (Bool) -> Void) -> Bool {
+        guard let framed = ControlFraming.encode(.clipboard(clipboard)) else {
+            then(false)
+            return false
+        }
+        writeQueue.async { [weak self] in self?.write(framed, then: then) }
+        return true
+    }
     @discardableResult
     func send(configure: StreamSettings) -> Bool { enqueue(.configure(configure)) }
     @discardableResult
@@ -232,12 +274,12 @@ final class ControlChannel {
         return true
     }
 
-    private func write(_ framed: Data) {
+    private func write(_ framed: Data, then: ((Bool) -> Void)? = nil) {
         let bytes = [UInt8](framed)
         lock.lock()
         let fd = connFd
         lock.unlock()
-        guard fd >= 0 else { return }
+        guard fd >= 0 else { then?(false); return }
         var sent = 0
         var retries = 0
         while sent < bytes.count {
@@ -259,8 +301,10 @@ final class ControlChannel {
             lock.lock()
             closeLocked()
             lock.unlock()
+            then?(false)
             return
         }
+        then?(true)
     }
 
     /// Closes the connection. The caller holds the lock.
@@ -331,6 +375,10 @@ final class ClipboardStream {
 
     private init(_ channel: ControlChannel) {
         self.channel = channel
+        // A clipboard connection is quiet between pastes, so it is the one
+        // connection on this app that needs a probe: nothing else would ever
+        // notice a peer that went away without closing.
+        channel.keepalive = true
         channel.onMessage = { [weak self] message in
             guard case .clipboard(let payload) = message else { return }
             self?.onPayload?(payload)
@@ -359,6 +407,14 @@ final class ClipboardStream {
 
     @discardableResult
     func send(_ payload: ClipboardPayload) -> Bool { channel.send(clipboard: payload) }
+
+    /// Sends one payload and reports, on the write queue, whether the connection
+    /// took it. A false answer has to be retried on the control stream: the
+    /// alternative is a paste that vanished.
+    @discardableResult
+    func send(_ payload: ClipboardPayload, then: @escaping (Bool) -> Void) -> Bool {
+        channel.send(clipboard: payload, then: then)
+    }
 
     func close() { channel.close() }
 
