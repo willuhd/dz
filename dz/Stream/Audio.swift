@@ -336,6 +336,15 @@ enum AudioInput {
 ///
 /// A datagram holds one Opus frame. At these settings a frame is about 250
 /// bytes, so nothing is fragmented and nothing waits behind anything.
+///
+/// A block ends one of two ways. It filled, and its parity leaves with the last
+/// frame; or the stream went quiet mid-block, and a close marker says so - a
+/// header with the block's real length and no shard. The second one is not
+/// optional: a receiver holds frames until their block is finished, and a block
+/// that is never finished holds the tail of a phrase until the buffer gives up
+/// on it. Sixteen bytes is the whole cost, and it is sent whether or not the
+/// block has parity, because the user with parity off is the one who needs it
+/// most - with no parity there is nothing else to close with.
 enum AudioWire {
     /// "dz", so a stray datagram on the port is dropped rather than parsed.
     static let magic: UInt16 = 0x647A
@@ -367,12 +376,23 @@ struct AudioPacket: Equatable {
     struct Flags: OptionSet {
         let rawValue: UInt8
         static let parity = Flags(rawValue: 1 << 0)
+        /// The block-closing marker: the block ends at `dataCount` frames and
+        /// nothing more will follow. It carries no shard - a header and sixteen
+        /// bytes on the wire - and it is sent whether or not the block has
+        /// parity, because a block that is never closed is a receiver waiting
+        /// for frames that were never encoded.
+        static let end = Flags(rawValue: 1 << 1)
     }
 
     var flags: Flags = []
-    /// Data: this frame's number. Parity: the number of the block's first frame.
+    /// Data: this frame's number. Parity and the close marker: the number of the
+    /// block's first frame.
     var sequence: UInt16
-    /// Frames of audio in the block, so a receiver knows where parity starts.
+    /// Frames of audio in the block. On a data datagram this is the block size
+    /// and nothing more - the frame is sent before the sender knows whether the
+    /// block will be filled - while the parity and the close marker carry the
+    /// number the block really had, which is the one that decides when it is
+    /// done.
     var dataCount: UInt8
     /// Data: 0 ..< dataCount. Parity: dataCount and up, one per parity shard.
     var shardIndex: UInt8
@@ -384,8 +404,13 @@ struct AudioPacket: Equatable {
     var payload: Data
 
     var isParity: Bool { flags.contains(.parity) }
+    var isEnd: Bool { flags.contains(.end) }
+    /// A datagram that carries a frame, as opposed to one that describes the
+    /// block: only a data shard has a place of its own inside the block, and
+    /// only a data shard's count can be an underestimate.
+    var isData: Bool { !isParity && !isEnd }
     /// The sequence of the first frame this datagram protects.
-    var blockBase: UInt16 { isParity ? sequence : sequence &- UInt16(truncatingIfNeeded: shardIndex) }
+    var blockBase: UInt16 { isData ? sequence &- UInt16(truncatingIfNeeded: shardIndex) : sequence }
 
     /// A shard with its own length in front of it.
     ///
@@ -432,7 +457,9 @@ struct AudioPacket: Equatable {
     }
 
     static func decode(_ datagram: Data) -> AudioPacket? {
-        guard datagram.count > AudioWire.headerSize, datagram.count <= AudioWire.maxDatagram else {
+        // A close marker is a header and nothing else, which is the one datagram
+        // on this path that carries no payload.
+        guard datagram.count >= AudioWire.headerSize, datagram.count <= AudioWire.maxDatagram else {
             return nil
         }
         let bytes = [UInt8](datagram)
@@ -445,15 +472,18 @@ struct AudioPacket: Equatable {
         var stamp: UInt64 = 0
         for index in 8..<16 { stamp = stamp << 8 | UInt64(bytes[index]) }
         guard dataCount > 0 else { return nil }
-        // A data shard sits below the frame count; parity sits at or above it.
-        if flags.contains(.parity) {
+        // A data shard sits below the frame count; parity and the close marker
+        // sit at or above it.
+        if flags.contains(.parity) || flags.contains(.end) {
             guard shardIndex >= dataCount else { return nil }
         } else {
             guard shardIndex < dataCount else { return nil }
         }
+        let payload = Data(bytes[AudioWire.headerSize...])
+        guard flags.contains(.end) || !payload.isEmpty else { return nil }
         return AudioPacket(flags: flags, sequence: sequence, dataCount: dataCount,
                            shardIndex: shardIndex, timestampMicros: stamp,
-                           payload: Data(bytes[AudioWire.headerSize...]))
+                           payload: payload)
     }
 }
 
@@ -534,6 +564,16 @@ final class AudioBlockEncoder {
                                        timestampMicros: baseStamp, payload: block))
             }
         }
+        // The close, whatever the parity is. This datagram is what makes a cut
+        // short block finishable: sixteen bytes that say how many frames it has
+        // and that there will be no more. With parity on it is the second copy
+        // of that fact, and the cheap one - when the parity is the datagram the
+        // link drops, this is what stops the tail waiting 250 ms for frames that
+        // were never encoded; with parity off it is the only copy, and without
+        // it the close was inert for exactly the user who turned parity off.
+        out.append(AudioPacket(flags: .end, sequence: baseSequence, dataCount: count,
+                               shardIndex: count, timestampMicros: baseStamp,
+                               payload: Data()))
         shards.removeAll(keepingCapacity: true)
         lastFrameTime = timestampMicros
         return out
@@ -776,11 +816,18 @@ struct AudioPlayoutStats: Equatable {
 /// Receiver side: turns datagrams back into an ordered stream of Opus frames.
 ///
 /// A datagram path reorders and loses where the control stream did not, so
-/// frames are held until their block closes - parity for a block leaves as the
-/// block closes, which makes that the last moment a missing frame can still be
-/// rebuilt - and then released in sequence order. A frame still missing after
+/// frames are held until their block closes - the parity for a block leaves as
+/// the block closes, which makes that the last moment a missing frame can still
+/// be rebuilt - and then released in sequence order. A frame still missing after
 /// that is counted as an underrun and stepped over, so one lost frame costs one
 /// frame of sound rather than stalling the stream.
+///
+/// Two rules are what makes a block finishable at all, and both were missing:
+/// the frame count on a DATA datagram is the block size, because the frame left
+/// before the sender knew whether the block would be filled, so it may never
+/// raise a count the parity or the close marker has already settled; and an
+/// arrived parity or marker is final, because a data shard that overtook one
+/// used to make a block that could never complete.
 ///
 /// This is buffer certification, not a presentation policy: it holds frames
 /// until they can be played in order, counts what never came, and hands frames
@@ -791,6 +838,11 @@ final class AudioPlayout {
         var data: [UInt8: Data] = [:]
         var parity: [UInt8: Data] = [:]
         var dataCount: UInt8
+        /// Whether the count above is the block's real length rather than the
+        /// block size a data datagram can only ever promise. Once the parity or
+        /// the close marker has said how long the block is, that answer is
+        /// final, and a data shard that arrives afterwards must not undo it.
+        var closed = false
         var first: UInt64
     }
 
@@ -804,6 +856,11 @@ final class AudioPlayout {
     private var ready: [Int64: Data] = [:]
     private var nextSequence: Int64 = 0
     private var started = false
+    /// The highest block that has been handed on. A shard for a block at or
+    /// below it is a straggler from audio that has already played (or been given
+    /// up on), and starting a block for it would hold one of the eight slots
+    /// this has for a block nobody is waiting for.
+    private var closedThrough: Int64 = -1
     /// Sixteen bits wrap every twenty-two minutes at fifty frames a second, so
     /// the wire's sequence is unwrapped on arrival and everything after that
     /// compares one monotonic count.
@@ -828,28 +885,48 @@ final class AudioPlayout {
                 now: UInt64 = DispatchTime.now().uptimeNanoseconds) -> [Data] {
         lock.lock(); defer { lock.unlock() }
         stat.received += 1
-        let own = unwrap(packet.isParity ? packet.blockBase : packet.sequence)
-        let base = packet.isParity ? own : own - Int64(packet.shardIndex)
-        // Joining a stream already running: the first frame seen is where this
-        // side starts, rather than waiting for a block boundary that has gone.
-        if !started, !packet.isParity {
+        let own = unwrap(packet.sequence)
+        // A data shard names its own frame; the parity and the close marker name
+        // the block's first frame, which is the same number either way once the
+        // shard's place is subtracted from the sequence.
+        let base = packet.isData ? own - Int64(packet.shardIndex) : own
+        // Joining a stream already running: the first datagram seen is where this
+        // side starts, at the BLOCK's first frame rather than at the frame that
+        // happened to arrive first. Starting at the arrival threw away the rest
+        // of a block joined mid-way - 40 ms of the first phrase, with every
+        // shard in hand - which is what close()'s sequence < nextSequence test
+        // then did to them.
+        if !started {
             started = true
-            nextSequence = own
+            nextSequence = base
+        }
+        if packet.isData, base <= closedThrough {
+            stat.late += 1
+            return advance()
         }
         var block = blocks[base] ?? Block(dataCount: packet.dataCount, first: now)
-        if packet.isParity {
-            if block.parity[packet.shardIndex] != nil { stat.duplicates += 1 }
-            block.parity[packet.shardIndex] = packet.payload
-            // Parity is what closes a block, so it is also what says how many
-            // frames the block really had: a block the sender cut short carries
-            // the smaller number here, and that is the count that matters.
-            block.dataCount = max(UInt8(block.data.count), packet.dataCount)
-        } else if block.data[packet.shardIndex] != nil {
-            stat.duplicates += 1
-            return advance()
-        } else {
+        if packet.isData {
+            if block.data[packet.shardIndex] != nil {
+                stat.duplicates += 1
+                return advance()
+            }
             block.data[packet.shardIndex] = packet.payload
-            block.dataCount = max(block.dataCount, packet.dataCount)
+            // An upper bound from this path and no more: the frame went out
+            // before the sender knew whether the block would be filled. Only the
+            // parity and the close marker carry the real length.
+            if !block.closed { block.dataCount = max(block.dataCount, packet.dataCount) }
+        } else {
+            if packet.isParity {
+                if block.parity[packet.shardIndex] != nil { stat.duplicates += 1 }
+                block.parity[packet.shardIndex] = packet.payload
+            }
+            // Parity and the close marker both say how many frames the block
+            // really has, and an arrived one is final: a data shard that
+            // overtook it used to raise the count back to the block size, which
+            // is a block that can never complete. Two frames the sender never
+            // encoded were waited for on every reordered phrase end.
+            block.dataCount = packet.dataCount
+            block.closed = true
         }
         blocks[base] = block
 
@@ -885,6 +962,7 @@ final class AudioPlayout {
     /// forgets the block.
     private func close(_ base: Int64) {
         guard let block = blocks.removeValue(forKey: base) else { return }
+        closedThrough = max(closedThrough, base)
         var shards: [UInt8: Data] = block.data
         let missing = (0..<block.dataCount).filter { shards[$0] == nil }
         if !missing.isEmpty, !block.parity.isEmpty {
@@ -924,6 +1002,14 @@ final class AudioPlayout {
             // Nothing is in order. If a block still pending could deliver the
             // frame being waited for, wait for it; if nothing can, it is lost.
             guard !ready.isEmpty, !pending(nextSequence) else { break }
+            // Before anything has played, a hole is where this stream started
+            // rather than a frame that was lost: the first datagram of a session
+            // lands in the middle of a block by definition, and calling its
+            // earlier frames losses would report every connect as damage.
+            if stat.delivered == 0 {
+                nextSequence += 1
+                continue
+            }
             stat.underruns += 1
             nextSequence += 1
         }

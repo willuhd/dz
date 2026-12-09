@@ -1676,7 +1676,7 @@ enum SelfTest {
             sender.close()
             receiver.close()
             say("  audio path, short block: " + String(delivered.count) + " frames delivered from "
-                + String(flushed.count) + " parity shards " + String(format: "%.0f", latency * 1000)
+                + String(flushed.count) + " closing datagrams " + String(format: "%.0f", latency * 1000)
                 + " ms after the block closed, underruns " + String(stats.underruns))
             if delivered.count != 2 || stats.underruns != 0 {
                 say("  FAIL: audio path: a block closed early did not come back whole")
@@ -1694,7 +1694,118 @@ enum SelfTest {
             ok = false
         }
 
-        // 3. More erasures than parity: two frames of a block are lost and cannot
+        // 3. The order a short block's datagrams arrive in.
+        //
+        //    Both of the arrangements below were refuted by the audit against the
+        //    committed code, and both are invisible to a socket test: what
+        //    matters is which datagram the receiver sees first, so the arrivals
+        //    are handed to the buffer in the order chosen here.
+        //
+        //    A short block is data, data, then the parity and the close marker -
+        //    the parity last, so a reorder means the parity overtakes a data
+        //    shard. The parity used to set the count to the two frames the block
+        //    really had and the late data shard then raised it back to four, and
+        //    completion could never be met: 249 ms with every datagram
+        //    delivered. And with the parity lost, nothing said the block was
+        //    over at all: the receiver waited 250 ms for two frames that were
+        //    never encoded.
+        do {
+            let frames = tone(2)
+            guard frames.count == 2 else {
+                say("  FAIL: audio path, reordered: the encoder produced " + String(frames.count) + " frames")
+                return false
+            }
+            let packer = AudioBlockEncoder()
+            var sent = packer.push(frames[0], timestampMicros: 0, parityOverhead: 0.1)
+            sent += packer.push(frames[1], timestampMicros: 20_000, parityOverhead: 0.1)
+            sent += packer.flush(timestampMicros: 1_000_000, parityOverhead: 0.1)
+            let closing = sent.filter { !$0.isData }
+            let dataShards = sent.filter { $0.isData }
+
+            /// Hands these datagrams over in this order and answers what came
+            /// out before the buffer was given any help from the clock.
+            func arrive(_ arrivals: [AudioPacket]) -> (frames: [Data], stats: AudioPlayoutStats, waited: Bool) {
+                let playout = AudioPlayout(maxAgeSeconds: 0.25)
+                var clock: UInt64 = 5_000_000_000
+                var delivered: [Data] = []
+                for packet in arrivals {
+                    delivered += playout.ingest(packet, now: clock)
+                    clock += 1_000_000
+                }
+                let before = delivered.count
+                // Nothing more is coming. Only the buffer's expiry can release
+                // what is left, and doing it by the clock is what a receiver
+                // does after a quarter of a second of silence.
+                let waitedFor = playout.expire(now: clock + 400_000_000)
+                delivered += waitedFor
+                return (delivered, playout.stats, before != delivered.count)
+            }
+
+            // Joining mid-block: a session's first datagram lands wherever it
+            // lands, and starting at that frame instead of at the block's first
+            // threw away the frames already in hand - 40 ms of the first phrase,
+            // with every shard delivered.
+            do {
+                let frames = tone(4)
+                guard frames.count == 4 else {
+                    say("  FAIL: audio path, mid-block start: the encoder produced " + String(frames.count) + " frames")
+                    return false
+                }
+                let packer = AudioBlockEncoder()
+                var block: [AudioPacket] = []
+                for (index, frame) in frames.enumerated() {
+                    block += packer.push(frame, timestampMicros: UInt64(index) * 20_000,
+                                         parityOverhead: 0.1)
+                }
+                let dataShards = block.filter { $0.isData }
+                let lateFirst = Array(dataShards.suffix(2)) + Array(dataShards.prefix(2)) + block.filter { !$0.isData }
+                let joined = arrive(lateFirst)
+                say("  audio path, mid-block start: " + String(joined.frames.count) + " of 4 frames from "
+                    + "the block's second half onwards, late " + String(joined.stats.late))
+                if joined.frames.count != 4 || joined.stats.late != 0 {
+                    say("  FAIL: audio path: joining a block mid-way dropped the frames already in hand")
+                    ok = false
+                }
+            }
+
+            let reordered = arrive(closing + dataShards)
+            let parityLost = arrive(dataShards + closing.filter { $0.isEnd })
+            let allLost = arrive(dataShards)
+
+            say("  audio path, reordered: parity first " + String(reordered.frames.count) + " frames, "
+                + (reordered.waited ? "waited for the buffer" : "closed at once")
+                + "; parity lost, close marker arrives " + String(parityLost.frames.count) + " frames, "
+                + (parityLost.waited ? "waited for the buffer" : "closed at once")
+                + "; parity and marker lost " + String(allLost.frames.count) + " frames, "
+                + (allLost.waited ? "waited for the buffer" : "closed at once")
+                + ", underruns " + String(allLost.stats.underruns))
+            if reordered.frames.count != 2 || reordered.waited {
+                say("  FAIL: audio path: a parity that overtook the data held the block open")
+                ok = false
+            }
+            if parityLost.frames.count != 2 || parityLost.waited {
+                say("  FAIL: audio path: a short block whose parity was lost waited for frames that were never encoded")
+                ok = false
+            }
+            // The cost that was accepted rather than paid for: with the parity
+            // AND the close marker gone, nothing says the block is over, so the
+            // tail waits for the buffer to expire - one datagram in ten thousand
+            // at the loss the video controller sizes parity for, against 60-80 ms
+            // on every frame if the sender held the block instead. It has to be
+            // bounded and the frames have to arrive, late rather than never.
+            if allLost.frames.count != 2 || !allLost.waited || allLost.stats.underruns != 0 {
+                say("  FAIL: audio path: an unclosed short block neither waited for the buffer nor came back whole")
+                ok = false
+            }
+            // No data datagram may be dropped for a block the receiver is still
+            // waiting for, and none of the three orders may lose a frame.
+            if reordered.stats.underruns != 0 || parityLost.stats.underruns != 0 {
+                say("  FAIL: audio path: a reordered or parity-less short block lost a frame")
+                ok = false
+            }
+        }
+
+        // 4. More erasures than parity: two frames of a block are lost and cannot
         //    be rebuilt. They are counted and stepped over, and the next block
         //    plays - a datagram path loses things the control stream would not.
         do {
@@ -1744,7 +1855,7 @@ enum SelfTest {
             ok = false
         }
 
-        // 4. The verdict on the path itself.
+        // 5. The verdict on the path itself.
         //
         //    Its own case because nothing else in this file can see it: the host
         //    has a socket, the socket takes every datagram, and a filtered port
@@ -1784,7 +1895,7 @@ enum SelfTest {
             }
         }
 
-        // 5. The negotiation, and what an older peer reads.
+        // 6. The negotiation, and what an older peer reads.
         do {
             let port: UInt16 = 47_183
             let host = try ControlChannel.listen(port: port)
