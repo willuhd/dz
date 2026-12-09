@@ -70,6 +70,16 @@ struct HostSessionState: Codable, Equatable {
     /// that predates the audio path has no such field, and the client keeps
     /// reading audio off the control stream, which every version understands.
     var audioUDP: Bool? = nil
+    /// Whether the host is reading and writing the clipboard on the client's own
+    /// connection instead of down the control stream.
+    ///
+    /// The same shape as audioUDP: the client offered a port, the host opened
+    /// it, and this is the host reporting what it is doing, so a reader can tell
+    /// a session on the second connection from one still on the control stream.
+    /// A client does not need it to choose a stream - a peer on its own socket is
+    /// that answer, and it cannot be stale - and a host from before this path has
+    /// no such field, which reads as nil and changes nothing at either end.
+    var clipboardStream: Bool? = nil
 }
 
 /// One round trip on the control channel, timed against one clock.
@@ -194,6 +204,15 @@ struct ClientCapabilities: Codable, Equatable {
     /// version understands. Nothing is assumed from the mere fact that both ends
     /// are this app.
     var audioPort: UInt16? = nil
+    /// The client's own port for the clipboard, when it bound one.
+    ///
+    /// The second connection a capability has opened, and for the same reason:
+    /// an 8 MB screenshot on the control stream is a second of wire that the
+    /// pointer and the keyframe request queue behind. A client from before this
+    /// offers no port and gets the clipboard on the control stream, which every
+    /// version understands; a client whose port would not bind offers nothing,
+    /// which comes to the same thing.
+    var clipboardPort: UInt16? = nil
 }
 
 enum ControlMessage: Codable {

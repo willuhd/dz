@@ -34,6 +34,7 @@ enum SelfTest {
         if !rateControlTest() { failures += 1 }
         if !largeFrameTest() { failures += 1 }
         if !clipboardTest() { failures += 1 }
+        if !clipboardPathTest() { failures += 1 }
         if !orderingTest() { failures += 1 }
         if !audioTest() { failures += 1 }
         if !audioPathTest() { failures += 1 }
@@ -1827,6 +1828,307 @@ enum SelfTest {
         return true
     }
 
+    // MARK: - the clipboard path
+
+    /// The clipboard on its own connection.
+    ///
+    /// First both ways on real sockets, with the payload shape and the identity
+    /// the echo guard compares unchanged: what travels is the same bytes, and
+    /// only the connection is different.
+    ///
+    /// Then the measurement this exists for, and its red control. An input
+    /// event is handed over on the client and decoded on the host at 120 Hz
+    /// while a 4 MB screenshot is pasted - once on the clipboard's own
+    /// connection, once on the control stream. The first has to be unaffected;
+    /// the second has to stall the pointer by about the paste's own time on the
+    /// wire, and the keyframe request sent behind it with it. That second run is
+    /// what makes the test mean anything: put the clipboard back on the shared
+    /// stream and the first run's numbers become the second's, and this fails.
+    ///
+    /// The two runs share a link that is a relay with a rate on it. On a
+    /// loopback the paste is fifteen milliseconds, less than two input events
+    /// apart, so a queue behind it is invisible and the test would pass
+    /// whatever the code did. The relay is real sockets with a rate: the sender
+    /// sees real TCP backpressure and the paste takes about a second, which is
+    /// the number the audio path recorded on this same stream.
+    private static func clipboardPathTest() -> Bool {
+        var ok = true
+        func f(_ value: Double, _ places: Int = 1) -> String {
+            String(format: "%." + String(places) + "f", value)
+        }
+
+        // 1. Both ways, with the two roles the app runs: the client binds the
+        //    port and advertises it, the host opens it.
+        do {
+            let port: UInt16 = 47_176
+            let client = try ClipboardStream.listen(port: port)
+            let lock = NSLock()
+            var heardByHost: [ClipboardPayload] = []
+            var heardByClient: [ClipboardPayload] = []
+            let textArrived = DispatchSemaphore(value: 0)
+            let imageArrived = DispatchSemaphore(value: 0)
+            client.onPayload = { payload in
+                lock.lock(); heardByClient.append(payload); lock.unlock()
+                imageArrived.signal()
+            }
+            DispatchQueue.global().async { _ = try? client.acceptAndRead() }
+            Thread.sleep(forTimeInterval: 0.2)
+
+            let host = try ClipboardStream.connect(host: "127.0.0.1", port: port)
+            host.onPayload = { payload in
+                lock.lock(); heardByHost.append(payload); lock.unlock()
+                textArrived.signal()
+            }
+            host.startReading()
+            Thread.sleep(forTimeInterval: 0.2)
+            // Both ends have to know a peer is there: the host so a paste of its
+            // own goes down this connection, the client so its paste leaves the
+            // control stream.
+            let connected = host.isConnected && client.isConnected
+
+            let text = ClipboardPayload(text: String(repeating: "paste ", count: 600),
+                                        imagePNG: nil, stamp: 7)
+            let image = ClipboardPayload(text: nil,
+                                         imagePNG: Data(repeating: 0x5C, count: 32_768),
+                                         stamp: 8)
+            _ = client.send(text)
+            _ = textArrived.wait(timeout: .now() + 2)
+            _ = host.send(image)
+            _ = imageArrived.wait(timeout: .now() + 2)
+            lock.lock()
+            let toHost = heardByHost
+            let toClient = heardByClient
+            lock.unlock()
+            host.close()
+            client.close()
+
+            say("  clipboard path: connected " + (connected ? "both ends" : "NO")
+                + ", client to host " + String(toHost.count) + " payloads, host to client "
+                + String(toClient.count) + ", framed " + String(ControlFraming.encode(.clipboard(text))?.count ?? 0)
+                + " bytes")
+            if !connected {
+                say("  FAIL: clipboard path: a connection was not reported as connected")
+                ok = false
+            }
+            if toHost.count != 1 || toHost.first != text {
+                say("  FAIL: clipboard path: the text did not cross unchanged")
+                ok = false
+            }
+            if toClient.count != 1 || toClient.first?.imagePNG?.count != 32_768 {
+                say("  FAIL: clipboard path: the image did not come back whole")
+                ok = false
+            }
+            // The identity the echo guard compares: same clip, same digest; a
+            // different clip, a different one. Two machines copying the same
+            // thing at each other is what this stops, and it has to keep
+            // working now that the payload has a second way across.
+            if let first = toHost.first, first.digest != text.digest {
+                say("  FAIL: clipboard path: the clip's identity did not survive the connection")
+                ok = false
+            }
+            if text.digest == image.digest {
+                say("  FAIL: clipboard path: two different clips share one identity")
+                ok = false
+            }
+        } catch {
+            say("  FAIL: clipboard path: " + String(describing: error))
+            ok = false
+        }
+
+        // 2. What a paste costs the pointer, and the keyframe request.
+        do {
+            // The link: 6 MB/s is an ordinary one, and it makes the 5.6 MB frame
+            // below take about a second.
+            let link = ThrottledLink(bytesPerSecond: 6_000_000)
+            try link.open(port: 47_175, upstream: 47_173)
+            try link.open(port: 47_174, upstream: 47_172)
+            defer { link.close() }
+
+            let host = try ControlChannel.listen(port: 47_173)
+            let clientSide = try ClipboardStream.listen(port: 47_172)
+            let probe = ClipboardPauseProbe()
+            host.onMessage = { message in probe.absorb(message) }
+            clientSide.onPayload = { payload in probe.arrived(payload) }
+            DispatchQueue.global().async { _ = try? host.acceptAndRead() }
+            DispatchQueue.global().async { _ = try? clientSide.acceptAndRead() }
+            Thread.sleep(forTimeInterval: 0.2)
+
+            let control = try ControlChannel(host: "127.0.0.1", port: 47_175)
+            control.startReading()
+            let clipboard = try ClipboardStream.connect(host: "127.0.0.1", port: 47_174)
+            clipboard.startReading()
+            Thread.sleep(forTimeInterval: 0.3)
+
+            let payload = ClipboardPayload(text: nil,
+                                           imagePNG: Data(repeating: 0xA7, count: 4_194_304),
+                                           stamp: 9)
+            let framed = ControlFraming.encode(.clipboard(payload))?.count ?? 0
+
+            func measure(onOwnConnection own: Bool) -> ClipboardPauseProbe.Window {
+                probe.reset()
+                var sequence: UInt16 = 0
+                let queue = DispatchQueue(label: "dz.selftest.input")
+                let ticker = DispatchSource.makeTimerSource(queue: queue)
+                ticker.schedule(deadline: .now(), repeating: .milliseconds(8))
+                ticker.setEventHandler {
+                    sequence = sequence &+ 1
+                    var event = InputEvent(kind: .mouseMove)
+                    event.code = sequence
+                    event.x = 0.5
+                    event.y = 0.5
+                    event.timestampMicros = ClipboardPauseProbe.now()
+                    _ = control.sendPacked(event)
+                }
+                ticker.resume()
+                Thread.sleep(forTimeInterval: 0.3)
+
+                // The paste, from its own thread: the clipboard poll queue is
+                // where the app does it, and it is blocked there while the frame
+                // is built.
+                let handedOver = DispatchSemaphore(value: 0)
+                Thread.detachNewThread {
+                    probe.handOver()
+                    if own {
+                        _ = clipboard.send(payload)
+                    } else {
+                        _ = control.send(clipboard: payload)
+                    }
+                    handedOver.signal()
+                }
+                // A keyframe request behind it, from the thread the receive loop
+                // would make it on. This is the request that pins the intra
+                // period at five seconds, so its delay is the half of the defect
+                // the pointer does not show.
+                Thread.detachNewThread {
+                    _ = handedOver.wait(timeout: .now() + 30)
+                    usleep(20_000)
+                    probe.expectKeyframe(from: ClipboardPauseProbe.now())
+                    _ = control.sendRequestKeyframe()
+                }
+                probe.waitForPaste(30)
+                Thread.sleep(forTimeInterval: 0.3)
+                ticker.cancel()
+                Thread.sleep(forTimeInterval: 0.05)
+                return probe.window()
+            }
+
+            let own = measure(onOwnConnection: true)
+            let shared = measure(onOwnConnection: false)
+
+            say("  clipboard path, own connection: " + String(own.events) + " input events, e2e max "
+                + f(own.maxEndToEnd) + " ms, gap max " + f(own.maxGap) + " ms, keyframe "
+                + f(own.keyframe) + " ms, " + String(framed) + " bytes pasted in "
+                + f(own.pasteSeconds, 2) + " s")
+            say("  clipboard path, red control: " + String(shared.events) + " input events, e2e max "
+                + f(shared.maxEndToEnd) + " ms, gap max " + f(shared.maxGap) + " ms, keyframe "
+                + f(shared.keyframe) + " ms, " + String(framed) + " bytes pasted in "
+                + f(shared.pasteSeconds, 2) + " s")
+
+            guard own.events > 20, shared.events > 20 else {
+                say("  FAIL: clipboard path: the pointer was not moving, so neither number means anything")
+                return false
+            }
+            // The instrument's own check: if the link did not throttle, the red
+            // control measures nothing and this has to say so rather than pass.
+            if shared.pasteSeconds < 0.5 {
+                say("  FAIL: clipboard path: the link did not throttle, so the red control proves nothing")
+                ok = false
+            }
+            // The paste has to have crossed the connection it was given, and
+            // only that one.
+            if own.onOwnStream != 1 || own.onControl != 0 {
+                say("  FAIL: clipboard path: a paste crossed the control stream while it had its own connection")
+                ok = false
+            }
+            if shared.onControl != 1 || shared.onOwnStream != 0 {
+                say("  FAIL: clipboard path: the red control did not put the paste back on the control stream")
+                ok = false
+            }
+            // The red control: on the shared stream, the pointer waits for the
+            // paste, and the keyframe request waits behind it.
+            if shared.maxEndToEnd < shared.pasteSeconds * 400 {
+                say("  FAIL: clipboard path: a paste on the control stream did not stall the pointer")
+                ok = false
+            }
+            if shared.keyframe < shared.pasteSeconds * 400 {
+                say("  FAIL: clipboard path: the keyframe request was not queued behind the paste")
+                ok = false
+            }
+            // And with its own connection, neither waits: if the clipboard goes
+            // back on the shared stream, these two are the numbers above and
+            // this test fails.
+            if own.maxEndToEnd > 250 || own.maxEndToEnd * 4 > shared.maxEndToEnd {
+                say("  FAIL: clipboard path: the pointer stalled behind a paste on its own connection")
+                ok = false
+            }
+            if own.keyframe > 250 {
+                say("  FAIL: clipboard path: the keyframe request waited behind a paste on its own connection")
+                ok = false
+            }
+        } catch {
+            say("  FAIL: clipboard path, the pause: " + String(describing: error))
+            ok = false
+        }
+
+        // 3. The negotiation, and what an older peer reads.
+        do {
+            let port: UInt16 = 47_177
+            let host = try ControlChannel.listen(port: port)
+            let offered = DispatchSemaphore(value: 0)
+            var seenPort = -1
+            host.onMessage = { message in
+                if case .capabilities(let caps) = message {
+                    seenPort = Int(caps.clipboardPort ?? 0)
+                    offered.signal()
+                }
+            }
+            DispatchQueue.global().async { _ = try? host.acceptAndRead() }
+            Thread.sleep(forTimeInterval: 0.2)
+            let negotiation = try ControlChannel(host: "127.0.0.1", port: port)
+            _ = negotiation.send(capabilities: ClientCapabilities(clipboardPort: 47_178))
+            _ = offered.wait(timeout: .now() + 2)
+            negotiation.close()
+            host.close()
+
+            let encoder = JSONEncoder()
+            let decoder = JSONDecoder()
+            // A client from before this path: no field, so nothing is offered
+            // and the host keeps the clipboard on the control stream.
+            let oldClient = try decoder.decode(ClientCapabilities.self,
+                                               from: encoder.encode(ClientCapabilities()))
+            // A host from before it: no field, so a client that sees nil keeps
+            // sending its own copies down the control stream rather than into a
+            // connection nobody opened.
+            var state = HostSessionState(hostName: "loopback", displays: [], displayID: 1,
+                                        settings: StreamSettings(), configured: true, error: nil)
+            let oldHost = try decoder.decode(HostSessionState.self, from: encoder.encode(state))
+            state.clipboardStream = true
+            let newHost = try decoder.decode(HostSessionState.self, from: encoder.encode(state))
+            say("  clipboard path, negotiation: port offered " + String(seenPort) + ", old client reads "
+                + (oldClient.clipboardPort == nil ? "no port" : "a port")
+                + ", old host advertises " + (oldHost.clipboardStream == nil ? "nothing" : "a flag")
+                + ", new host advertises "
+                + (newHost.clipboardStream == true ? "the connection" : "nothing"))
+            if seenPort != 47_178 {
+                say("  FAIL: clipboard path: the client's port did not survive the control channel")
+                ok = false
+            }
+            if oldClient.clipboardPort != nil {
+                say("  FAIL: clipboard path: a client that offers no port was read as offering one")
+                ok = false
+            }
+            if oldHost.clipboardStream != nil || newHost.clipboardStream != true {
+                say("  FAIL: clipboard path: the host's advertisement does not degrade")
+                ok = false
+            }
+        } catch {
+            say("  FAIL: clipboard path, negotiation: " + String(describing: error))
+            ok = false
+        }
+
+        return ok
+    }
+
     // MARK: - capture
 
     /// Whether screen capture can run at all on this machine. Exit 0 captured
@@ -2210,5 +2512,243 @@ enum SelfTest {
     }
     private static func say(_ message: String) {
         FileHandle.standardError.write(Data((message + "\n").utf8))
+    }
+}
+
+/// What the pointer and the keyframe request saw while a paste was in flight.
+///
+/// One lock: the control channel's read thread and the clipboard's write, and
+/// the test thread reading the result. Both ends of every trip are this
+/// machine's monotonic clock, so an input event's age is the time from the
+/// client handing it over to the host having decoded it, which is the whole of
+/// what a person calls input latency.
+final class ClipboardPauseProbe {
+    struct Window {
+        var events = 0
+        var maxEndToEnd = 0.0
+        var maxGap = 0.0
+        /// How long the keyframe request waited, or -1 if it never came.
+        var keyframe = -1.0
+        var pasteSeconds = 0.0
+        var onOwnStream = 0
+        var onControl = 0
+    }
+
+    private let lock = NSLock()
+    private var inputs: [(at: UInt64, sent: UInt64)] = []
+    private var keyframeAsked: UInt64 = 0
+    private var keyframeAt: UInt64 = 0
+    private var handedAt: UInt64 = 0
+    private var pasteAt: UInt64 = 0
+    private var onOwnStream = 0
+    private var onControl = 0
+    private let pasted = DispatchSemaphore(value: 0)
+
+    static func now() -> UInt64 { DispatchTime.now().uptimeNanoseconds / 1000 }
+
+    /// Everything the control channel delivers. A clipboard payload reaching
+    /// here is the defect this test is about, so it is counted as well as timed.
+    func absorb(_ message: ControlMessage) {
+        lock.lock()
+        switch message {
+        case .input(let event):
+            inputs.append((Self.now(), event.timestampMicros))
+        case .requestKeyframe:
+            if keyframeAt == 0, keyframeAsked > 0 { keyframeAt = Self.now() }
+        case .clipboard:
+            onControl += 1
+            notePasteLocked()
+        default:
+            break
+        }
+        lock.unlock()
+    }
+
+    /// A payload that arrived on the clipboard's own connection.
+    func arrived(_ payload: ClipboardPayload) {
+        lock.lock()
+        onOwnStream += 1
+        notePasteLocked()
+        lock.unlock()
+    }
+
+    private func notePasteLocked() {
+        if pasteAt == 0 { pasteAt = Self.now() }
+        pasted.signal()
+    }
+
+    /// Stamps the moment the paste is handed to the stream, from the thread
+    /// that hands it over.
+    func handOver() {
+        lock.lock()
+        handedAt = Self.now()
+        lock.unlock()
+    }
+
+    /// Stamps the moment the keyframe request goes out.
+    func expectKeyframe(from asked: UInt64) {
+        lock.lock()
+        keyframeAsked = asked
+        lock.unlock()
+    }
+
+    func waitForPaste(_ seconds: Double) { _ = pasted.wait(timeout: .now() + seconds) }
+
+    func reset() {
+        lock.lock()
+        inputs.removeAll()
+        keyframeAsked = 0
+        keyframeAt = 0
+        handedAt = 0
+        pasteAt = 0
+        onOwnStream = 0
+        onControl = 0
+        lock.unlock()
+        // A paste from the run before must not answer for this one.
+        while pasted.wait(timeout: .now()) == .success {}
+    }
+
+    func window() -> Window {
+        lock.lock(); defer { lock.unlock() }
+        var out = Window()
+        out.events = inputs.count
+        out.onOwnStream = onOwnStream
+        out.onControl = onControl
+        var previous: UInt64 = 0
+        for input in inputs {
+            if input.sent > 0, input.at >= input.sent {
+                out.maxEndToEnd = max(out.maxEndToEnd, Double(input.at - input.sent) / 1000)
+            }
+            if previous > 0 {
+                out.maxGap = max(out.maxGap, Double(input.at - previous) / 1000)
+            }
+            previous = input.at
+        }
+        if keyframeAsked > 0, keyframeAt >= keyframeAsked {
+            out.keyframe = Double(keyframeAt - keyframeAsked) / 1000
+        }
+        if handedAt > 0, pasteAt >= handedAt {
+            out.pasteSeconds = Double(pasteAt - handedAt) / 1_000_000
+        }
+        return out
+    }
+}
+
+/// A real socket with a rate on it: the clipboard test's link.
+///
+/// A loopback paste of five megabytes takes fifteen milliseconds, which is less
+/// than two input events apart, so a queue behind it would be invisible and the
+/// test would pass whatever the code did. This forwards TCP at a fixed rate
+/// over real sockets, so the sender sees real backpressure and a paste takes
+/// the second it takes on a real link. It is the only simulated thing in the
+/// test, and it simulates the link rather than the code: the same bytes, the
+/// same frames, a different speed. Every connection opened on one of these
+/// shares the same bucket, so two connections contend for one link the way they
+/// would on the wire.
+final class ThrottledLink {
+    private let lock = NSLock()
+    private let bytesPerSecond: Double
+    /// When the next byte may go, shared by every connection on this link.
+    private var free: UInt64 = 0
+    private var listeners: [Int32] = []
+
+    init(bytesPerSecond: Double) { self.bytesPerSecond = max(1, bytesPerSecond) }
+
+    /// Listens on a port and forwards every connection to the one behind it.
+    func open(port: UInt16, upstream: UInt16) throws {
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { throw ControlError.socket(errno) }
+        var one: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, socklen_t(MemoryLayout<Int32>.size))
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+        var addr = sockaddr_in()
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = port.bigEndian
+        addr.sin_addr.s_addr = INADDR_ANY
+        let bound = withUnsafePointer(to: &addr) { pointer in
+            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                Darwin.bind(fd, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard bound == 0 else { let error = errno; Darwin.close(fd); throw ControlError.bind(error) }
+        guard Darwin.listen(fd, 4) == 0 else {
+            let error = errno; Darwin.close(fd); throw ControlError.bind(error)
+        }
+        lock.lock(); listeners.append(fd); lock.unlock()
+        Thread.detachNewThread { [weak self] in
+            guard let self else { return }
+            while true {
+                let peer = accept(fd, nil, nil)
+                guard peer >= 0 else { return }
+                setsockopt(peer, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+                guard let upstreamFd = Self.connect(port: upstream) else {
+                    Darwin.close(peer)
+                    continue
+                }
+                setsockopt(upstreamFd, SOL_SOCKET, SO_NOSIGPIPE, &one,
+                           socklen_t(MemoryLayout<Int32>.size))
+                Thread.detachNewThread { [weak self] in
+                    self?.pump(peer, upstreamFd)
+                }
+                Thread.detachNewThread { [weak self] in
+                    self?.pump(upstreamFd, peer)
+                }
+            }
+        }
+    }
+
+    func close() {
+        lock.lock(); defer { lock.unlock() }
+        for fd in listeners { Darwin.close(fd) }
+        listeners.removeAll()
+    }
+
+    private static func connect(port: UInt16) -> Int32? {
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { return nil }
+        var addr = sockaddr_in()
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = port.bigEndian
+        guard let text = NetworkAddress.ipv4("127.0.0.1"),
+              inet_pton(AF_INET, text, &addr.sin_addr) == 1 else {
+            Darwin.close(fd)
+            return nil
+        }
+        let ok = withUnsafePointer(to: &addr) { pointer in
+            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                Darwin.connect(fd, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard ok == 0 else { Darwin.close(fd); return nil }
+        return fd
+    }
+
+    /// Forwards until the source closes, paying the bucket for every byte
+    /// before it goes out again. The sleep is the rate: the sender upstream of
+    /// this fills its socket and waits, which is the queue the test is about.
+    private func pump(_ source: Int32, _ dest: Int32) {
+        var buffer = [UInt8](repeating: 0, count: 16 * 1024)
+        while true {
+            let count = recv(source, &buffer, buffer.count, 0)
+            if count <= 0 { break }
+            let duration = UInt64(Double(count) / bytesPerSecond * 1_000_000)
+            lock.lock()
+            let at = max(ClipboardPauseProbe.now(), free)
+            free = at + duration
+            lock.unlock()
+            let now = ClipboardPauseProbe.now()
+            if at > now { usleep(useconds_t(min(at - now, 1_000_000))) }
+            var sent = 0
+            while sent < count {
+                let wrote = buffer.withUnsafeBytes { raw -> Int in
+                    Darwin.send(dest, raw.baseAddress!.advanced(by: sent), count - sent, 0)
+                }
+                if wrote > 0 { sent += wrote; continue }
+                if wrote < 0 && errno == EINTR { continue }
+                break
+            }
+            if sent < count { break }
+        }
+        shutdown(dest, SHUT_WR)
     }
 }

@@ -64,6 +64,22 @@ final class HostSession {
     private let audioQueue = DispatchQueue(label: "dz.audio", qos: .userInteractive)
 
     private let clipboard = ClipboardSync()
+    /// The clipboard's own connection, opened once the client offers a port and
+    /// then used both ways. Behind senderLock like the other outgoing sockets;
+    /// nil keeps a paste on the control stream, which every version reads.
+    private var clipboardSender: ClipboardStream?
+    /// The port that connection went to, so renegotiating the same answer keeps
+    /// it instead of tearing the socket down and building it again.
+    private var clipboardSenderPort: UInt16 = 0
+    /// The client's clipboard port, zero until it advertises one.
+    private var clientClipboardPort: UInt16 = 0
+    /// Whether the clipboard is riding that connection right now. Behind
+    /// stateLock because it is written when the socket opens and read when the
+    /// state the client is told is built.
+    private var clipboardOnOwnStream = false
+    /// Where that connection is opened. Its own queue, never the control
+    /// thread: a connect that waits for its deadline must not stop input.
+    private let clipboardQueue = DispatchQueue(label: "dz.clipboard.connect", qos: .userInitiated)
     // The encode thread spends milliseconds blocked inside the encoder, so it
     // sits below the interface rather than competing with it.
     private let encodeQueue = DispatchQueue(label: "dz.encode", qos: .userInitiated)
@@ -182,6 +198,7 @@ final class HostSession {
         state.binaryInput = true
         state.rtt = true
         state.audioUDP = clientAudioPort != 0
+        state.clipboardStream = clipboardOnOwnStream
         return state
     }
 
@@ -216,8 +233,10 @@ final class HostSession {
                 self.stateLock.lock()
                 self.clientBinaryAudio = caps.binaryAudio
                 self.clientAudioPort = caps.audioPort ?? 0
+                self.clientClipboardPort = caps.clipboardPort ?? 0
                 self.stateLock.unlock()
                 self.openAudioSocket()
+                self.openClipboardSocket()
             case .ping(let probe):
                 // Echoed untouched, so the client can subtract its own stamp
                 // from its own clock. Nothing is measured here: a host that
@@ -229,7 +248,7 @@ final class HostSession {
             }
         }
         clipboard.onCopy = { [weak self] payload in
-            _ = self?.control?.send(clipboard: payload)
+            self?.sendClipboard(payload)
         }
         clipboard.start()
         channel.onConnected = { [weak self] peer in
@@ -261,8 +280,14 @@ final class HostSession {
                 self.audioSender?.close()
                 self.audioSender = nil
                 self.audioSenderPort = 0
+                self.clipboardSender?.close()
+                self.clipboardSender = nil
+                self.clipboardSenderPort = 0
                 self.peerAddress = nil
                 self.senderLock.unlock()
+                self.stateLock.lock()
+                self.clipboardOnOwnStream = false
+                self.stateLock.unlock()
                 // Nothing to send to, so stop capturing and encoding. Left
                 // running, a host with no client kept reading the screen,
                 // converting it and encoding audio for nobody.
@@ -326,9 +351,11 @@ final class HostSession {
         audioBlock.reset()
         stateLock.lock()
         configured = false
-        // Nobody is connected, so nobody has advertised an audio socket: the
-        // next client negotiates its own.
+        // Nobody is connected, so nobody has advertised an audio socket or a
+        // clipboard port: the next client negotiates its own.
         clientAudioPort = 0
+        clientClipboardPort = 0
+        clipboardOnOwnStream = false
         stateLock.unlock()
     }
 
@@ -452,6 +479,80 @@ final class HostSession {
         audioSender = created
         audioSenderPort = port
         NSLog("dz: audio to %@:%d, off the control stream", peer, Int(port))
+    }
+
+    /// Opens the clipboard's own connection, once, to the port the client
+    /// offered.
+    ///
+    /// The same shape as the audio socket and for the same reason: a client that
+    /// offers no port - every version before this one - leaves the clipboard on
+    /// the control stream for the whole session, and so does a port this host
+    /// cannot reach. It is not retried, because a paste is not worth opening a
+    /// socket a second for; the client opens a new one when it reconnects.
+    private func openClipboardSocket() {
+        stateLock.lock()
+        let port = clientClipboardPort
+        stateLock.unlock()
+        // Off the control thread, which carries input: a connect that has to
+        // wait for its deadline is seconds of the very thread this connection
+        // exists to keep free.
+        clipboardQueue.async { [weak self] in
+            guard let self else { return }
+            stateLock.lock()
+            let stillWanted = port == self.clientClipboardPort
+            stateLock.unlock()
+            senderLock.lock()
+            let unchanged = port == self.clipboardSenderPort
+            let peer = self.peerAddress
+            senderLock.unlock()
+            guard stillWanted, !unchanged else { return }
+
+            var opened: ClipboardStream?
+            if port != 0, let peer {
+                if let created = try? ClipboardStream.connect(host: peer, port: port) {
+                    // A paste that arrives on this connection is applied exactly
+                    // as one that arrives on the control stream: which
+                    // connection a payload came from is not part of what it says.
+                    created.onPayload = { [weak self] payload in self?.clipboard.apply(payload) }
+                    created.startReading()
+                    opened = created
+                } else {
+                    NSLog("dz: no clipboard connection to %@:%d; the clipboard stays on the control stream",
+                          peer, Int(port))
+                }
+            }
+
+            senderLock.lock()
+            clipboardSender?.close()
+            clipboardSender = opened
+            clipboardSenderPort = opened == nil ? 0 : port
+            senderLock.unlock()
+            stateLock.lock()
+            clipboardOnOwnStream = opened != nil
+            stateLock.unlock()
+            if let peer, opened != nil {
+                NSLog("dz: clipboard to %@:%d, off the control stream", peer, Int(port))
+            }
+        }
+    }
+
+    /// Where the host's own copy goes: the clipboard's connection when the
+    /// client opened one, the control stream otherwise.
+    ///
+    /// Decided at the moment of sending rather than remembered, so a connection
+    /// that has gone away puts the next paste back on the stream that always
+    /// worked instead of losing it.
+    private func sendClipboard(_ payload: ClipboardPayload) {
+        stateLock.lock()
+        let own = clipboardOnOwnStream
+        stateLock.unlock()
+        if own {
+            senderLock.lock()
+            let stream = clipboardSender
+            senderLock.unlock()
+            if let stream, stream.isConnected, stream.send(payload) { return }
+        }
+        _ = control?.send(clipboard: payload)
     }
 
     private func currentAudioSender() -> AudioSender? {
@@ -790,6 +891,9 @@ final class HostSession {
         audioSender?.close()
         audioSender = nil
         audioSenderPort = 0
+        clipboardSender?.close()
+        clipboardSender = nil
+        clipboardSenderPort = 0
         senderLock.unlock()
         control?.close()
     }
@@ -836,6 +940,11 @@ final class ClientSession {
     /// The port this client's audio socket bound, so the host can be told where
     /// to send. Unused when the bind failed.
     private let audioPort: UInt16
+    /// The clipboard's own connection: the port this client listens on, and the
+    /// socket itself once the host opens it. Nil when the port would not bind,
+    /// which leaves the clipboard on the control stream where it was.
+    private let clipboardPort: UInt16
+    private let clipboardStream: ClipboardStream?
     private var assembler: FrameAssembler
     private let control: ControlChannel
     private let receiveQueue = DispatchQueue(label: "dz.receive", qos: .userInteractive)
@@ -928,17 +1037,19 @@ final class ClientSession {
                      host: String,
                      videoPort: UInt16 = 47900,
                      controlPort: UInt16 = 47901,
-                     audioPort: UInt16 = 47902) throws {
+                     audioPort: UInt16 = 47902,
+                     clipboardPort: UInt16 = 47903) throws {
         let channel = try ControlChannel(host: host, port: controlPort)
         try self.init(settings: settings, channel: channel, videoPort: videoPort,
-                      audioPort: audioPort)
+                      audioPort: audioPort, clipboardPort: clipboardPort)
     }
 
     /// Must be constructed on the main thread: the view is AppKit.
     init(settings: StreamSettings,
          channel: ControlChannel,
          videoPort: UInt16 = 47900,
-         audioPort: UInt16 = 47902) throws {
+         audioPort: UInt16 = 47902,
+         clipboardPort: UInt16 = 47903) throws {
         self.requestedSettings = try settings.validated()
         self.decoder = try AV1Decoder()
         self.receiver = try VideoReceiver(port: videoPort)
@@ -947,6 +1058,11 @@ final class ClientSession {
         // control stream, which is where it was before this path existed.
         self.audioPort = audioPort
         self.audioReceiver = try? AudioReceiver(port: audioPort)
+        // The same shape as the audio socket, and for the same reason: a port
+        // that will not bind costs the session nothing. The client just never
+        // offers it, and a paste keeps arriving on the control stream.
+        self.clipboardPort = clipboardPort
+        self.clipboardStream = try? ClipboardStream.listen(port: clipboardPort)
         self.audioPlayout = AudioPlayout(maxAgeSeconds: Self.age(for: self.requestedSettings))
         self.assembler = FrameAssembler(maxAgeSeconds: Self.age(for: self.requestedSettings))
         self.control = channel
@@ -978,9 +1094,10 @@ final class ClientSession {
                 break
             }
         }
-        clipboard.onCopy = { [weak control] payload in
-            _ = control?.send(clipboard: payload)
-        }
+        // Applied whichever connection it arrives on: the peer may be on the
+        // control stream, may have just moved, or may be moving back.
+        clipboardStream?.onPayload = { [weak self] payload in self?.clipboard.apply(payload) }
+        clipboard.onCopy = { [weak self] payload in self?.sendClipboard(payload) }
         clipboard.start()
         control.startReading()
         startLinkReport()
@@ -1161,6 +1278,22 @@ final class ClientSession {
         _ = control.send(display: id)
     }
 
+    /// Where a copy made on this Mac goes: the clipboard's own connection when
+    /// the host has opened one, the control stream otherwise.
+    ///
+    /// The peer on the socket is the signal, and it is a local fact rather than
+    /// an inference from what the host said: this client only offers the port,
+    /// the host only opens it when it is going to read it, so a peer on it means
+    /// a paste has somewhere to go. A host that predates this path never opens
+    /// it, and the paste goes down the control stream where every version reads
+    /// it. The other end applies a paste whichever stream it arrives on, so one
+    /// that races the connection opening is applied rather than lost.
+    private func sendClipboard(_ payload: ClipboardPayload) {
+        if let clipboardStream, clipboardStream.isConnected,
+           clipboardStream.send(payload) { return }
+        _ = control.send(clipboard: payload)
+    }
+
     /// Releases the pointer, for a user who needs out of a fullscreen session.
     func releasePointer() {
         view.pointerCapture = .free
@@ -1170,10 +1303,25 @@ final class ClientSession {
         view.setStatus("Connecting...")
         stateLock.lock(); running = true; loopRunning = true; stateLock.unlock()
         // What this client can read, before anything is asked of the host. The
-        // audio socket is offered only when it actually bound, so a host that
-        // takes up the offer is sending to something that is listening.
+        // audio socket and the clipboard port are offered only when they
+        // actually bound, so a host that takes up either offer is sending to
+        // something that is listening.
         _ = control.send(capabilities: ClientCapabilities(
-            audioPort: audioReceiver == nil ? nil : audioPort))
+            audioPort: audioReceiver == nil ? nil : audioPort,
+            clipboardPort: clipboardStream == nil ? nil : clipboardPort))
+        // The clipboard's connection waits for the host here. The accept blocks,
+        // so it runs on its own queue and takes whatever arrives: a payload the
+        // host sends down it is applied wherever it came from.
+        if let clipboardStream {
+            DispatchQueue(label: "dz.clipboard.accept", qos: .utility).async { [weak self] in
+                guard let self else { return }
+                while true {
+                    self.stateLock.lock(); let alive = self.running; self.stateLock.unlock()
+                    guard alive else { return }
+                    do { try clipboardStream.acceptAndRead() } catch { return }
+                }
+            }
+        }
         _ = control.send(configure: requestedSettings)
         startRoundTripProbe()
         if audioReceiver != nil {
@@ -1411,6 +1559,7 @@ final class ClientSession {
 
     func stop() {
         clipboard.stop()
+        clipboardStream?.close()
         linkReportTimer?.cancel()
         linkReportTimer = nil
         rttTimer?.cancel()

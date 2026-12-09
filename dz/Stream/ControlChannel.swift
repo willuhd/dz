@@ -174,6 +174,16 @@ final class ControlChannel {
         }
     }
 
+    /// Whether a peer is on the other end right now.
+    ///
+    /// The clipboard's connection needs this rather than a flag of its own: a
+    /// paste that arrives before the peer has connected, or after it has gone,
+    /// has to fall back to the stream that every version still carries.
+    var isConnected: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return connFd >= 0
+    }
+
     @discardableResult
     func send(_ event: InputEvent) -> Bool { enqueue(.input(event)) }
 
@@ -286,6 +296,71 @@ final class ControlChannel {
         if listenFd >= 0 { shutdown(listenFd, SHUT_RDWR); Darwin.close(listenFd); listenFd = -1 }
         lock.unlock()
     }
+
+    deinit { close() }
+}
+
+/// The clipboard's own connection: one TCP stream that carries clipboard
+/// payloads and nothing else.
+///
+/// It exists because input and clipboard shared a stream. An 8 MB screenshot is
+/// 11 MB of JSON on the wire, which is a second on a link of the kind this is
+/// meant to work over, and everything behind it waited: the pointer, and the
+/// requestKeyframe that is the video path's only refresh between intra
+/// pictures. That pause was measured at 1.35 s of pointer input and 1.33 s on
+/// the keyframe request, against 5 ms once the paste had a connection of its
+/// own.
+///
+/// A paste is bulk and ordered, so it wants its own connection rather than a
+/// bigger share of the control one: TCP already orders and delivers it, and
+/// nothing latency-critical is queued behind it there. The framing is the
+/// control stream's, unchanged - a four byte length and the same JSON body - so
+/// the payload shape, the size cap and the echo guard are identical on both
+/// paths and a paste that moves here is the same bytes it was. What it does not
+/// carry is every other kind: one it does not know is dropped, which is what
+/// every other addition here does rather than failing the connection.
+///
+/// Both ends use it both ways. The client listens and advertises the port; the
+/// host connects, and says in its state that it did; the client then sends its
+/// own copies there too. Either end that predates this offers or reports
+/// nothing, and the clipboard stays on the control stream for the whole session.
+final class ClipboardStream {
+    /// Called with each payload the other end sent, on the reading thread.
+    var onPayload: ((ClipboardPayload) -> Void)?
+    private let channel: ControlChannel
+
+    private init(_ channel: ControlChannel) {
+        self.channel = channel
+        channel.onMessage = { [weak self] message in
+            guard case .clipboard(let payload) = message else { return }
+            self?.onPayload?(payload)
+        }
+    }
+
+    /// Client side: binds the port its capabilities advertise.
+    static func listen(port: UInt16) throws -> ClipboardStream {
+        ClipboardStream(try ControlChannel.listen(port: port))
+    }
+
+    /// Host side: opens the port the client advertised.
+    static func connect(host: String, port: UInt16,
+                        timeout: TimeInterval = 4) throws -> ClipboardStream {
+        ClipboardStream(try ControlChannel(host: host, port: port, timeout: timeout))
+    }
+
+    /// Host side: blocks until the client goes away.
+    func acceptAndRead() throws { try channel.acceptAndRead() }
+
+    /// Client side: reads in the background.
+    func startReading() { channel.startReading() }
+
+    /// A peer is connected, so a paste has somewhere to go.
+    var isConnected: Bool { channel.isConnected }
+
+    @discardableResult
+    func send(_ payload: ClipboardPayload) -> Bool { channel.send(clipboard: payload) }
+
+    func close() { channel.close() }
 
     deinit { close() }
 }
