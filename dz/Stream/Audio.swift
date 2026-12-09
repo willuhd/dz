@@ -5,9 +5,23 @@
 //  Opus audio, the same codec Moonlight and Sunshine carry.
 //
 //  Ten to twenty millisecond frames at 48 kHz stereo, which is what a voice
-//  rate codec is good at and what every one of those tools settled on. The
-//  frames ride the control channel rather than UDP: they are small, they are
-//  useless if late, and the channel is already ordered and reliable.
+//  rate codec is good at and what every one of those tools settled on.
+//
+//  These frames used to ride the control channel rather than UDP, on the
+//  argument that they are small, that they are useless if late, and that the
+//  channel was already ordered and reliable. The argument was right about audio
+//  and wrong about the channel: the control stream also carries input and a
+//  clipboard that accepts twelve megabytes, so a paste put fifty frames a second
+//  - and the pointer - behind a screenshot. Both references carry audio on a UDP
+//  port of its own with parity across frames, and so does this file now, in the
+//  section at the bottom: its own port, its own framing, a block of frames with
+//  Reed-Solomon parity sized from the loss the link measured, and a playout
+//  buffer that puts arrivals back in order and counts the ones that never came.
+//
+//  What is here above that section is untouched: the codec, its settings, and
+//  the silence gate that stops a quiet system from spending fifty frames a
+//  second on nothing. Nothing below decides *what* to encode, only how an
+//  encoded frame reaches the other end.
 //
 //  libopus is not a codec whose hot paths could be rewritten here the way the
 //  rest of this app is written; it is a mature DSP library and the only sane
@@ -307,5 +321,543 @@ enum AudioInput {
             }
         }
         return out
+    }
+}
+
+// MARK: - the audio path
+
+/// The audio path's own datagram format.
+///
+/// Audio used to ride the control stream, which is ordered, reliable, and shared
+/// with the clipboard: one pasted screenshot is a twelve megabyte frame on that
+/// stream, and fifty audio frames a second queued behind it. This is the same
+/// Opus payload on a socket of its own, with sixteen bytes of header in front of
+/// it - a sequence number, the capture stamp, and the shard's place in its block.
+///
+/// A datagram holds one Opus frame. At these settings a frame is about 250
+/// bytes, so nothing is fragmented and nothing waits behind anything.
+enum AudioWire {
+    /// "dz", so a stray datagram on the port is dropped rather than parsed.
+    static let magic: UInt16 = 0x647A
+    static let version: UInt8 = 1
+    /// magic(2) version(1) flags(1) sequence(2) frames(1) shard(1) stamp(8).
+    static let headerSize = 16
+    /// Frames of audio in one Reed-Solomon block.
+    ///
+    /// The block is the price parity charges: all of a block's parity leaves as
+    /// the block closes, so the first frame of a block can be rebuilt no sooner
+    /// than its last. Four 20 ms frames is an 80 ms span. The references run
+    /// 5 ms frames through a 4 + 2 block - a 20 ms span - because they set the
+    /// frame size themselves; 20 ms frames are what this app's Opus settings
+    /// are, and those are not this change's to move. Four data shards is also
+    /// the reference block's data count, so one shard of parity is the same 25%
+    /// step.
+    static let blockFrames = 4
+    /// A datagram no larger than this never depends on IP fragmentation. An Opus
+    /// frame at even the profile's 512 kbit/s ceiling (1.3 kB) fits.
+    static let maxDatagram = 1_400
+}
+
+/// One datagram of the audio path: a fixed header, then one shard.
+///
+/// A shard is an Opus frame or a parity block. Parity sits at and above
+/// `dataCount` in `shardIndex`, the way the video path marks its own, so a
+/// receiver tells them apart without any extra negotiation.
+struct AudioPacket: Equatable {
+    struct Flags: OptionSet {
+        let rawValue: UInt8
+        static let parity = Flags(rawValue: 1 << 0)
+    }
+
+    var flags: Flags = []
+    /// Data: this frame's number. Parity: the number of the block's first frame.
+    var sequence: UInt16
+    /// Frames of audio in the block, so a receiver knows where parity starts.
+    var dataCount: UInt8
+    /// Data: 0 ..< dataCount. Parity: dataCount and up, one per parity shard.
+    var shardIndex: UInt8
+    /// The host's capture stamp for the block's first frame. Carried for the log
+    /// and for the probe; like the video path's, nothing subtracts it from a
+    /// local clock, because the two machines do not share one.
+    var timestampMicros: UInt64
+    /// Two bytes of length, then the shard.
+    var payload: Data
+
+    var isParity: Bool { flags.contains(.parity) }
+    /// The sequence of the first frame this datagram protects.
+    var blockBase: UInt16 { isParity ? sequence : sequence &- UInt16(truncatingIfNeeded: shardIndex) }
+
+    /// A shard with its own length in front of it.
+    ///
+    /// Reed-Solomon needs equal length blocks and Opus frames are variable rate,
+    /// so a rebuilt shard comes back padded to the longest one in its block. The
+    /// padding cannot simply be dropped: trailing zero bytes after a valid Opus
+    /// packet are not padding to the codec - it reads the packet's length from
+    /// the frames it declares - so a recovered frame has to say where it stops.
+    /// Two bytes in front of every shard does that, and it is one byte a frame
+    /// more than the four byte length prefix this path used to carry.
+    static func shard(_ frame: Data) -> Data {
+        var out = Data(capacity: 2 + frame.count)
+        let length = UInt16(clamping: frame.count)
+        out.append(UInt8(truncatingIfNeeded: length >> 8))
+        out.append(UInt8(truncatingIfNeeded: length))
+        out.append(frame)
+        return out
+    }
+
+    /// The frame inside a shard, without whatever Reed-Solomon padding followed.
+    static func frame(in shard: Data) -> Data? {
+        guard shard.count >= 2 else { return nil }
+        let head = [UInt8](shard.prefix(2))
+        let length = Int(UInt16(head[0]) << 8 | UInt16(head[1]))
+        guard length > 0, shard.count >= 2 + length else { return nil }
+        return Data(shard.dropFirst(2).prefix(length))
+    }
+
+    func encoded() -> Data {
+        var out = Data(capacity: AudioWire.headerSize + payload.count)
+        out.append(UInt8(truncatingIfNeeded: AudioWire.magic >> 8))
+        out.append(UInt8(truncatingIfNeeded: AudioWire.magic))
+        out.append(AudioWire.version)
+        out.append(flags.rawValue)
+        out.append(UInt8(truncatingIfNeeded: sequence >> 8))
+        out.append(UInt8(truncatingIfNeeded: sequence))
+        out.append(dataCount)
+        out.append(shardIndex)
+        for shift in [56, 48, 40, 32, 24, 16, 8, 0] {
+            out.append(UInt8(truncatingIfNeeded: timestampMicros >> UInt64(shift)))
+        }
+        out.append(payload)
+        return out
+    }
+
+    static func decode(_ datagram: Data) -> AudioPacket? {
+        guard datagram.count > AudioWire.headerSize, datagram.count <= AudioWire.maxDatagram else {
+            return nil
+        }
+        let bytes = [UInt8](datagram)
+        guard UInt16(bytes[0]) << 8 | UInt16(bytes[1]) == AudioWire.magic,
+              bytes[2] == AudioWire.version else { return nil }
+        let flags = Flags(rawValue: bytes[3])
+        let sequence = UInt16(bytes[4]) << 8 | UInt16(bytes[5])
+        let dataCount = bytes[6]
+        let shardIndex = bytes[7]
+        var stamp: UInt64 = 0
+        for index in 8..<16 { stamp = stamp << 8 | UInt64(bytes[index]) }
+        guard dataCount > 0 else { return nil }
+        // A data shard sits below the frame count; parity sits at or above it.
+        if flags.contains(.parity) {
+            guard shardIndex >= dataCount else { return nil }
+        } else {
+            guard shardIndex < dataCount else { return nil }
+        }
+        return AudioPacket(flags: flags, sequence: sequence, dataCount: dataCount,
+                           shardIndex: shardIndex, timestampMicros: stamp,
+                           payload: Data(bytes[AudioWire.headerSize...]))
+    }
+}
+
+/// Host side: packs frames into blocks and appends the parity shards.
+///
+/// The ratio is not a setting. It is the same congestion controller that sizes
+/// the video path's parity, fed by the same once-a-second report of what the
+/// link lost: audio and video cross the same link, so the loss the controller
+/// measured is the loss audio is about to see. The controller's answer is a
+/// fraction, and a block of four turns it into shards - one shard from any loss
+/// above zero, two at the 25% the fraction must exceed to ask for them. That is
+/// the granularity of a small block, not a different policy.
+final class AudioBlockEncoder {
+    private var shards: [Data] = []
+    private var baseSequence: UInt16 = 0
+    private var baseStamp: UInt64 = 0
+    private var sequence: UInt16 = 0
+    /// Frames that did not fit a datagram, and blocks whose parity did not.
+    /// Neither can happen at the profile's own ceiling; both are counted rather
+    /// than left to be discovered as a missing frame.
+    private(set) var overlong = 0
+
+    var isOpen: Bool { !shards.isEmpty }
+    /// When the last frame was added, so a block left open by a quiet stream can
+    /// be closed rather than held.
+    private(set) var lastFrameMicros: UInt64 = 0
+
+    func reset() {
+        shards.removeAll()
+        sequence = 0
+        lastFrameMicros = 0
+    }
+
+    /// Closes a half-filled block.
+    ///
+    /// A block of four assumes four frames arrive in a row, and over a UDP path
+    /// that is true right up until the host goes quiet: the silence gate stops
+    /// sending mid-block, and a block that waits for the next sound holds the
+    /// tail of a phrase for as long as the silence lasts. So the parity shards
+    /// of an interrupted block carry the number of frames it actually has,
+    /// which makes the block finished as far as a receiver is concerned - the
+    /// same field, read as "this is all there is" instead of "this is the
+    /// maximum".
+    func flush(timestampMicros: UInt64, parityOverhead: Double) -> [AudioPacket] {
+        guard !shards.isEmpty else { return [] }
+        let count = UInt8(shards.count)
+        var out: [AudioPacket] = []
+        // A block that was cut short still wants parity: it is as able to lose
+        // a datagram as any other.
+        let parity = FEC.parityCount(for: shards.count, overhead: parityOverhead)
+        if parity > 0 {
+            for (offset, block) in FEC.encode(data: shards, parity: parity).enumerated() {
+                guard AudioWire.headerSize + block.count <= AudioWire.maxDatagram else {
+                    overlong += 1
+                    continue
+                }
+                out.append(AudioPacket(flags: .parity, sequence: baseSequence,
+                                       dataCount: count,
+                                       shardIndex: count &+ UInt8(offset),
+                                       timestampMicros: baseStamp, payload: block))
+            }
+        }
+        shards.removeAll(keepingCapacity: true)
+        lastFrameMicros = timestampMicros
+        return out
+    }
+
+    /// The datagrams one frame produces: its own shard, and the block's parity
+    /// when this frame closes a block.
+    func push(_ frame: Data, timestampMicros: UInt64, parityOverhead: Double) -> [AudioPacket] {
+        let shard = AudioPacket.shard(frame)
+        guard AudioWire.headerSize + shard.count <= AudioWire.maxDatagram else {
+            overlong += 1
+            return []
+        }
+        if shards.isEmpty {
+            baseSequence = sequence
+            baseStamp = timestampMicros
+        }
+        var out = [AudioPacket(flags: [], sequence: sequence,
+                               dataCount: UInt8(AudioWire.blockFrames),
+                               shardIndex: UInt8(shards.count),
+                               timestampMicros: timestampMicros, payload: shard)]
+        shards.append(shard)
+        sequence &+= 1
+        lastFrameMicros = timestampMicros
+        guard shards.count == AudioWire.blockFrames else { return out }
+
+        let parity = FEC.parityCount(for: shards.count, overhead: parityOverhead)
+        if parity > 0 {
+            for (offset, block) in FEC.encode(data: shards, parity: parity).enumerated() {
+                guard AudioWire.headerSize + block.count <= AudioWire.maxDatagram else {
+                    overlong += 1
+                    continue
+                }
+                out.append(AudioPacket(flags: .parity, sequence: baseSequence,
+                                       dataCount: UInt8(shards.count),
+                                       shardIndex: UInt8(shards.count + offset),
+                                       timestampMicros: baseStamp, payload: block))
+            }
+        }
+        shards.removeAll(keepingCapacity: true)
+        return out
+    }
+}
+
+/// One-way audio sender: the host's own socket on the audio port.
+final class AudioSender {
+    private var fd: Int32 = -1
+    private var to = sockaddr_in()
+
+    init(host: String, port: UInt16) throws {
+        fd = socket(AF_INET, SOCK_DGRAM, 0)
+        guard fd >= 0 else { throw TransportError.socket(errno) }
+        var one: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+        // Fifty datagrams a second never fill this, but a paste on the control
+        // stream must not be able to make the audio socket block either.
+        var buffer: Int32 = 512 * 1024
+        setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &buffer, socklen_t(MemoryLayout<Int32>.size))
+        to.sin_family = sa_family_t(AF_INET)
+        to.sin_port = port.bigEndian
+        guard let resolved = NetworkAddress.ipv4(host) else {
+            Darwin.close(fd); fd = -1
+            throw TransportError.address(host)
+        }
+        guard inet_pton(AF_INET, resolved, &to.sin_addr) == 1 else {
+            Darwin.close(fd); fd = -1
+            throw TransportError.address(host)
+        }
+    }
+
+    func send(_ packet: AudioPacket) {
+        guard fd >= 0 else { return }
+        let datagram = packet.encoded()
+        datagram.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            var addr = to
+            withUnsafePointer(to: &addr) { pointer in
+                pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                    _ = sendto(fd, base, datagram.count, 0, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
+        }
+    }
+
+    func send(_ packets: [AudioPacket]) { for packet in packets { send(packet) } }
+
+    func close() {
+        if fd >= 0 { Darwin.close(fd); fd = -1 }
+    }
+
+    deinit { close() }
+}
+
+/// One-way audio receiver: the client's socket on the audio port.
+final class AudioReceiver {
+    private var fd: Int32 = -1
+    private var scratch = [UInt8](repeating: 0, count: AudioWire.maxDatagram)
+    private var appliedTimeout: TimeInterval = -1
+    /// Datagrams the link dropped are invisible here; datagrams the port
+    /// rejected are not, and a malformed one is counted rather than fatal.
+    private(set) var malformed = 0
+
+    init(port: UInt16) throws {
+        fd = socket(AF_INET, SOCK_DGRAM, 0)
+        guard fd >= 0 else { throw TransportError.socket(errno) }
+        var one: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, socklen_t(MemoryLayout<Int32>.size))
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+        var buffer: Int32 = 512 * 1024
+        setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &buffer, socklen_t(MemoryLayout<Int32>.size))
+        var addr = sockaddr_in()
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = port.bigEndian
+        addr.sin_addr.s_addr = INADDR_ANY
+        let ok = withUnsafePointer(to: &addr) { pointer in
+            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                Darwin.bind(fd, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard ok == 0 else {
+            let error = errno
+            Darwin.close(fd); fd = -1
+            throw TransportError.bind(error)
+        }
+    }
+
+    /// Blocks until a datagram arrives or the timeout expires.
+    func receive(timeout: TimeInterval) -> AudioPacket? {
+        guard fd >= 0 else { return nil }
+        if timeout != appliedTimeout {
+            var tv = timeval(tv_sec: Int(timeout),
+                             tv_usec: Int32((timeout - floor(timeout)) * 1_000_000))
+            setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+            appliedTimeout = timeout
+        }
+        let count = recv(fd, &scratch, scratch.count, 0)
+        guard count > 0 else { return nil }
+        let datagram = scratch.withUnsafeBufferPointer { Data(bytes: $0.baseAddress!, count: count) }
+        guard let packet = AudioPacket.decode(datagram) else {
+            malformed += 1
+            return nil
+        }
+        return packet
+    }
+
+    func close() {
+        if fd >= 0 { Darwin.close(fd); fd = -1 }
+    }
+
+    deinit { close() }
+}
+
+/// What the playout buffer has done, for the log and for the gate.
+struct AudioPlayoutStats: Equatable {
+    var received = 0
+    var delivered = 0
+    var recovered = 0
+    /// Frames the buffer had to give up on: it was waiting for one and the
+    /// stream moved past it without it. This is the number that says what the
+    /// path sounds like. A hole at the very end of a stream is not counted -
+    /// nothing followed it, so nothing knows it was a hole and not the end.
+    var underruns = 0
+    /// Frames that arrived after they had been given up on.
+    var late = 0
+    var duplicates = 0
+    var buffered = 0
+    var blocks = 0
+}
+
+/// Receiver side: turns datagrams back into an ordered stream of Opus frames.
+///
+/// A datagram path reorders and loses where the control stream did not, so
+/// frames are held until their block closes - parity for a block leaves as the
+/// block closes, which makes that the last moment a missing frame can still be
+/// rebuilt - and then released in sequence order. A frame still missing after
+/// that is counted as an underrun and stepped over, so one lost frame costs one
+/// frame of sound rather than stalling the stream.
+///
+/// This is buffer certification, not a presentation policy: it holds frames
+/// until they can be played in order, counts what never came, and hands frames
+/// on immediately. When a frame should be *presented* is a separate decision and
+/// is not taken here.
+final class AudioPlayout {
+    private struct Block {
+        var data: [UInt8: Data] = [:]
+        var parity: [UInt8: Data] = [:]
+        var dataCount: UInt8
+        var first: UInt64
+    }
+
+    private let lock = NSLock()
+    private let maxAgeNanos: UInt64
+    /// Blocks held before the oldest is given up on. Eight is 640 ms of audio in
+    /// flight, far past any reordering a link produces.
+    private let maxBlocks = 8
+
+    private var blocks: [Int64: Block] = [:]
+    private var ready: [Int64: Data] = [:]
+    private var nextSequence: Int64 = 0
+    private var started = false
+    /// Sixteen bits wrap every twenty-two minutes at fifty frames a second, so
+    /// the wire's sequence is unwrapped on arrival and everything after that
+    /// compares one monotonic count.
+    private var highest: Int64 = -1
+
+    private var stat = AudioPlayoutStats()
+
+    init(maxAgeSeconds: Double = 1.0) {
+        maxAgeNanos = UInt64(max(0.05, maxAgeSeconds) * 1_000_000_000)
+    }
+
+    var stats: AudioPlayoutStats {
+        lock.lock(); defer { lock.unlock() }
+        var out = stat
+        out.buffered = ready.count
+        out.blocks = blocks.count
+        return out
+    }
+
+    /// Returns the frames that can now be played, in order.
+    func ingest(_ packet: AudioPacket,
+                now: UInt64 = DispatchTime.now().uptimeNanoseconds) -> [Data] {
+        lock.lock(); defer { lock.unlock() }
+        stat.received += 1
+        let own = unwrap(packet.isParity ? packet.blockBase : packet.sequence)
+        let base = packet.isParity ? own : own - Int64(packet.shardIndex)
+        // Joining a stream already running: the first frame seen is where this
+        // side starts, rather than waiting for a block boundary that has gone.
+        if !started, !packet.isParity {
+            started = true
+            nextSequence = own
+        }
+        var block = blocks[base] ?? Block(dataCount: packet.dataCount, first: now)
+        if packet.isParity {
+            if block.parity[packet.shardIndex] != nil { stat.duplicates += 1 }
+            block.parity[packet.shardIndex] = packet.payload
+            // Parity is what closes a block, so it is also what says how many
+            // frames the block really had: a block the sender cut short carries
+            // the smaller number here, and that is the count that matters.
+            block.dataCount = max(UInt8(block.data.count), packet.dataCount)
+        } else if block.data[packet.shardIndex] != nil {
+            stat.duplicates += 1
+            return advance()
+        } else {
+            block.data[packet.shardIndex] = packet.payload
+            block.dataCount = max(block.dataCount, packet.dataCount)
+        }
+        blocks[base] = block
+
+        // A block that can be completed is completed now. So is every block
+        // older than it: their parity left before this block's first frame did,
+        // so nothing more is coming for them.
+        if complete(base, block) {
+            close(base)
+            // Materialised first: closing mutates the dictionary it came from.
+            for older in blocks.keys.filter({ $0 < base }) { close(older) }
+        } else if blocks.count > maxBlocks {
+            if let oldest = blocks.keys.min() { close(oldest) }
+        }
+        return advance()
+    }
+
+    /// Gives up on blocks that have waited longer than the buffer allows, and on
+    /// the frame being waited for behind them.
+    func expire(now: UInt64 = DispatchTime.now().uptimeNanoseconds) -> [Data] {
+        lock.lock(); defer { lock.unlock() }
+        let stale = blocks.filter { now &- $0.value.first > maxAgeNanos }.keys.sorted()
+        for base in stale { close(base) }
+        return advance()
+    }
+
+    private func complete(_ base: Int64, _ block: Block) -> Bool {
+        let missing = (0..<Int(block.dataCount)).filter { block.data[UInt8($0)] == nil }
+        if missing.isEmpty { return true }
+        return missing.count <= block.parity.count
+    }
+
+    /// Rebuilds what it can, hands the block's frames to the ordered queue, and
+    /// forgets the block.
+    private func close(_ base: Int64) {
+        guard let block = blocks.removeValue(forKey: base) else { return }
+        var shards: [UInt8: Data] = block.data
+        let missing = (0..<block.dataCount).filter { shards[$0] == nil }
+        if !missing.isEmpty, !block.parity.isEmpty {
+            var known: [Int: Data] = [:]
+            for (index, shard) in block.data { known[Int(index)] = shard }
+            var parity: [Int: Data] = [:]
+            for (index, shard) in block.parity { parity[Int(index) - Int(block.dataCount)] = shard }
+            if missing.count <= parity.count,
+               let rebuilt = try? FEC.decode(received: known, dataCount: Int(block.dataCount),
+                                             parity: parity) {
+                for index in missing { shards[index] = rebuilt[Int(index)] }
+                stat.recovered += missing.count
+            }
+        }
+        for index in 0..<block.dataCount {
+            let sequence = base + Int64(index)
+            guard let shard = shards[index], let frame = AudioPacket.frame(in: shard) else { continue }
+            if started, sequence < nextSequence {
+                stat.late += 1
+                continue
+            }
+            if ready[sequence] == nil { ready[sequence] = frame }
+        }
+    }
+
+    /// Releases everything that is now in order.
+    private func advance() -> [Data] {
+        var out: [Data] = []
+        guard started else { return out }
+        while true {
+            if let frame = ready.removeValue(forKey: nextSequence) {
+                stat.delivered += 1
+                out.append(frame)
+                nextSequence += 1
+                continue
+            }
+            // Nothing is in order. If a block still pending could deliver the
+            // frame being waited for, wait for it; if nothing can, it is lost.
+            guard !ready.isEmpty, !pending(nextSequence) else { break }
+            stat.underruns += 1
+            nextSequence += 1
+        }
+        return out
+    }
+
+    /// Whether any block still in hand holds, or can rebuild, this sequence.
+    private func pending(_ sequence: Int64) -> Bool {
+        for (base, block) in blocks {
+            if sequence >= base, sequence < base + Int64(block.dataCount) { return true }
+        }
+        return false
+    }
+
+    private func unwrap(_ sequence: UInt16) -> Int64 {
+        guard highest >= 0 else {
+            highest = Int64(sequence)
+            return highest
+        }
+        let delta = Int64(Int16(truncatingIfNeeded: sequence &- UInt16(truncatingIfNeeded: highest)))
+        let value = highest + delta
+        if value > highest { highest = value }
+        return value
     }
 }

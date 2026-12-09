@@ -23,6 +23,10 @@ import AppKit
 final class HostSession {
     private let videoPort: UInt16
     private let controlPort: UInt16
+    /// The audio path's own port. Video and control keep theirs; audio used to
+    /// share the control stream, which is the one thing this file no longer
+    /// does for it.
+    private let audioPort: UInt16
     /// Read fresh on every use, so a display plugged in while sharing appears
     /// in the picker without the session being restarted.
     private var displays: [HostDisplay] { HostSession.availableDisplays() }
@@ -39,6 +43,21 @@ final class HostSession {
     private let injector: InputInjector
     private var sender: VideoSender?
     private let senderLock = NSLock()
+    /// The audio socket, opened the first time audio goes out after the client
+    /// advertised one. Nil keeps audio on the control stream, which is where a
+    /// client that predates the audio path expects to find it.
+    private var audioSender: AudioSender?
+    /// The port that socket went to, so renegotiating the same answer keeps it.
+    private var audioSenderPort: UInt16 = 0
+    /// The client's audio port, zero until it advertises one. Behind stateLock
+    /// because the control thread writes it and the audio thread reads it.
+    private var clientAudioPort: UInt16 = 0
+    /// Where the control connection said the peer is, so the audio socket can be
+    /// opened when the client's capabilities arrive rather than at connect time.
+    private var peerAddress: String?
+    /// Blocks frames and adds parity. Only ever touched on audioQueue, which is
+    /// where every frame is packed, so it needs no lock of its own.
+    private var audioBlock = AudioBlockEncoder()
     private var control: ControlChannel?
     private var audioPipe: AudioPipe?
     private var audioSource: AudioSource?
@@ -131,6 +150,7 @@ final class HostSession {
         self.appliedBitrate = clean.bitrate
         self.videoPort = 47900
         self.controlPort = 47901
+        self.audioPort = 47902
         self.converter = try I420Converter()
         self.injector = InputInjector()
     }
@@ -161,6 +181,7 @@ final class HostSession {
                                      error: configurationError)
         state.binaryInput = true
         state.rtt = true
+        state.audioUDP = clientAudioPort != 0
         return state
     }
 
@@ -192,7 +213,11 @@ final class HostSession {
             case .display(let id):
                 self.switchDisplay(to: CGDirectDisplayID(id))
             case .capabilities(let caps):
-                self.stateLock.lock(); self.clientBinaryAudio = caps.binaryAudio; self.stateLock.unlock()
+                self.stateLock.lock()
+                self.clientBinaryAudio = caps.binaryAudio
+                self.clientAudioPort = caps.audioPort ?? 0
+                self.stateLock.unlock()
+                self.openAudioSocket()
             case .ping(let probe):
                 // Echoed untouched, so the client can subtract its own stamp
                 // from its own clock. Nothing is measured here: a host that
@@ -211,7 +236,10 @@ final class HostSession {
             guard let self else { return }
             do {
                 let created = try VideoSender(host: peer, port: self.videoPort)
-                self.senderLock.lock(); self.sender = created; self.senderLock.unlock()
+                self.senderLock.lock()
+                self.sender = created
+                self.peerAddress = peer
+                self.senderLock.unlock()
                 _ = self.control?.send(hostState: self.state)
                 NSLog("dz: client connected from %@", peer)
             } catch {
@@ -228,7 +256,13 @@ final class HostSession {
                     usleep(200_000)
                     continue
                 }
-                self.senderLock.lock(); self.sender = nil; self.senderLock.unlock()
+                self.senderLock.lock()
+                self.sender = nil
+                self.audioSender?.close()
+                self.audioSender = nil
+                self.audioSenderPort = 0
+                self.peerAddress = nil
+                self.senderLock.unlock()
                 // Nothing to send to, so stop capturing and encoding. Left
                 // running, a host with no client kept reading the screen,
                 // converting it and encoding audio for nobody.
@@ -289,8 +323,12 @@ final class HostSession {
             encoder = nil
         }
         audioPipe = nil
+        audioBlock.reset()
         stateLock.lock()
         configured = false
+        // Nobody is connected, so nobody has advertised an audio socket: the
+        // next client negotiates its own.
+        clientAudioPort = 0
         stateLock.unlock()
     }
 
@@ -346,15 +384,79 @@ final class HostSession {
     }
 
     /// Sends one Opus frame the way the client said it can read it.
+    ///
+    /// On the audio socket when the client advertised one: its own port, its own
+    /// framing, and parity sized from the same measured loss the video path's
+    /// parity comes from. On the control stream otherwise, which is what every
+    /// version from before the audio path understands - the frames there are
+    /// still useful, they just queue behind a clipboard pasted on the host.
     private func sendAudio(_ packet: Data) {
         stateLock.lock()
         let binary = clientBinaryAudio
+        // The link's measured loss, which is the same link and the same
+        // controller that sizes a video frame's parity.
+        let overhead = congestion.overhead(keyframe: false)
         stateLock.unlock()
+        if let sender = currentAudioSender() {
+            let stamp = DispatchTime.now().uptimeNanoseconds / 1000
+            sender.send(audioBlock.push(packet, timestampMicros: stamp,
+                                        parityOverhead: overhead))
+            return
+        }
         if binary {
             _ = control?.sendPacked(audio: packet)
         } else {
             _ = control?.send(audio: packet)
         }
+    }
+
+    /// Closes a block that a quiet stream left open.
+    ///
+    /// Called on every capture callback that produced no audio. The comparison
+    /// is against the block's own last frame rather than against a timer: half
+    /// the callbacks carry less than a frame, and only a real gap in what the
+    /// gate produced crosses this.
+    private func closeIdleAudioBlock() {
+        let now = DispatchTime.now().uptimeNanoseconds / 1000
+        guard audioBlock.isOpen, audioBlock.lastFrameMicros != 0,
+              now &- audioBlock.lastFrameMicros > 60_000 else { return }
+        stateLock.lock()
+        let overhead = congestion.overhead(keyframe: false)
+        stateLock.unlock()
+        let parity = audioBlock.flush(timestampMicros: now, parityOverhead: overhead)
+        guard !parity.isEmpty, let sender = currentAudioSender() else { return }
+        sender.send(parity)
+    }
+
+    /// Opens the audio socket the client asked for, once.
+    ///
+    /// A client that offers no port, or an address this host cannot resolve,
+    /// leaves audio on the control stream for the rest of the session rather
+    /// than being retried fifty times a second.
+    private func openAudioSocket() {
+        stateLock.lock()
+        let port = clientAudioPort
+        stateLock.unlock()
+        senderLock.lock()
+        defer { senderLock.unlock() }
+        if port == audioSenderPort { return }
+        audioSender?.close()
+        audioSender = nil
+        audioSenderPort = 0
+        guard port != 0 else { return }
+        guard let peer = peerAddress, let created = try? AudioSender(host: peer, port: port) else {
+            NSLog("dz: no audio socket to %@:%d; audio stays on the control stream",
+                  peerAddress ?? "?", Int(port))
+            return
+        }
+        audioSender = created
+        audioSenderPort = port
+        NSLog("dz: audio to %@:%d, off the control stream", peer, Int(port))
+    }
+
+    private func currentAudioSender() -> AudioSender? {
+        senderLock.lock(); defer { senderLock.unlock() }
+        return audioSender
     }
 
     /// Switches which display is shared, rebuilding capture for it.
@@ -454,13 +556,24 @@ final class HostSession {
         audioPipe = accepted.audioKbps > 0 ? try? AudioPipe(bitrate: accepted.audioKbps * 1000) : nil
         if accepted.audioKbps > 0 {
             let nextAudio = AudioSource(displayID: display)
-            // Audio rides the control channel: small frames, useless late, and
-            // the channel is already ordered.
+            // Audio leaves on its own socket when the client offered one, and on
+            // the control stream when it did not. This closure only decides what
+            // to encode and when; where it goes is sendAudio's.
             nextAudio.onAudio = { [weak self] buffer in
                 guard let self, let pipe = self.audioPipe, self.currentSender() != nil else { return }
                 guard let samples = AudioInput.samples(from: buffer), !samples.isEmpty else { return }
                 self.audioQueue.async {
-                    for packet in pipe.push(samples) {
+                    let packets = pipe.push(samples)
+                    guard !packets.isEmpty else {
+                        // The silence gate is holding the stream back. Null
+                        // frames leave a block half filled, and that block has to
+                        // be closed here or the tail of the phrase waits for the
+                        // next sound: the capture callback keeps running through
+                        // the quiet, so this is where the boundary is visible.
+                        self.closeIdleAudioBlock()
+                        return
+                    }
+                    for packet in packets {
                         self.sendAudio(packet)
                     }
                 }
@@ -673,6 +786,11 @@ final class HostSession {
             if let encoder { for packet in (try? encoder.finish()) ?? [] { _ = packet } }
             encoder = nil
         }
+        senderLock.lock()
+        audioSender?.close()
+        audioSender = nil
+        audioSenderPort = 0
+        senderLock.unlock()
         control?.close()
     }
 }
@@ -715,6 +833,9 @@ final class ClientSession {
     private var effectiveSettings: StreamSettings?
     private let decoder: AV1Decoder
     private let receiver: VideoReceiver
+    /// The port this client's audio socket bound, so the host can be told where
+    /// to send. Unused when the bind failed.
+    private let audioPort: UInt16
     private var assembler: FrameAssembler
     private let control: ControlChannel
     private let receiveQueue = DispatchQueue(label: "dz.receive", qos: .userInteractive)
@@ -723,6 +844,14 @@ final class ClientSession {
     private let coalescer = InputCoalescer()
     private let audioDecoder = try? OpusDecoder()
     private let audioPlayer = AudioPlayer()
+    /// The audio path: its own socket, and the buffer that puts datagrams back
+    /// in order. Nil when the port could not be bound, which simply means this
+    /// client keeps its audio on the control stream.
+    private let audioReceiver: AudioReceiver?
+    private let audioPlayout: AudioPlayout
+    /// Decoding is serialised here whichever path a frame arrived on, so the
+    /// codec is only ever touched from one thread.
+    private let audioQueue = DispatchQueue(label: "dz.audio.decode", qos: .userInteractive)
     private let loopFinished = DispatchSemaphore(value: 0)
     private var loopRunning = false
     private var lastKeyframeRequest = Date.distantPast
@@ -798,18 +927,27 @@ final class ClientSession {
     convenience init(settings: StreamSettings,
                      host: String,
                      videoPort: UInt16 = 47900,
-                     controlPort: UInt16 = 47901) throws {
+                     controlPort: UInt16 = 47901,
+                     audioPort: UInt16 = 47902) throws {
         let channel = try ControlChannel(host: host, port: controlPort)
-        try self.init(settings: settings, channel: channel, videoPort: videoPort)
+        try self.init(settings: settings, channel: channel, videoPort: videoPort,
+                      audioPort: audioPort)
     }
 
     /// Must be constructed on the main thread: the view is AppKit.
     init(settings: StreamSettings,
          channel: ControlChannel,
-         videoPort: UInt16 = 47900) throws {
+         videoPort: UInt16 = 47900,
+         audioPort: UInt16 = 47902) throws {
         self.requestedSettings = try settings.validated()
         self.decoder = try AV1Decoder()
         self.receiver = try VideoReceiver(port: videoPort)
+        // A port that will not bind is not a reason to lose the session: the
+        // client just never advertises it and audio keeps arriving on the
+        // control stream, which is where it was before this path existed.
+        self.audioPort = audioPort
+        self.audioReceiver = try? AudioReceiver(port: audioPort)
+        self.audioPlayout = AudioPlayout(maxAgeSeconds: Self.age(for: self.requestedSettings))
         self.assembler = FrameAssembler(maxAgeSeconds: Self.age(for: self.requestedSettings))
         self.control = channel
         self.view = StreamView(frame: NSRect(x: 0, y: 0, width: self.requestedSettings.width,
@@ -830,9 +968,10 @@ final class ClientSession {
             case .clipboard(let payload):
                 self.clipboard.apply(payload)
             case .audio(let packet):
-                if let samples = try? self.audioDecoder?.decode(packet) {
-                    self.audioPlayer.play(samples)
-                }
+                // The control stream still carries audio when the peer is older
+                // than this path, or when its socket would not bind. Those
+                // frames are already in order and have no parity to rebuild.
+                self.playAudioFrame(packet)
             case .pong(let probe):
                 self.acceptRoundTrip(probe)
             case .input, .configure, .requestKeyframe, .link, .display, .capabilities, .ping:
@@ -932,6 +1071,38 @@ final class ClientSession {
         linkReportTimer = timer
     }
 
+    /// Decodes one Opus frame and plays it.
+    private func playAudioFrame(_ packet: Data) {
+        audioQueue.async { [weak self] in
+            guard let self, let decoder = self.audioDecoder,
+                  let samples = try? decoder.decode(packet) else { return }
+            self.audioPlayer.play(samples)
+        }
+    }
+
+    /// Reads the audio socket until the session stops.
+    ///
+    /// The timeout is what lets this notice a stopped session without a second
+    /// thread to wake it, and it is also the only thing that runs the buffer's
+    /// expiry: a block the stream never finished has to be given up on, or the
+    /// frames behind it wait for ever.
+    private func audioReceiveLoop() {
+        guard let audioReceiver else { return }
+        while true {
+            stateLock.lock(); let alive = running; stateLock.unlock()
+            guard alive else { break }
+            if let packet = audioReceiver.receive(timeout: 0.1) {
+                for frame in audioPlayout.ingest(packet) { playAudioFrame(frame) }
+            } else {
+                for frame in audioPlayout.expire() { playAudioFrame(frame) }
+            }
+        }
+    }
+
+    /// What the audio path has done, for the log and for the gate: frames
+    /// delivered, frames parity rebuilt, and frames the buffer gave up on.
+    var audioPath: AudioPlayoutStats { audioPlayout.stats }
+
     /// Sends one event, packed once the host has said it reads the format.
     private func sendInput(_ event: InputEvent) {
         stateLock.lock()
@@ -998,10 +1169,18 @@ final class ClientSession {
     func start() {
         view.setStatus("Connecting...")
         stateLock.lock(); running = true; loopRunning = true; stateLock.unlock()
-        // What this client can read, before anything is asked of the host.
-        _ = control.send(capabilities: ClientCapabilities())
+        // What this client can read, before anything is asked of the host. The
+        // audio socket is offered only when it actually bound, so a host that
+        // takes up the offer is sending to something that is listening.
+        _ = control.send(capabilities: ClientCapabilities(
+            audioPort: audioReceiver == nil ? nil : audioPort))
         _ = control.send(configure: requestedSettings)
         startRoundTripProbe()
+        if audioReceiver != nil {
+            DispatchQueue(label: "dz.audio.receive", qos: .userInteractive).async { [weak self] in
+                self?.audioReceiveLoop()
+            }
+        }
         DispatchQueue.main.asyncAfter(deadline: .now() + 6) { [weak self] in
             guard let self else { return }
             self.stateLock.lock(); let shown = self.framesShown; let alive = self.running
@@ -1240,9 +1419,10 @@ final class ClientSession {
         stateLock.unlock()
         control.close()
         if wasRunning { _ = loopFinished.wait(timeout: .now() + 2) }
-        // The receive socket holds the video port. Without this a second
-        // session in the same launch cannot bind it.
+        // The receive sockets hold their ports. Without this a second session in
+        // the same launch cannot bind them.
         receiver.close()
+        audioReceiver?.close()
         // The player was only ever started, never stopped, so the audio device
         // stayed open after every session.
         audioPlayer.stop()

@@ -65,6 +65,11 @@ struct HostSessionState: Codable, Equatable {
     /// that sees nil never asks - which is what keeps a new client on an old
     /// host from spending a message per second on nothing.
     var rtt: Bool? = nil
+    /// Whether the host is sending audio on the client's own audio socket
+    /// instead of down the control stream. Optional for the same reason: a host
+    /// that predates the audio path has no such field, and the client keeps
+    /// reading audio off the control stream, which every version understands.
+    var audioUDP: Bool? = nil
 }
 
 /// One round trip on the control channel, timed against one clock.
@@ -179,6 +184,16 @@ struct ClientCapabilities: Codable, Equatable {
     /// The client reads an audio frame as a length-prefixed binary message
     /// rather than base64 inside JSON.
     var binaryAudio: Bool = true
+    /// The client's own audio socket, when it has one, so the host can send
+    /// audio there instead of down the control stream.
+    ///
+    /// Optional, and absent is how this degrades: a client from before the audio
+    /// path says nothing, so the host keeps its audio on the control stream; a
+    /// host from before it does not read the key at all, so a new client ends up
+    /// in exactly the same place - audio off the control stream, which every
+    /// version understands. Nothing is assumed from the mere fact that both ends
+    /// are this app.
+    var audioPort: UInt16? = nil
 }
 
 enum ControlMessage: Codable {

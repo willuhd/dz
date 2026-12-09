@@ -36,6 +36,7 @@ enum SelfTest {
         if !clipboardTest() { failures += 1 }
         if !orderingTest() { failures += 1 }
         if !audioTest() { failures += 1 }
+        if !audioPathTest() { failures += 1 }
         if !inputCodecTest() { failures += 1 }
         if !keyframeTest() { failures += 1 }
         if !renderTest() { failures += 1 }
@@ -701,7 +702,7 @@ enum SelfTest {
 
             let channel = try ControlChannel(host: "127.0.0.1", port: port)
             let session = try ClientSession(settings: advertised, channel: channel,
-                                            videoPort: port + 100)
+                                            videoPort: port + 100, audioPort: port + 110)
             session.start()
             // Two and a half seconds at two a second: the first ping is a quarter
             // of a second in, and a client that has not measured anything keeps
@@ -1400,6 +1401,298 @@ enum SelfTest {
             say("  FAIL: audio: " + String(describing: error))
             return false
         }
+    }
+
+
+    // MARK: - the audio path
+
+    /// The audio path end to end on real sockets: Opus frames from the real
+    /// encoder at the session's own settings, packed into Reed-Solomon blocks,
+    /// sent as datagrams on the audio port, read back with one shard of every
+    /// block missing, rebuilt from the parity, put back in order, decoded.
+    ///
+    /// Then the three things it has to do besides work: close a block the silence
+    /// gate left half full so the tail of a phrase is not held, lose frames and
+    /// keep moving when a block has more erasures than parity, and leave audio on
+    /// the control stream for either kind of older peer - one that offers no
+    /// port, and one that does not know the field exists.
+    private static func audioPathTest() -> Bool {
+        var ok = true
+        let channels = Int(AudioSettings.channels)
+        let frameSamples = Int(AudioSettings.frameSamples)
+        let blockFrames = AudioWire.blockFrames
+
+        /// Frames of a tone, encoded the way a session encodes them.
+        func tone(_ count: Int) -> [Data] {
+            guard let encoder = try? OpusEncoder() else { return [] }
+            var frames: [Data] = []
+            for step in 0..<count {
+                var pcm = [Int16](repeating: 0, count: frameSamples * channels)
+                for i in 0..<frameSamples {
+                    let phase = Double(i + step * frameSamples) / 48_000.0 * 440.0 * 2 * .pi
+                    let value = Int16(sin(phase) * 12_000)
+                    for channel in 0..<channels { pcm[i * channels + channel] = value }
+                }
+                guard let frame = try? pcm.withUnsafeBufferPointer({
+                    try encoder.encode($0.baseAddress!)
+                }) else { return [] }
+                frames.append(frame)
+            }
+            return frames
+        }
+
+        // 1. Encode, drop one shard of every block, send, receive, recover, decode.
+        do {
+            let port: UInt16 = 47_185
+            let frames = tone(12)
+            guard frames.count == 12 else {
+                say("  FAIL: audio path: the encoder produced " + String(frames.count) + " frames")
+                return false
+            }
+            let receiver = try AudioReceiver(port: port)
+            let sender = try AudioSender(host: "127.0.0.1", port: port)
+            let packer = AudioBlockEncoder()
+            var dropped = 0
+            var datagrams = 0
+            var blocksSeen = 0
+            var mismatchedBase = 0
+            var baseOfBlock: UInt16?
+            for (index, frame) in frames.enumerated() {
+                for packet in packer.push(frame, timestampMicros: UInt64(index) * 20_000,
+                                          parityOverhead: 0.1) {
+                    datagrams += 1
+                    if packet.isParity {
+                        // The parity shard names the block's first frame, which is
+                        // the only way a receiver knows what it protects.
+                        if let base = baseOfBlock, packet.blockBase != base { mismatchedBase += 1 }
+                        blocksSeen += 1
+                        baseOfBlock = nil
+                    } else if packet.shardIndex == 0 {
+                        baseOfBlock = packet.sequence
+                    }
+                    // The last data shard of every block is lost on the way.
+                    if !packet.isParity, packet.shardIndex == UInt8(blockFrames - 1) {
+                        dropped += 1
+                        continue
+                    }
+                    sender.send(packet)
+                }
+            }
+            let playout = AudioPlayout(maxAgeSeconds: 0.5)
+            var delivered: [Data] = []
+            let deadline = Date().addingTimeInterval(4)
+            while delivered.count < frames.count, Date() < deadline {
+                if let packet = receiver.receive(timeout: 0.2) {
+                    delivered.append(contentsOf: playout.ingest(packet))
+                } else {
+                    delivered.append(contentsOf: playout.expire())
+                }
+            }
+            let stats = playout.stats
+            var decoded = 0
+            var samples = 0
+            if let decoder = try? OpusDecoder() {
+                for frame in delivered where (try? decoder.decode(frame)) != nil {
+                    decoded += 1
+                    samples += frameSamples
+                }
+            }
+            sender.close()
+            receiver.close()
+            say("  audio path: " + String(datagrams) + " datagrams over UDP, " + String(dropped)
+                + " shards lost, delivered " + String(delivered.count) + " of 12, recovered "
+                + String(stats.recovered) + ", underruns " + String(stats.underruns)
+                + ", decoded " + String(decoded) + " to " + String(samples) + " samples")
+            if delivered.count != frames.count {
+                say("  FAIL: audio path: " + String(delivered.count) + " frames out of 12 arrived")
+                ok = false
+            }
+            if stats.recovered != dropped || dropped != blocksSeen {
+                say("  FAIL: audio path: recovered " + String(stats.recovered) + " of "
+                    + String(dropped) + " lost shards")
+                ok = false
+            }
+            if stats.underruns != 0 || stats.late != 0 || stats.duplicates != 0 {
+                say("  FAIL: audio path: the buffer reported an underrun on a clean block")
+                ok = false
+            }
+            if mismatchedBase != 0 {
+                say("  FAIL: audio path: a parity shard named the wrong block")
+                ok = false
+            }
+            if decoded != frames.count || samples != frames.count * frameSamples {
+                say("  FAIL: audio path: " + String(decoded) + " frames decoded to "
+                    + String(samples) + " samples")
+                ok = false
+            }
+        } catch {
+            say("  FAIL: audio path: " + String(describing: error))
+            ok = false
+        }
+
+        // 2. A block the sender had to cut short, which is what the silence gate
+        //    always leaves behind: two frames go out, the stream goes quiet, and
+        //    the block is closed with its parity instead of waiting for a fifth
+        //    second of silence to fill it. The two frames must arrive, and the
+        //    two that were never sent must not be counted as loss.
+        do {
+            let port: UInt16 = 47_182
+            let frames = tone(2)
+            guard frames.count == 2 else {
+                say("  FAIL: audio path: the encoder produced " + String(frames.count) + " frames")
+                return false
+            }
+            let receiver = try AudioReceiver(port: port)
+            let sender = try AudioSender(host: "127.0.0.1", port: port)
+            let packer = AudioBlockEncoder()
+            for (index, frame) in frames.enumerated() {
+                for packet in packer.push(frame, timestampMicros: UInt64(index) * 20_000,
+                                          parityOverhead: 0.1) {
+                    sender.send(packet)
+                }
+            }
+            let flushed = packer.flush(timestampMicros: 1_000_000, parityOverhead: 0.1)
+            let closedAt = Date()
+            for packet in flushed { sender.send(packet) }
+            let playout = AudioPlayout(maxAgeSeconds: 0.5)
+            var delivered: [Data] = []
+            let deadline = Date().addingTimeInterval(2)
+            while delivered.count < 2, Date() < deadline {
+                if let packet = receiver.receive(timeout: 0.2) {
+                    delivered.append(contentsOf: playout.ingest(packet))
+                } else {
+                    delivered.append(contentsOf: playout.expire())
+                }
+            }
+            let stats = playout.stats
+            let latency = Date().timeIntervalSince(closedAt)
+            sender.close()
+            receiver.close()
+            say("  audio path, short block: " + String(delivered.count) + " frames delivered from "
+                + String(flushed.count) + " parity shards " + String(format: "%.0f", latency * 1000)
+                + " ms after the block closed, underruns " + String(stats.underruns))
+            if delivered.count != 2 || stats.underruns != 0 {
+                say("  FAIL: audio path: a block closed early did not come back whole")
+                ok = false
+            }
+            // The point of closing it is that it comes back now: three frames
+            // that were never sent would otherwise hold these two until the
+            // buffer aged the block out, which is a quarter of a second late.
+            if latency > 0.3 {
+                say("  FAIL: audio path: a block closed early waited for the buffer to expire")
+                ok = false
+            }
+        } catch {
+            say("  FAIL: audio path, short block: " + String(describing: error))
+            ok = false
+        }
+
+        // 3. More erasures than parity: two frames of a block are lost and cannot
+        //    be rebuilt. They are counted and stepped over, and the next block
+        //    plays - a datagram path loses things the control stream would not.
+        do {
+            let port: UInt16 = 47_184
+            let frames = tone(8)
+            guard frames.count == 8 else {
+                say("  FAIL: audio path: the encoder produced " + String(frames.count) + " frames")
+                return false
+            }
+            let receiver = try AudioReceiver(port: port)
+            let sender = try AudioSender(host: "127.0.0.1", port: port)
+            let packer = AudioBlockEncoder()
+            for (index, frame) in frames.enumerated() {
+                for packet in packer.push(frame, timestampMicros: 0, parityOverhead: 0.1) {
+                    // The first block reaches the receiver with two shards gone,
+                    // which is one more than its single parity shard can rebuild.
+                    if index / blockFrames == 0, !packet.isParity, packet.shardIndex >= 2 { continue }
+                    sender.send(packet)
+                }
+            }
+            let playout = AudioPlayout(maxAgeSeconds: 0.5)
+            var delivered: [Data] = []
+            let deadline = Date().addingTimeInterval(4)
+            while delivered.count < 6, Date() < deadline {
+                if let packet = receiver.receive(timeout: 0.2) {
+                    delivered.append(contentsOf: playout.ingest(packet))
+                } else {
+                    delivered.append(contentsOf: playout.expire())
+                }
+            }
+            let stats = playout.stats
+            sender.close()
+            receiver.close()
+            say("  audio path, two erasures: delivered " + String(delivered.count)
+                + " frames, underruns " + String(stats.underruns) + ", recovered "
+                + String(stats.recovered))
+            if delivered.count != 6 {
+                say("  FAIL: audio path: an unrecoverable block did not fall through to the next")
+                ok = false
+            }
+            if stats.underruns != 2 {
+                say("  FAIL: audio path: the two lost frames were not counted as underruns")
+                ok = false
+            }
+        } catch {
+            say("  FAIL: audio path, two erasures: " + String(describing: error))
+            ok = false
+        }
+
+        // 4. The negotiation, and what an older peer reads.
+        do {
+            let port: UInt16 = 47_183
+            let host = try ControlChannel.listen(port: port)
+            let offered = DispatchSemaphore(value: 0)
+            var seenPort = -1
+            host.onMessage = { message in
+                if case .capabilities(let caps) = message {
+                    seenPort = Int(caps.audioPort ?? 0)
+                    offered.signal()
+                }
+            }
+            DispatchQueue.global().async { _ = try? host.acceptAndRead() }
+            Thread.sleep(forTimeInterval: 0.2)
+            let negotiation = try ControlChannel(host: "127.0.0.1", port: port)
+            _ = negotiation.send(capabilities: ClientCapabilities(audioPort: 47_185))
+            _ = offered.wait(timeout: .now() + 2)
+            negotiation.close()
+            host.close()
+
+            let encoder = JSONEncoder()
+            let decoder = JSONDecoder()
+            // A client from before the audio path: no field, so nothing is offered.
+            let oldClient = try encoder.encode(ClientCapabilities())
+            let oldRead = try decoder.decode(ClientCapabilities.self, from: oldClient)
+            // A host from before it: no field, so the client stays on the control
+            // stream rather than waiting for datagrams that will never come.
+            var state = HostSessionState(hostName: "loopback", displays: [], displayID: 1,
+                                        settings: StreamSettings(), configured: true, error: nil)
+            let oldHostState = try decoder.decode(HostSessionState.self,
+                                                  from: encoder.encode(state))
+            state.audioUDP = true
+            let newHostState = try decoder.decode(HostSessionState.self,
+                                                  from: encoder.encode(state))
+            say("  audio path, negotiation: port offered " + String(seenPort) + ", old client reads "
+                + (oldRead.audioPort == nil ? "no audio path" : "a port")
+                + ", old host advertises " + (oldHostState.audioUDP == nil ? "nothing" : "a flag")
+                + ", new host advertises " + (newHostState.audioUDP == true ? "the path" : "nothing"))
+            if seenPort != 47_185 {
+                say("  FAIL: audio path: the client's port did not survive the control channel")
+                ok = false
+            }
+            if oldRead.audioPort != nil {
+                say("  FAIL: audio path: a client that offers no port was read as offering one")
+                ok = false
+            }
+            if oldHostState.audioUDP != nil || newHostState.audioUDP != true {
+                say("  FAIL: audio path: the host's advertisement does not degrade")
+                ok = false
+            }
+        } catch {
+            say("  FAIL: audio path, negotiation: " + String(describing: error))
+            ok = false
+        }
+
+        return ok
     }
 
     // MARK: - frame order
