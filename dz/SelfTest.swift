@@ -49,6 +49,92 @@ enum SelfTest {
         return failures == 0 ? 0 : 1
     }
 
+    // MARK: - ports
+
+    /// A port this suite may bind, asked of the kernel instead of written down.
+    ///
+    /// Every socket in this file used to be pointed at a number from a fixed
+    /// table, 47_150 to 47_199. A number written down is a claim about the whole
+    /// machine, and the claim is false the moment anything else holds it: the
+    /// suite then fails with `Address already in use`, which is a verdict about
+    /// somebody else's socket and not about dz. That happened three times in one
+    /// afternoon - once it cost the orchestrator a run chasing a phantom - and it
+    /// is also why two suites could not run at once: both were asking for the
+    /// same numbers. dz's own ports are 47_900-47_902, close enough that the
+    /// next port the app took would have landed inside the table.
+    ///
+    /// So no number is named anywhere in the test path. `free()` binds an
+    /// ephemeral socket, reads the number back off it, and checks the same number
+    /// is free for the other transport as well - this file speaks both, control
+    /// and clipboard over TCP, video and audio over UDP, and one half would
+    /// otherwise take the port out from under the other. Where the socket itself
+    /// belongs to this file (`PacingSink`, `ThrottledLink`) the port is not even
+    /// asked for: it is bound as 0 and read back with `getsockname`, so there is
+    /// no window at all between choosing a port and listening on it.
+    private enum Ports {
+        /// A number the kernel has just handed this process, seen free for both
+        /// transports.
+        static func free() throws -> UInt16 {
+            // The retry is for the microseconds between handing a number back and
+            // the real listener taking it, not for a fixed port's whole-run
+            // collision: another process can win that window, and the answer to
+            // that is a different number.
+            for _ in 0..<32 {
+                // Bind the wildcard, which is what the receivers do: a number the
+                // wildcard can take is one no specific binding is holding either.
+                let probe = socket(AF_INET, SOCK_DGRAM, 0)
+                guard probe >= 0 else { throw TransportError.socket(errno) }
+                var addr = sockaddr_in()
+                addr.sin_family = sa_family_t(AF_INET)
+                addr.sin_port = 0
+                addr.sin_addr.s_addr = INADDR_ANY
+                let bound = withUnsafePointer(to: &addr) { pointer in
+                    pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                        Darwin.bind(probe, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                    }
+                }
+                guard bound == 0 else {
+                    let error = errno
+                    Darwin.close(probe)
+                    throw TransportError.bind(error)
+                }
+                var assigned = sockaddr_in()
+                var length = socklen_t(MemoryLayout<sockaddr_in>.size)
+                let read = withUnsafeMutablePointer(to: &assigned) { pointer in
+                    pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                        getsockname(probe, $0, &length)
+                    }
+                }
+                let readError = errno
+                Darwin.close(probe)
+                guard read == 0 else { throw TransportError.bind(readError) }
+                let port = UInt16(bigEndian: assigned.sin_port)
+                if accepts(SOCK_STREAM, port) { return port }
+            }
+            // Thirty-two numbers in a row all taken on one transport is not a
+            // machine this test can run on, and saying so is better than binding
+            // a number that is not free.
+            throw TransportError.bind(EADDRINUSE)
+        }
+
+        /// Whether a socket of this transport can still take the number.
+        private static func accepts(_ transport: Int32, _ port: UInt16) -> Bool {
+            let fd = socket(AF_INET, transport, 0)
+            guard fd >= 0 else { return false }
+            var addr = sockaddr_in()
+            addr.sin_family = sa_family_t(AF_INET)
+            addr.sin_port = port.bigEndian
+            addr.sin_addr.s_addr = INADDR_ANY
+            let ok = withUnsafePointer(to: &addr) { pointer in
+                pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
+            Darwin.close(fd)
+            return ok == 0
+        }
+    }
+
     // MARK: - transport and codec
 
     private static func pipelineTest() -> Bool {
@@ -59,10 +145,10 @@ enum SelfTest {
         settings.bitrate = 2_000_000
         settings.preset = 10
         let frames = 30
-        let port: UInt16 = 47_199
         say("profile: " + settings.summary)
 
         do {
+            let port = try Ports.free()
             settings = try settings.validated()
             let encoder = try AV1Encoder(settings: settings)
             let decoder = try AV1Decoder()
@@ -394,8 +480,8 @@ enum SelfTest {
     /// The host used to close its listening socket when a client connected, so
     /// a second connection was impossible without restarting the session.
     private static func controlTest() -> Bool {
-        let port: UInt16 = 47_198
         do {
+            let port = try Ports.free()
             let host = try ControlChannel.listen(port: port)
             var seen: [Int] = []
             var accepts = 0
@@ -483,7 +569,7 @@ enum SelfTest {
         //    actually use.
         var measured: [Double] = []
         do {
-            let port: UInt16 = 47_188
+            let port = try Ports.free()
             let host = try ControlChannel.listen(port: port)
             // The host's side, the same three lines HostSession runs.
             host.onMessage = { message in
@@ -559,7 +645,7 @@ enum SelfTest {
         var ages: [Double] = []
         var truth: [Double] = []
         do {
-            let port: UInt16 = 47_187
+            let port = try Ports.free()
             let sender = try VideoSender(host: "127.0.0.1", port: port)
             let receiver = try VideoReceiver(port: port)
             // One datagram at a time, so the delay measured on one clock is the
@@ -676,7 +762,7 @@ enum SelfTest {
         //    the estimator the stall timer reads. A bare channel stands in for the
         //    host's echo; everything downstream of it is the real client.
         do {
-            let port: UInt16 = 47_186
+            let port = try Ports.free()
             var advertised = StreamSettings()
             advertised.width = 640
             advertised.height = 360
@@ -704,8 +790,12 @@ enum SelfTest {
             Thread.sleep(forTimeInterval: 0.2)
 
             let channel = try ControlChannel(host: "127.0.0.1", port: port)
+            // Its own numbers: the session binds a receiver on each of these, and
+            // an offset from an ephemeral port runs off the end of UInt16.
+            let videoPort = try Ports.free()
+            let audioPort = try Ports.free()
             let session = try ClientSession(settings: advertised, channel: channel,
-                                            videoPort: port + 100, audioPort: port + 110)
+                                            videoPort: videoPort, audioPort: audioPort)
             session.start()
             // Two and a half seconds at two a second: the first ping is a quarter
             // of a second in, and a client that has not measured anything keeps
@@ -803,13 +893,17 @@ enum SelfTest {
         /// One run: a real sender, a real receiver, and a closure that hands the
         /// socket the frame. Returns how long the caller was held, how long the
         /// wire took, the longest back-to-back run and what arrived.
-        func measure(port: UInt16, buffer: Int32, drainPerSecond: Double, settle: Double = 0.05,
+        func measure(buffer: Int32, drainPerSecond: Double, settle: Double = 0.05,
                      hand: (VideoSender) -> Double) -> (held: Double, wall: Double, run: Int, bunched: Double, received: Int) {
             do {
-                let sink = try PacingSink(port: port, buffer: buffer, drainPerSecond: drainPerSecond)
+                let sink = try PacingSink(buffer: buffer, drainPerSecond: drainPerSecond)
                 sink.start()
                 Thread.sleep(forTimeInterval: 0.02)
-                let sender = try VideoSender(host: "127.0.0.1", port: port)
+                // The sink asked for port 0 and read the number back off the
+                // socket, so the sender is pointed at what the kernel gave this
+                // one rather than at a number written down for every run on the
+                // machine.
+                let sender = try VideoSender(host: "127.0.0.1", port: sink.port)
                 let start = now()
                 let held = hand(sender)
                 let wall = now() - start
@@ -834,12 +928,12 @@ enum SelfTest {
         func report(_ name: String, _ line: String) { say("  " + name + ": " + line) }
 
         // 1. The exempted keyframe: one loop, every datagram, no pacing at all.
-        let before = measure(port: 47_196, buffer: 8 * 1024 * 1024, drainPerSecond: 0) { sender in
+        let before = measure(buffer: 8 * 1024 * 1024, drainPerSecond: 0) { sender in
             let start = now()
             sender.send(fragments)
             return now() - start
         }
-        let beforeBottleneck = measure(port: 47_195, buffer: 32 * 1024, drainPerSecond: bottleneck, settle: queueSettle) { sender in
+        let beforeBottleneck = measure(buffer: 32 * 1024, drainPerSecond: bottleneck, settle: queueSettle) { sender in
             let start = now()
             sender.send(fragments)
             return now() - start
@@ -853,13 +947,13 @@ enum SelfTest {
         //    Reproduces what spend(_:maxWait:) computed, on a full allowance.
         let capacity = max(64 * 1024, wireRate / Double(settings.frameRate) * 6)
         let naiveWait = min(max(0, Double(wireBytes) - capacity) / wireRate, 0.12)
-        let naive = measure(port: 47_194, buffer: 8 * 1024 * 1024, drainPerSecond: 0) { sender in
+        let naive = measure(buffer: 8 * 1024 * 1024, drainPerSecond: 0) { sender in
             let start = now()
             Thread.sleep(forTimeInterval: naiveWait)
             sender.send(fragments)
             return now() - start
         }
-        let naiveBottleneck = measure(port: 47_193, buffer: 32 * 1024, drainPerSecond: bottleneck, settle: queueSettle) { sender in
+        let naiveBottleneck = measure(buffer: 32 * 1024, drainPerSecond: bottleneck, settle: queueSettle) { sender in
             let start = now()
             Thread.sleep(forTimeInterval: naiveWait)
             sender.send(fragments)
@@ -872,7 +966,7 @@ enum SelfTest {
 
         // 3. The pacer, as it now is: the keyframe is submitted - which is all
         //    the encode queue does with it - and the wire is paced.
-        let after = measure(port: 47_192, buffer: 8 * 1024 * 1024, drainPerSecond: 0, settle: 0.1) { sender in
+        let after = measure(buffer: 8 * 1024 * 1024, drainPerSecond: 0, settle: 0.1) { sender in
             let start = now()
             pacer.send(fragments, through: sender)
             let held = now() - start
@@ -881,7 +975,7 @@ enum SelfTest {
             _ = pacer.waitUntilIdle(10)
             return held
         }
-        let afterBottleneck = measure(port: 47_191, buffer: 32 * 1024, drainPerSecond: bottleneck, settle: queueSettle) { sender in
+        let afterBottleneck = measure(buffer: 32 * 1024, drainPerSecond: bottleneck, settle: queueSettle) { sender in
             let start = now()
             pacer.send(fragments, through: sender)
             _ = pacer.waitUntilIdle(10)
@@ -897,7 +991,7 @@ enum SelfTest {
         var skipped = 0
         var submitted = 0
         var loopReceived = 0
-        let cadenceLoop = measure(port: 47_189, buffer: 8 * 1024 * 1024, drainPerSecond: 0, settle: 0.1) { sender in
+        let cadenceLoop = measure(buffer: 8 * 1024 * 1024, drainPerSecond: 0, settle: 0.1) { sender in
             var worst = 0.0
             var start = now()
             pacer.send(fragments, through: sender)
@@ -929,7 +1023,7 @@ enum SelfTest {
         var steadyReceived = 0
         let cadence = 1.0 / 60
         var index: UInt32 = 10
-        let steadyRun = measure(port: 47_190, buffer: 8 * 1024 * 1024, drainPerSecond: 0, settle: 0.1) { sender in
+        let steadyRun = measure(buffer: 8 * 1024 * 1024, drainPerSecond: 0, settle: 0.1) { sender in
             var worst = 0.0
             for _ in 0..<40 {
                 Thread.sleep(forTimeInterval: cadence)
@@ -1082,8 +1176,11 @@ enum SelfTest {
         private var running = true
         private let finished = DispatchSemaphore(value: 0)
         private let drainPerSecond: Double
+        /// The port the kernel gave this sink, read back off the socket. The
+        /// sender is pointed at this number; nothing here names one.
+        let port: UInt16
 
-        init(port: UInt16, buffer: Int32, drainPerSecond: Double) throws {
+        init(buffer: Int32, drainPerSecond: Double) throws {
             self.drainPerSecond = drainPerSecond
             let s = socket(AF_INET, SOCK_DGRAM, 0)
             guard s >= 0 else { throw TransportError.socket(errno) }
@@ -1093,7 +1190,9 @@ enum SelfTest {
             setsockopt(s, SOL_SOCKET, SO_RCVBUF, &want, socklen_t(MemoryLayout<Int32>.size))
             var addr = sockaddr_in()
             addr.sin_family = sa_family_t(AF_INET)
-            addr.sin_port = port.bigEndian
+            // Port 0: the kernel picks a free number, so two sinks - or two whole
+            // suites - can never be told to share one.
+            addr.sin_port = 0
             addr.sin_addr.s_addr = inet_addr("127.0.0.1")
             let ok = withUnsafePointer(to: &addr) { pointer in
                 pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
@@ -1103,7 +1202,26 @@ enum SelfTest {
             guard ok == 0 else {
                 let e = errno; Darwin.close(s); throw TransportError.bind(e)
             }
+            let assigned = Self.assignedPort(s)
+            guard let assigned else {
+                let e = errno; Darwin.close(s); throw TransportError.bind(e)
+            }
             fd = s
+            port = assigned
+        }
+
+        /// What the kernel bound this socket to, read back off it rather than
+        /// assumed from what was asked for.
+        private static func assignedPort(_ fd: Int32) -> UInt16? {
+            var assigned = sockaddr_in()
+            var length = socklen_t(MemoryLayout<sockaddr_in>.size)
+            let read = withUnsafeMutablePointer(to: &assigned) { pointer in
+                pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    getsockname(fd, $0, &length)
+                }
+            }
+            guard read == 0 else { return nil }
+            return UInt16(bigEndian: assigned.sin_port)
         }
 
         func start() {
@@ -1553,7 +1671,7 @@ enum SelfTest {
 
         // 1. Encode, drop one shard of every block, send, receive, recover, decode.
         do {
-            let port: UInt16 = 47_185
+            let port = try Ports.free()
             let frames = tone(12)
             guard frames.count == 12 else {
                 say("  FAIL: audio path: the encoder produced " + String(frames.count) + " frames")
@@ -1646,7 +1764,7 @@ enum SelfTest {
         //    second of silence to fill it. The two frames must arrive, and the
         //    two that were never sent must not be counted as loss.
         do {
-            let port: UInt16 = 47_182
+            let port = try Ports.free()
             let frames = tone(2)
             guard frames.count == 2 else {
                 say("  FAIL: audio path: the encoder produced " + String(frames.count) + " frames")
@@ -1812,7 +1930,7 @@ enum SelfTest {
         //    be rebuilt. They are counted and stepped over, and the next block
         //    plays - a datagram path loses things the control stream would not.
         do {
-            let port: UInt16 = 47_184
+            let port = try Ports.free()
             let frames = tone(8)
             guard frames.count == 8 else {
                 say("  FAIL: audio path: the encoder produced " + String(frames.count) + " frames")
@@ -1900,7 +2018,7 @@ enum SelfTest {
 
         // 6. The negotiation, and what an older peer reads.
         do {
-            let port: UInt16 = 47_183
+            let port = try Ports.free()
             let host = try ControlChannel.listen(port: port)
             let offered = DispatchSemaphore(value: 0)
             var seenPort = -1
@@ -1913,7 +2031,12 @@ enum SelfTest {
             DispatchQueue.global().async { _ = try? host.acceptAndRead() }
             Thread.sleep(forTimeInterval: 0.2)
             let negotiation = try ControlChannel(host: "127.0.0.1", port: port)
-            _ = negotiation.send(capabilities: ClientCapabilities(audioPort: 47_185))
+            // A port of its own rather than a number from the table: what this
+            // case is about is that the field survives the channel, and an
+            // occupied number would prove that just as well while making the
+            // suite collide with whatever held it.
+            let audioOffer = try Ports.free()
+            _ = negotiation.send(capabilities: ClientCapabilities(audioPort: audioOffer))
             _ = offered.wait(timeout: .now() + 2)
             negotiation.close()
             host.close()
@@ -1936,7 +2059,7 @@ enum SelfTest {
                 + (oldRead.audioPort == nil ? "no audio path" : "a port")
                 + ", old host advertises " + (oldHostState.audioUDP == nil ? "nothing" : "a flag")
                 + ", new host advertises " + (newHostState.audioUDP == true ? "the path" : "nothing"))
-            if seenPort != 47_185 {
+            if seenPort != Int(audioOffer) {
                 say("  FAIL: audio path: the client's port did not survive the control channel")
                 ok = false
             }
@@ -2120,7 +2243,7 @@ enum SelfTest {
         // 1. Both ways, with the two roles the app runs: the client binds the
         //    port and advertises it, the host opens it.
         do {
-            let port: UInt16 = 47_176
+            let port = try Ports.free()
             let client = try ClipboardStream.listen(port: port)
             let lock = NSLock()
             var heardByHost: [ClipboardPayload] = []
@@ -2200,12 +2323,16 @@ enum SelfTest {
             // The link: 6 MB/s is an ordinary one, and it makes the 5.6 MB frame
             // below take about a second.
             let link = ThrottledLink(bytesPerSecond: 6_000_000)
-            try link.open(port: 47_175, upstream: 47_173)
-            try link.open(port: 47_174, upstream: 47_172)
             defer { link.close() }
-
-            let host = try ControlChannel.listen(port: 47_173)
-            let clientSide = try ClipboardStream.listen(port: 47_172)
+            // Four ends of two links, all of them asked for: the two the suite
+            // listens on itself, and the two it connects into, which the link
+            // binds as port 0 and reports.
+            let controlUpstream = try Ports.free()
+            let clipboardUpstream = try Ports.free()
+            let host = try ControlChannel.listen(port: controlUpstream)
+            let clientSide = try ClipboardStream.listen(port: clipboardUpstream)
+            let controlThrough = try link.open(upstream: controlUpstream)
+            let clipboardThrough = try link.open(upstream: clipboardUpstream)
             let probe = ClipboardPauseProbe()
             host.onMessage = { message in probe.absorb(message) }
             clientSide.onPayload = { payload in probe.arrived(payload) }
@@ -2213,9 +2340,9 @@ enum SelfTest {
             DispatchQueue.global().async { _ = try? clientSide.acceptAndRead() }
             Thread.sleep(forTimeInterval: 0.2)
 
-            let control = try ControlChannel(host: "127.0.0.1", port: 47_175)
+            let control = try ControlChannel(host: "127.0.0.1", port: controlThrough)
             control.startReading()
-            let clipboard = try ClipboardStream.connect(host: "127.0.0.1", port: 47_174)
+            let clipboard = try ClipboardStream.connect(host: "127.0.0.1", port: clipboardThrough)
             clipboard.startReading()
             Thread.sleep(forTimeInterval: 0.3)
 
@@ -2332,7 +2459,7 @@ enum SelfTest {
 
         // 3. The negotiation, and what an older peer reads.
         do {
-            let port: UInt16 = 47_177
+            let port = try Ports.free()
             let host = try ControlChannel.listen(port: port)
             let offered = DispatchSemaphore(value: 0)
             var seenPort = -1
@@ -2345,7 +2472,10 @@ enum SelfTest {
             DispatchQueue.global().async { _ = try? host.acceptAndRead() }
             Thread.sleep(forTimeInterval: 0.2)
             let negotiation = try ControlChannel(host: "127.0.0.1", port: port)
-            _ = negotiation.send(capabilities: ClientCapabilities(clipboardPort: 47_178))
+            // A number of its own for the same reason as the audio path's: what
+            // this holds fixed is the field, not a port.
+            let clipboardOffer = try Ports.free()
+            _ = negotiation.send(capabilities: ClientCapabilities(clipboardPort: clipboardOffer))
             _ = offered.wait(timeout: .now() + 2)
             negotiation.close()
             host.close()
@@ -2369,7 +2499,7 @@ enum SelfTest {
                 + ", old host advertises " + (oldHost.clipboardStream == nil ? "nothing" : "a flag")
                 + ", new host advertises "
                 + (newHost.clipboardStream == true ? "the connection" : "nothing"))
-            if seenPort != 47_178 {
+            if seenPort != Int(clipboardOffer) {
                 say("  FAIL: clipboard path: the client's port did not survive the control channel")
                 ok = false
             }
@@ -2430,9 +2560,12 @@ enum SelfTest {
             let packedFrame = ControlFraming.encode(clipboard: payload, packed: true) ?? Data()
 
             let link = ThrottledLink(bytesPerSecond: 1_000_000_000)
-            try link.open(port: 47_181, upstream: 47_182)
             defer { link.close() }
-            let client = try ClipboardStream.listen(port: 47_182)
+            // The client's own end, and the end the paste is written into: the
+            // link binds the second as port 0 and reports what it got.
+            let clientEnd = try Ports.free()
+            let client = try ClipboardStream.listen(port: clientEnd)
+            let through = try link.open(upstream: clientEnd)
             let arrived = DispatchSemaphore(value: 0)
             let lock = NSLock()
             var heard: [ClipboardPayload] = []
@@ -2442,7 +2575,7 @@ enum SelfTest {
             }
             DispatchQueue.global().async { _ = try? client.acceptAndRead() }
             Thread.sleep(forTimeInterval: 0.2)
-            let host = try ClipboardStream.connect(host: "127.0.0.1", port: 47_181)
+            let host = try ClipboardStream.connect(host: "127.0.0.1", port: through)
             host.startReading()
             Thread.sleep(forTimeInterval: 0.3)
 
@@ -2647,7 +2780,7 @@ enum SelfTest {
         //    then written - the older peer's bytes checked with the older
         //    peer's decoder, which is JSON and a brace.
         do {
-            let port: UInt16 = 47_183
+            let port = try Ports.free()
             let hostChannel = try ControlChannel.listen(port: port)
             let offered = DispatchSemaphore(value: 0)
             let lock = NSLock()
@@ -3296,8 +3429,14 @@ final class ThrottledLink {
 
     init(bytesPerSecond: Double) { self.bytesPerSecond = max(1, bytesPerSecond) }
 
-    /// Listens on a port and forwards every connection to the one behind it.
-    func open(port: UInt16, upstream: UInt16) throws {
+    /// Listens on a port of the kernel's choosing and forwards every connection
+    /// to the one behind it, returning the port it was given.
+    ///
+    /// The number is read back off the listening socket rather than named here.
+    /// A fixed one is a claim about the whole machine, and it stops being true as
+    /// soon as anything else holds it - which is exactly how this suite came to
+    /// fail with `Address already in use` while the machine was busy.
+    func open(upstream: UInt16) throws -> UInt16 {
         let fd = socket(AF_INET, SOCK_STREAM, 0)
         guard fd >= 0 else { throw ControlError.socket(errno) }
         var one: Int32 = 1
@@ -3305,7 +3444,7 @@ final class ThrottledLink {
         setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
         var addr = sockaddr_in()
         addr.sin_family = sa_family_t(AF_INET)
-        addr.sin_port = port.bigEndian
+        addr.sin_port = 0
         addr.sin_addr.s_addr = INADDR_ANY
         let bound = withUnsafePointer(to: &addr) { pointer in
             pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
@@ -3316,6 +3455,17 @@ final class ThrottledLink {
         guard Darwin.listen(fd, 4) == 0 else {
             let error = errno; Darwin.close(fd); throw ControlError.bind(error)
         }
+        var assigned = sockaddr_in()
+        var length = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let read = withUnsafeMutablePointer(to: &assigned) { pointer in
+            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                getsockname(fd, $0, &length)
+            }
+        }
+        guard read == 0 else {
+            let error = errno; Darwin.close(fd); throw ControlError.bind(error)
+        }
+        let port = UInt16(bigEndian: assigned.sin_port)
         lock.lock(); listeners.append(fd); lock.unlock()
         Thread.detachNewThread { [weak self] in
             guard let self else { return }
@@ -3339,6 +3489,7 @@ final class ThrottledLink {
                 }
             }
         }
+        return port
     }
 
     func close() {
