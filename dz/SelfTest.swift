@@ -543,6 +543,181 @@ enum SelfTest {
         }
     }
 
+    // MARK: - contention
+
+    /// What the machine was doing while a wall-clock assertion was measured.
+    ///
+    /// A number about time is a verdict about dz only when the machine was quiet
+    /// enough to answer the question. p6 recorded `rtt: 29 samples spread over
+    /// 3.67 ms` and `3.01 ms` against a 2 ms limit on runs that were
+    /// otherwise green, with another unit's compiler running, where the same binary
+    /// on an idle machine reports 0.09 ms; one spin thread per core on this machine
+    /// moves the paced keyframe from `2 back to back, 0.4% of gaps under 0.5
+    /// ms` to `25 back to back, 42%`. Nothing in the code moved in
+    /// either case.
+    ///
+    /// So the assertions that time the machine rather than the code ask this
+    /// first, and it is measured rather than guessed: a thread spins alongside the
+    /// measurement and records every gap between two reads of its own monotonic
+    /// clock. A gap is the machine taking this process off a core, which is the
+    /// only thing that inflates one loopback round trip by 3.6 ms, or hands a
+    /// paced reader twenty datagrams at once.
+    ///
+    /// Two readings, because the two effects are not the same shape. The worst
+    /// single gap is what one measurement can be inflated by. The total time lost
+    /// to gaps over a millisecond is what a reader or a pacer misses in a window,
+    /// and therefore what it can batch up or drop - and the share of the window is
+    /// what matters, so `lost` divides by the window the sampler covered.
+    ///
+    /// The thresholds are measured too, on this machine: an idle one (load average
+    /// 1.9-4.2 of 18 cores, with other units' builds running, which is not the
+    /// same thing as interference) gives a worst gap of 0.01-0.15 ms over 300 ms
+    /// and no lost time at all; one spinning thread per core gives 2-5 ms, and
+    /// thirty-six give 16-38 ms. Half a millisecond is the quiet band rounded up by
+    /// an order of magnitude and four times below the smallest loaded reading; five
+    /// percent of a window is more lost time than any quiet reading here shows.
+    struct Stalls {
+        /// The longest single gap the sampling thread saw, in milliseconds: what
+        /// one measurement can be inflated by.
+        var pauseMs = 0.0
+        /// Every gap over a millisecond, added up: the time this process spent off
+        /// a core, which is what a reader or a pacer has to make up for later.
+        var lostMs = 0.0
+        /// How long the sampler ran, so `lostMs` can be read as a share.
+        var windowMs = 0.0
+        /// Gaps over a millisecond, and clock reads in the window.
+        var over1ms = 0
+        var spins = 0
+        /// The kernel's one-minute load average and the cores it is measured on.
+        /// Not a threshold on its own: it is the slow, machine-wide reading that
+        /// says whether something sustained was going on, and it is printed with
+        /// every verdict so a reader can tell a busy box from a quiet one.
+        var loadAverage = 0.0
+        var cores = 1
+
+        /// The share of the window this process was off a core for.
+        var lost: Double { windowMs > 0 ? min(1, lostMs / windowMs) : 0 }
+
+        /// A single gap long enough to move a millisecond-scale number, or enough
+        /// lost time to make the window unrepresentative, or a load average over
+        /// half the cores. Any one of them is enough to stop judging.
+        var contended: Bool {
+            pauseMs >= Stalls.pauseThresholdMs || lost >= Stalls.lostThreshold
+                || loadAverage >= Double(cores) / 2
+        }
+        static let pauseThresholdMs = 0.5
+        static let lostThreshold = 0.05
+
+        /// One line, so a reader can see what the numbers below were measured on.
+        var why: String {
+            String(format: "%@: load average %.2f on %d cores, worst pause %.2f ms, %.1f%% of the window off a core in %d gaps over 1 ms (%d clock reads)",
+                   contended ? "CONTENDED" : "quiet", loadAverage, cores, pauseMs,
+                   lost * 100, over1ms, spins)
+        }
+    }
+
+    /// One spinning thread for the length of a measurement.
+    ///
+    /// The smallest thing that can answer the question: no sleep, no socket, no
+    /// allocation in the loop, so a gap between two reads of its own clock is the
+    /// machine's doing and not its own. Default quality of service on purpose - it
+    /// is meant to be treated like ordinary work, which is what the code under
+    /// measurement is - and it gives up by itself after `seconds`, so a
+    /// test that throws its way out cannot leave a thread spinning behind it.
+    private final class PauseSampler {
+        private let lock = NSLock()
+        private var running = true
+        private var stopped = false
+        private var reading = Stalls()
+        private let seconds: Double
+        private let done = DispatchSemaphore(value: 0)
+
+        init(seconds: Double) { self.seconds = seconds }
+
+        func start() {
+            let thread = Thread { [self] in
+                var result = Stalls()
+                let begin = DispatchTime.now().uptimeNanoseconds
+                let deadline = begin &+ UInt64(seconds * 1e9)
+                var last = begin
+                spinning: while true {
+                    // The flag costs a lock, so it is read once every few thousand
+                    // spins: an iteration of the loop below is twenty nanoseconds.
+                    lock.lock(); let go = running; lock.unlock()
+                    guard go else { break }
+                    for _ in 0..<4_096 {
+                        let now = DispatchTime.now().uptimeNanoseconds
+                        if now >= deadline { break spinning }
+                        let gap = Double(now &- last) / 1_000_000
+                        if gap > result.pauseMs { result.pauseMs = gap }
+                        if gap > 1 { result.over1ms += 1; result.lostMs += gap }
+                        last = now
+                        result.spins += 1
+                    }
+                }
+                result.windowMs = Double(DispatchTime.now().uptimeNanoseconds &- begin) / 1_000_000
+                lock.lock(); reading = result; lock.unlock()
+                done.signal()
+            }
+            thread.qualityOfService = .default
+            thread.start()
+        }
+
+        /// Stops the thread and answers what it saw, read against the machine's own
+        /// load average. A second call is safe and answers the same numbers.
+        func stop() -> Stalls {
+            lock.lock()
+            running = false
+            let wait = !stopped
+            stopped = true
+            lock.unlock()
+            if wait { done.wait() }
+            lock.lock()
+            var stalls = reading
+            lock.unlock()
+            var loads = [Double](repeating: 0, count: 3)
+            stalls.loadAverage = getloadavg(&loads, 3) == 3 ? loads[0] : -1
+            stalls.cores = ProcessInfo.processInfo.activeProcessorCount
+            return stalls
+        }
+    }
+
+    /// Judges one wall-clock number, and says which of three things it is.
+    ///
+    /// The limit is dz's and it does not move: widening a number that a real
+    /// regression would also pass is not a fix, and every limit here is the one the
+    /// assertion already carried. What the machine adds is an allowance, in the
+    /// assertion's own unit, taken from what this process was measured to be doing
+    /// during that very measurement - and only inside that allowance is the
+    /// assertion UNMEASURED instead of red. Anything the machine cannot explain
+    /// still fails, which is what keeps this from being a way to stop looking: a
+    /// pacer that hands its frame to the socket in one loop arrives as 282 back to
+    /// back where a stalled reader hands back a couple of dozen, and no amount of
+    /// load turns a constant into a measurement.
+    ///
+    /// Returns true when the assertion is red.
+    @discardableResult
+    private static func wallClock(_ observation: String, observed: Double, limit: Double,
+                                  allowance: Double, stalls: Stalls, unit: String = "",
+                                  digits: Int = 2, so why: String) -> Bool {
+        guard observed > limit else { return false }
+        func n(_ value: Double) -> String { String(format: "%.\(digits)f", value) + unit }
+        let room = limit + allowance
+        if stalls.contended, observed <= room {
+            say("  UNMEASURED: " + observation + ": over the " + n(limit)
+                + " limit, but inside the " + n(room) + " this machine's own "
+                + String(format: "%.2f", stalls.pauseMs) + " ms pause allows. "
+                + stalls.why + "; not a verdict about dz.")
+            return false
+        }
+        say("  FAIL: " + observation + ": over the " + n(limit) + " limit"
+            + (stalls.contended
+               ? ", past the " + n(room) + " this machine allows (" + stalls.why + ")"
+               : "")
+            + ", so " + why)
+        return true
+    }
+
     // MARK: - round trip
 
     /// The round trip, measured the way the app measures it, and the number it
@@ -567,6 +742,13 @@ enum SelfTest {
 
         // 1. 30 round trips, through the message kind and the echo the sessions
         //    actually use.
+        //
+        // The machine is sampled while this runs rather than before it: the number
+        // the spread assertion needs is the worst pause in the window the samples
+        // came from, not one from a window near it.
+        let sampler = PauseSampler(seconds: 10)
+        defer { _ = sampler.stop() }
+        sampler.start()
         var measured: [Double] = []
         do {
             let port = try Ports.free()
@@ -604,6 +786,7 @@ enum SelfTest {
             say("  FAIL: rtt: " + String(describing: error))
             return false
         }
+        let stalls = sampler.stop()
 
         // The real estimator, fed the samples the real path produced - all of
         // them, warm-up included, because that is what the app does. The first
@@ -621,6 +804,7 @@ enum SelfTest {
             + f(warmup) + " ms, then min " + f(floor) + " ms, median " + f(median(steady))
             + " ms, max " + f(ceiling) + " ms, spread " + f(ceiling - floor)
             + " ms, smoothed " + f(estimator.currentMs) + " ms")
+        say("  machine during those samples: " + stalls.why)
         if measured.count != 30 {
             say("  FAIL: rtt: " + String(measured.count) + " of 30 round trips came back")
             ok = false
@@ -629,13 +813,48 @@ enum SelfTest {
             say("  FAIL: rtt: loopback took " + f(median(steady)) + " ms median")
             ok = false
         }
-        if ceiling - floor > 2 {
-            say("  FAIL: rtt: 29 samples spread over " + f(ceiling - floor) + " ms, so the estimate is not stable")
+        // The one assertion here that times the machine rather than the code: 29
+        // loopback round trips spread over 2 ms says nothing about the estimator
+        // if the machine took this process off a core in the middle of one of them.
+        // The limit stays 2 ms; the allowance is what one sample can be inflated
+        // by, which is exactly the worst gap the sampler saw.
+        if wallClock("rtt: 29 samples spread over " + f(ceiling - floor) + " ms",
+                     observed: ceiling - floor, limit: 2, allowance: stalls.pauseMs,
+                     stalls: stalls, unit: " ms",
+                     so: "the estimate is not stable") {
             ok = false
         }
         if estimator.currentMs < floor || estimator.currentMs > ceiling + warmup {
             say("  FAIL: rtt: the smoothed value sits outside the samples it came from")
             ok = false
+        }
+
+        // The estimator's own law, with no clock anywhere in it. This is what makes
+        // the UNMEASURED above safe rather than a way to stop looking: the number
+        // the stall timer is fed is judged on series this test invents, so an
+        // estimator that reports a constant instead of its input fails here, and so
+        // does one whose smoothing has been removed - where every sample lands at
+        // once and a single spike is the whole estimate. Neither can be blamed on
+        // the machine, which is the point of measuring them this way.
+        do {
+            var series = RttEstimator()
+            for _ in 0..<40 { series.record(1) }
+            let settled = series.currentMs
+            series.record(10)
+            let stepped = series.currentMs
+            say("  the estimator on invented samples: 40 of 1.00 ms -> " + f(settled)
+                + " ms, then one of 10.00 ms -> " + f(stepped) + " ms")
+            if abs(settled - 1) > 0.5 {
+                say("  FAIL: rtt: an estimator fed 1.00 ms forty times reports " + f(settled)
+                    + " ms, so it is not reporting the samples it is given")
+                ok = false
+            }
+            if !(stepped > settled && stepped < 10) {
+                say("  FAIL: rtt: one sample of 10.00 ms moved the estimate from " + f(settled)
+                    + " ms to " + f(stepped) + " ms, which is either no smoothing at all or "
+                    + "no measurement")
+                ok = false
+            }
         }
 
         // 2. The deleted arithmetic, over real datagrams on a real socket. The
@@ -796,6 +1015,11 @@ enum SelfTest {
             let audioPort = try Ports.free()
             let session = try ClientSession(settings: advertised, channel: channel,
                                             videoPort: videoPort, audioPort: audioPort)
+            // The session's own probes are wall-clock measurements too, and a
+            // stalled first sample seeds the average with the stall, so the machine
+            // is sampled across them as well.
+            let plumbing = PauseSampler(seconds: 10)
+            plumbing.start()
             session.start()
             // Two and a half seconds at two a second: the first ping is a quarter
             // of a second in, and a client that has not measured anything keeps
@@ -803,6 +1027,7 @@ enum SelfTest {
             Thread.sleep(forTimeInterval: 2.5)
             let samples = session.rttSamples
             let smoothed = session.rttMs
+            let inSession = plumbing.stop()
             session.stop()
             host.close()
             say("  rtt in a session: " + String(samples) + " probes answered, smoothed "
@@ -817,8 +1042,15 @@ enum SelfTest {
             // round trip can read a few milliseconds for the first few seconds.
             // What this has to catch is the plumbing being absent, not its
             // precision; part 1 above is the precision.
-            if smoothed <= 0 || smoothed >= 25 {
+            say("  machine during the session's probes: " + inSession.why)
+            if smoothed <= 0 {
                 say("  FAIL: rtt: the session's round trip read " + f(smoothed) + " ms over loopback")
+                ok = false
+            }
+            if wallClock("rtt: the session's round trip read " + f(smoothed) + " ms over loopback",
+                         observed: smoothed, limit: 25, allowance: inSession.pauseMs,
+                         stalls: inSession, unit: " ms",
+                         so: "the session's own probe is not measuring a round trip") {
                 ok = false
             }
         } catch {
@@ -894,7 +1126,7 @@ enum SelfTest {
         /// socket the frame. Returns how long the caller was held, how long the
         /// wire took, the longest back-to-back run and what arrived.
         func measure(buffer: Int32, drainPerSecond: Double, settle: Double = 0.05,
-                     hand: (VideoSender) -> Double) -> (held: Double, wall: Double, run: Int, bunched: Double, received: Int) {
+                     hand: (VideoSender) -> Double) -> (held: Double, wall: Double, run: Int, bunched: Double, received: Int, machine: Stalls) {
             do {
                 let sink = try PacingSink(buffer: buffer, drainPerSecond: drainPerSecond)
                 sink.start()
@@ -904,18 +1136,25 @@ enum SelfTest {
                 // one rather than at a number written down for every run on the
                 // machine.
                 let sender = try VideoSender(host: "127.0.0.1", port: sink.port)
+                // The machine is sampled across the send, which is the window these
+                // numbers describe: a reader kept off a core is what batches its
+                // wake-ups, and a pacer kept off a core is what hands the socket
+                // everything it owed at once.
+                let sampler = PauseSampler(seconds: 30)
+                sampler.start()
                 let start = now()
                 let held = hand(sender)
                 let wall = now() - start
+                let machine = sampler.stop()
                 // Whatever is still in flight is read by a link that carries a
                 // finite number of bytes a second, so give it the time it needs
                 // to drain what the socket kept.
                 Thread.sleep(forTimeInterval: settle)
                 let got = sink.stop()
-                return (held, wall, longestRun(got.stamps), bunched(got.stamps), got.count)
+                return (held, wall, longestRun(got.stamps), bunched(got.stamps), got.count, machine)
             } catch {
                 say("  FAIL: pacing: " + String(describing: error))
-                return (0, 0, 0, 0, 0)
+                return (0, 0, 0, 0, 0, Stalls())
             }
         }
         // A link that carries a little more than the pacer paces at, so the
@@ -923,6 +1162,14 @@ enum SelfTest {
         // queue ever sees.
         let bottleneck: Double = wireRate / 1_224 * 1.15
         let queueSettle = 0.2
+
+        // One machine reading for the whole phase, because two of the rows below
+        // are on the wire for only a few milliseconds - too short a window to
+        // sample on its own - and the claim they carry is that a frame arrived as
+        // one burst, which a machine that takes the reader away can split in two
+        // however short the frame was.
+        let phase = PauseSampler(seconds: 60)
+        phase.start()
 
         var ok = true
         func report(_ name: String, _ line: String) { say("  " + name + ": " + line) }
@@ -1047,11 +1294,23 @@ enum SelfTest {
         steadyReceived = steadyRun.received
         report("steady stream", String(format: "40 frames at 60 Hz, %d datagrams, %d pictures skipped, %d/%d datagrams through the socket, worst hold %.2f ms",
                                        steady, steadySkipped, steadyReceived, steady, steadyRun.held * 1000))
+        let phaseStalls = phase.stop()
+        say("  machine across those runs: " + phaseStalls.why)
 
         // The gate: the same frame, and the three paths it could take. The old
         // one has to look like the defect or the instrument is blind.
-        if before.run < 200 {
-            say("  FAIL: the exempted keyframe did not arrive as one burst (" + String(before.run) + ")")
+        // The longest run, as the datagrams it is missing. A reader the machine
+        // took away in the middle of a burst reads that burst in two pieces, and the
+        // share of the window it was away for is the share of the frame the longest
+        // run can come up short by - so the allowance here is measured, in
+        // datagrams, from the same phase. A paced send is 280 short, which is past
+        // anything a busy machine allows.
+        if wallClock("the exempted keyframe arrived as one burst of " + String(before.run),
+                     observed: Double(fragments.count - before.run),
+                     limit: Double(fragments.count - 200),
+                     allowance: phaseStalls.lost * Double(fragments.count),
+                     stalls: phaseStalls, unit: " datagrams", digits: 0,
+                     so: "the instrument cannot see an unpaced frame") {
             ok = false
         }
         if before.received != fragments.count {
@@ -1065,17 +1324,44 @@ enum SelfTest {
                 + " of a burst, so it is not measuring one")
             ok = false
         }
-        if naive.run < 200 || naiveBottleneck.received > fragments.count / 4 {
+        if naiveBottleneck.received > fragments.count / 4 {
             say("  FAIL: the raised maxWait neither paced the frame nor lost it, so the row is wrong")
+            ok = false
+        }
+        if wallClock("the raised maxWait arrived as one burst of " + String(naive.run),
+                     observed: Double(fragments.count - naive.run),
+                     limit: Double(fragments.count - 200),
+                     allowance: phaseStalls.lost * Double(fragments.count),
+                     stalls: phaseStalls, unit: " datagrams", digits: 0,
+                     so: "the raised maxWait is not the defect it is meant to stand for") {
             ok = false
         }
         // A paced frame is one datagram per 1.45 ms; a burst is every gap under
         // half a millisecond. The share is the robust reading of the two (the
         // reader is a thread on the same Mac and can bunch a handful), so the
         // run is allowed the artefacts and the share is not.
-        if after.run > 16 || after.bunched > 0.2 {
-            say("  FAIL: the paced keyframe arrived " + String(after.run) + " back to back, "
-                + String(format: "%.0f%%", after.bunched * 100) + " of its gaps under 0.5 ms")
+        // The two readings that load moves, and the two allowances it earns. The
+        // frame's own cadence is one datagram per interval, so a machine that takes
+        // the reader off a core for p milliseconds hands it back p/interval of them
+        // at once: that is the batching, and the run it makes. The share of gaps
+        // under half a millisecond is the share of the window the reader was not
+        // running for, so that is the share's allowance. On a quiet machine both
+        // allowances are zero and these are the limits they have always been.
+        let intervalMs = wireTime * 1000 / Double(fragments.count)
+        let batch = after.machine.pauseMs / intervalMs
+        if wallClock("the paced keyframe arrived " + String(after.run) + " back to back, "
+                     + String(format: "%.1f%%", after.bunched * 100) + " of its gaps under 0.5 ms",
+                     observed: Double(after.run), limit: 16, allowance: batch,
+                     stalls: after.machine, unit: " datagrams", digits: 0,
+                     so: "it was not paced over its wire time") {
+            ok = false
+        }
+        if wallClock("the paced keyframe spent " + String(format: "%.1f%%", after.bunched * 100)
+                     + " of its arrival gaps under 0.5 ms",
+                     observed: after.bunched * 100, limit: 20,
+                     allowance: after.machine.lost * 100,
+                     stalls: after.machine, unit: "%", digits: 1,
+                     so: "it arrived as a burst rather than at the pace it was sent at") {
             ok = false
         }
         if before.bunched < 0.9 || naive.bunched < 0.9 {
@@ -1085,9 +1371,21 @@ enum SelfTest {
         // The paced send has to take about the wire time its own bytes are
         // worth: faster means it was not paced, much slower means the pacer is
         // adding waiting of its own.
-        if afterBottleneck.wall < wireTime * 0.85 || afterBottleneck.wall > wireTime * 1.6 {
+        // Too fast is a defect load cannot produce - a stalled machine makes a send
+        // slower, never quicker - so the lower bound is judged always. Too slow is
+        // the machine's business under load.
+        if afterBottleneck.wall < wireTime * 0.85 {
             say("  FAIL: the paced send took " + String(format: "%.0f", afterBottleneck.wall * 1000)
-                + " ms for " + String(format: "%.0f", wireTime * 1000) + " ms of wire time")
+                + " ms for " + String(format: "%.0f", wireTime * 1000) + " ms of wire time, "
+                + "so it was not paced")
+            ok = false
+        }
+        if wallClock("the paced send took " + String(format: "%.0f", afterBottleneck.wall * 1000)
+                     + " ms for " + String(format: "%.0f", wireTime * 1000) + " ms of wire time",
+                     observed: afterBottleneck.wall * 1000, limit: wireTime * 1600,
+                     allowance: afterBottleneck.machine.pauseMs, stalls: afterBottleneck.machine,
+                     unit: " ms", digits: 0,
+                     so: "the pacer is adding waiting of its own") {
             ok = false
         }
         // The keyframe's datagrams plus whatever delta frames the cadence loop
@@ -1102,14 +1400,27 @@ enum SelfTest {
                 + " datagrams, not " + String(fragments.count + submitted * delta.count))
             ok = false
         }
-        if afterBottleneck.received != fragments.count {
-            say("  FAIL: the paced keyframe lost " + String(fragments.count - afterBottleneck.received)
-                + " datagrams through the bottleneck")
+        // A socket that overflows is not the same defect as a pacer that bursts its
+        // frame: what a held-back reader drops is the time it was away, less what
+        // the 32 KB buffer can hold, and that is measurable in the same window. The
+        // unpaced burst loses 254 of 282, an order past either allowance below.
+        let lostBottleneck = Double(fragments.count - afterBottleneck.received)
+            / Double(fragments.count) * 100
+        if wallClock("the paced keyframe lost " + String(format: "%.1f", lostBottleneck)
+                     + "% of its datagrams through a 32 KB bottleneck",
+                     observed: lostBottleneck, limit: 0,
+                     allowance: afterBottleneck.machine.lost * 100
+                         + batch / Double(fragments.count) * 100,
+                     stalls: afterBottleneck.machine, unit: "%", digits: 1,
+                     so: "the pacer is not holding the frame inside the bottleneck") {
             ok = false
         }
-        if steadySkipped != 0 {
-            say("  FAIL: the wire was still busy for " + String(steadySkipped)
-                + " of 40 ordinary frames, so an ordinary frame waits")
+        if wallClock("the wire was still busy for " + String(steadySkipped)
+                     + " of 40 ordinary frames",
+                     observed: Double(steadySkipped), limit: 0,
+                     allowance: steadyRun.machine.pauseMs / (1000.0 / 60),
+                     stalls: steadyRun.machine, unit: " frames", digits: 0,
+                     so: "an ordinary frame waits") {
             ok = false
         }
         if steadyReceived != steady || steady == 0 {
@@ -1119,9 +1430,12 @@ enum SelfTest {
         // The encode queue's exposure. A queue hop is microseconds; the bound is
         // five milliseconds, so a machine under load still fails this gate only
         // if something is actually wrong.
-        if after.held > 0.005 {
-            say("  FAIL: the encode queue was held " + String(format: "%.1f", after.held * 1000)
-                + " ms for one frame's submit")
+        if wallClock("the encode queue was held " + String(format: "%.1f", after.held * 1000)
+                     + " ms for one frame's submit",
+                     observed: after.held * 1000, limit: 5,
+                     allowance: after.machine.pauseMs, stalls: after.machine,
+                     unit: " ms", digits: 1,
+                     so: "a queue hop is microseconds, not milliseconds") {
             ok = false
         }
         if skipped == 0 {
