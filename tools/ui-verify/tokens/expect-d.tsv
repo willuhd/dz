@@ -1,0 +1,241 @@
+# renderdiff expectations: one line per (decision, mechanism), not one per row.
+#   state <TAB> element <TAB> property <TAB> A <TAB> B <TAB> note
+# A field of exactly "" is the empty string; a field of * (or blank) accepts any value.
+# Exact A and B wherever the mechanism closes: a declared value swap, or a sum I can show.
+# [cascade] marks the lines whose value is a text metric or a multi-element sum: they still
+# predict which rows move and what they move to, but not a closed-form number.
+# Only rows a board decision predicts are listed. Anything else stays unexplained on purpose,
+# so the verdict is UNEXPECTED until somebody accounts for it.
+*	*span.app	padding-top	9px	0px	D1 .app leak: HEAD's .app{width:100%;padding:9px 14px 6px;box-sizing:border-box} became main.app, so .title .app falls back to UA defaults: the 9px top half
+*	*span.app	padding-right	14px	0px	D1 .app leak: HEAD's .app{width:100%;padding:9px 14px 6px;box-sizing:border-box} became main.app, so .title .app falls back to UA defaults: the right half
+*	*span.app	padding-bottom	6px	0px	D1 .app leak: HEAD's .app{width:100%;padding:9px 14px 6px;box-sizing:border-box} became main.app, so .title .app falls back to UA defaults: the 6px foot
+*	*span.app	padding-left	14px	0px	D1 .app leak: HEAD's .app{width:100%;padding:9px 14px 6px;box-sizing:border-box} became main.app, so .title .app falls back to UA defaults: the left half
+*	*span.app	box-sizing	border-box	content-box	D1 .app leak: HEAD's .app{width:100%;padding:9px 14px 6px;box-sizing:border-box} became main.app, so .title .app falls back to UA defaults: the row name is content-box again
+*	*span.app	height	31px	16px	D1 .app leak: HEAD's .app{width:100%;padding:9px 14px 6px;box-sizing:border-box} became main.app, so .title .app falls back to UA defaults: 31 = 16px line + 9 + 6 padding; padding 0 leaves the 16px line box
+*	*span.app	rect.h	31	16	D1 .app leak: HEAD's .app{width:100%;padding:9px 14px 6px;box-sizing:border-box} became main.app, so .title .app falls back to UA defaults: the same 31 -> 16 border box
+*	*span.app	width	*	*	[cascade] D1 .app leak: HEAD's .app{width:100%;padding:9px 14px 6px;box-sizing:border-box} became main.app, so .title .app falls back to UA defaults: without width:100% the inline name is only as wide as its text (a text metric, so B is not closed-form)
+*	*span.app	rect.w	*	*	[cascade] D1 .app leak: HEAD's .app{width:100%;padding:9px 14px 6px;box-sizing:border-box} became main.app, so .title .app falls back to UA defaults: the same box, measured
+*	*span.app	rect.y	*	*	[cascade] D1 .app leak: HEAD's .app{width:100%;padding:9px 14px 6px;box-sizing:border-box} became main.app, so .title .app falls back to UA defaults: recentred inside a 3pt shorter row, (rowH-copyH)/2
+*	#panel-agents/div.row*/div.copy/div.title	height	31px	16px	D1 .app leak: HEAD's .app{width:100%;padding:9px 14px 6px;box-sizing:border-box} became main.app, so .title .app falls back to UA defaults: .title is the app name's line box and loses the same 15px
+*	#panel-agents/div.row*/div.copy/div.title	rect.h	31	16	D1 .app leak: HEAD's .app{width:100%;padding:9px 14px 6px;box-sizing:border-box} became main.app, so .title .app falls back to UA defaults: the same box, measured
+*	#panel-agents/div.row*/div.copy/div.title	rect.y	*	*	[cascade] D1 .app leak: HEAD's .app{width:100%;padding:9px 14px 6px;box-sizing:border-box} became main.app, so .title .app falls back to UA defaults: recentred in a shorter row
+*	#panel-agents/div.row*/div.copy	height	31px	16px	D1 .app leak: HEAD's .app{width:100%;padding:9px 14px 6px;box-sizing:border-box} became main.app, so .title .app falls back to UA defaults: .copy is the title block, 31 = 16+9+6
+*	#panel-agents/div.row*/div.copy	rect.h	31	16	D1 .app leak: HEAD's .app{width:100%;padding:9px 14px 6px;box-sizing:border-box} became main.app, so .title .app falls back to UA defaults: the same box, measured
+*	#panel-agents/div.row*/div.copy	rect.y	*	*	[cascade] D1 .app leak: HEAD's .app{width:100%;padding:9px 14px 6px;box-sizing:border-box} became main.app, so .title .app falls back to UA defaults: recentred in a shorter row
+*	#panel-agents/div.row*	height	*	*	[cascade] D1 .app leak: HEAD's .app{width:100%;padding:9px 14px 6px;box-sizing:border-box} became main.app, so .title .app falls back to UA defaults: a row is max(copy,glyph,actions)+12, so -3 where the glyph now decides and -15 where the two-line copy lost its padding
+*	#panel-agents/div.row*	rect.h	*	*	[cascade] D1 .app leak: HEAD's .app{width:100%;padding:9px 14px 6px;box-sizing:border-box} became main.app, so .title .app falls back to UA defaults: the same box, measured
+*	#panel-agents/div.row*	rect.y	*	*	[cascade] D1 .app leak: HEAD's .app{width:100%;padding:9px 14px 6px;box-sizing:border-box} became main.app, so .title .app falls back to UA defaults: the row and everything inside it moves: a row by the sum of the shrinkages above it, a child by its own re-centring
+*	#panel-agents/div.row*/div.copy/div.title/span.copyable.token	rect.x	*	*	[cascade] D1 .app leak: HEAD's .app{width:100%;padding:9px 14px 6px;box-sizing:border-box} became main.app, so .title .app falls back to UA defaults: the row's name no longer takes the row width, so its inline neighbours sit where the text ends
+*	#panel-agents/div.row*/div.copy/div.title/span.copyable.token/span.text	rect.x	*	*	[cascade] D1 .app leak: HEAD's .app{width:100%;padding:9px 14px 6px;box-sizing:border-box} became main.app, so .title .app falls back to UA defaults: the row's name no longer takes the row width, so its inline neighbours sit where the text ends
+*	#panel-agents	height	*	*	[cascade] D1 .app leak: HEAD's .app{width:100%;padding:9px 14px 6px;box-sizing:border-box} became main.app, so .title .app falls back to UA defaults: the panel is the sum of its rows' heights
+*	#panel-agents	rect.h	*	*	[cascade] D1 .app leak: HEAD's .app{width:100%;padding:9px 14px 6px;box-sizing:border-box} became main.app, so .title .app falls back to UA defaults: the same box, measured
+*	html	overflow-y	hidden	auto	D4 page half: html,body{overflow:hidden} became html,body{overflow-x:hidden}, so the page's own vertical overflow scrolls
+*	html/body	overflow-y	hidden	auto	D4 page half: the body half of the same rule
+*	html/body.about	overflow-y	hidden	auto	D4 page half: the same rule in about mode, where body carries .about
+00-*	#perms	padding-bottom	0px	8px	D5 #perms is now <section class=panel id=perms>, so .panel{padding-bottom:8px} applies
+00-*	#perms	margin-top	0px	8px	D5 the same .panel class, its top margin
+*	#perms	padding-bottom	0px	8px	D5 .panel{padding-bottom:8px} on the relocated card
+*	#perms	margin-top	0px	8px	D5 .panel{margin-top:8px} on the relocated card
+*	#perms	display	block	none	D5 a .panel shows only for its own state; with permissions fine there is no card, so the section is display:none instead of an empty full-width block
+*	#perms	width	352px	auto	D5 the hidden section has no used width
+*	#perms	height	0px	auto	D5 the hidden section has no used height
+*	#perms	rect.w	352	0	D5 the hidden section has no box
+*	#perms	rect.x	14	0	D5 the hidden section has no box
+*	#perms	rect.y	49	0	D5 the hidden section has no box
+00-*	#perms	rect.y	49	57	D5 with the card shown, .panel{margin-top:8px} moves it down 8
+00-*	#perms/div.perm	rect.y	49	57	D5 the same +8 on the card's first child
+00-*	#perms/div.perm/div	rect.y	55	63	D5 the same +8 (K6 changes this box's height, not its top)
+00-*	#perms/div.perm/div/img	rect.y	55	63	D5 the same +8 on the icon
+00-*	#perms/div.perm/div/img	display	inline	block	K6 .perm img{display:block}: the icon leaves the text baseline
+00-*	#perms/div.perm/div	height	41.078125px	38px	K6 the inline image's 3.078pt descender is gone: 41.078 - 3.078 = 38
+00-*	#perms/div.perm/div	rect.h	41.08	38	K6 the same -3.078
+00-*	#perms/div.perm	height	41.078125px	38px	K6 .perm is as tall as its tallest flex item, which was the 41.078 line box
+00-*	#perms/div.perm	rect.h	53.08	50	K6 41.078+12 padding -> 38+12
+00-*	#perms	height	80.078125px	77px	K6 the card's content height: .perm 41.078 -> 38, nothing else moved
+00-*	#perms	rect.h	80.08	85	D5+K6 the card's border box: 80.078 - 3.078 (K6) + 8 (D5 padding-bottom) = 85.0
+00-*	#perms/div.perm/div.perm-rows	rect.y	60.03	66.5	D5+K6 .perm is flex/align-items:center, so a centred item moves by half the 3.078 shrink: 60.03 + 8 - 1.539 = 66.49
+00-*	#perms/div.perm/div.perm-rows/div.perm-row*	rect.y	*	*	D5+K6 the rows follow .perm-rows: +6.47, and the second row likewise (76.03 + 8 - 1.539 = 82.49)
+00-*	#perms/div.perm-actions	rect.y	106.08	111	D5+K6 .perm-actions is below the flex row, so it takes the full shrink: 106.08 + 8 - 3.078 = 111.0
+00-*	#perms/div.perm-actions/button.small*	rect.y	106.08	111	D5+K6 the buttons follow .perm-actions
+00-*	#bridge	dzPermRect	{"height":41.08,"show":true,"width":38,"x":109.27,"y":55}	{"height":38,"show":true,"width":38,"x":109.27,"y":63}	D5+K6 the posted rect is the icon's box: y 55+8 = 63 (D5), height 41.078 -> 38 (K6)
+*	*button.small*	border-*-radius	5px	6px	U1 .small{border-radius:5px -> 6px}: the control corner, all four longhands
+*	*div.stat*	row-gap	10px	8px	U2 .stat{gap:10px -> var(--pad)=8px}: the stat block takes the field's label gap
+*	*div.stat*	column-gap	10px	8px	U2 the column half of the same gap
+*	*div.stat*	grid-template-columns	84px 258px	78px 266px	U2 .stat{7em 1fr} -> 78px 1fr: 7em of 12px is 84, and 84+258 = 78+266 = 342, so the value column takes the 6 the label gave up
+*	*div.stat*/div.k	width	84px	78px	U2 the label column is .size-label 78px, not 7em=84px
+*	*div.stat*/div.k	rect.w	84	78	U2 the same box, measured
+*	#stat-*	width	258px	266px	U2 the value column absorbs the 6px the label gave up
+*	#stat-*	rect.w	258	266	U2 the same box, measured
+*	#stat-*	rect.x	108	100	U2 the value starts where the label column ends: 84+10 -> 78+8, i.e. 8pt earlier
+*	#stat-*	rect.y	*	*	[cascade] U5 the value column follows its stat block down: +2 for the first block, then +4, +6, +8
+*	*div.value	font-size	11px	12px	U3 .field .value gains font-size:var(--font-small)=12px: the value takes the input's type
+*	*div.value	line-height	24px	25px	U3 .field .value{line-height:24px -> 25px}
+*	*div.value	height	24px	25px	U3 .field .value{height:24px -> 25px}: the input's own box
+*	*div.value	rect.h	24	25	U3 the same box, measured
+*	*input.value	font-size	11px	12px	U3 the bitrate/frame-rate input carries class=value, so it matches .field .value and takes the same 12px
+*	*input.value	line-height	24px	25px	U3 same rule, the line box
+*	*input.value	height	24px	25px	U3 same rule, the box
+*	*input.value	rect.h	24	25	U3 the same box, measured
+*	#panel-settings/div.field*	grid-template-rows	24px	25px	U3 cascade: the field's single grid row is sized by the value box
+*	#panel-settings/div.field*	height	24px	25px	U3 cascade: the field is that grid row
+*	#panel-settings/div.field*	rect.h	30	31	U3 cascade: 24+6 -> 25+6
+*	#panel-settings/div.field*	rect.y	*	*	[cascade] U3 each field starts 1pt lower than the one above it grew
+*	#panel-settings	height	178px	183px	U3 cascade: five value boxes gained 1pt each, so the settings panel is 5pt taller
+*	#panel-settings	rect.h	186	191	U3 cascade: the same, plus the panel's 8pt padding
+*	*button.linkish	font-weight	500	400	U4 .linkish is body weight, not button weight
+*	*button.linkish	width	*	*	[cascade] U4 a 400-weight label is 0.859pt narrower than a 500-weight one (a text metric)
+*	*button.linkish	rect.w	*	*	[cascade] U4 the same box, measured
+*	*span.art	width	26px	28px	U5 .display .art{26px -> var(--tile)=28px}: the display glyph is the same 28 as .glyph
+*	*span.art	height	26px	28px	U5 the same tile
+*	*span.art	border-*-radius	6px	7px	U5 .display .art corner 6 -> var(--tile-radius)=7
+*	*span.art	rect.w	26	28	U5 the same box, measured
+*	*span.art	rect.h	26	28	U5 the same box, measured
+*	*button.display*	height	40px	42px	U5 cascade: a one-line display row is the 28 tile + 14 padding, so 40 -> 42
+*	*button.display*	height	41px	43px	U5 cascade: a two-line display row is 26+15 -> 28+15
+*	*button.display*	rect.h	40	42	U5 the same box, measured
+*	*button.display*	rect.h	41	43	U5 the same box, measured
+*	*div.displays	height	81px	85px	U5 cascade: the two display rows grew 2pt each
+*	*div.displays	rect.h	83	87	U5 the same box plus its 2pt of border
+*	*div.displays*	rect.y	*	*	[cascade] U5 everything inside the display list moves by the 2pt each row above it gained
+*	*panel-remote*	rect.y	*	*	[cascade] U5 everything in the remote panel below the display list moves with it: the stat blocks by 2/4/6/8, the live card by 4
+*	*span.copy	width	274px	272px	U5 cascade: the tile took 2pt, so the text column gives up 2
+*	*span.copy	rect.w	274	272	U5 the same box, measured
+*	*span.copy	rect.x	*	*	[cascade] U5 the text column starts where the 28pt tile ends: +2
+*	*span.copy/span.title	width	274px	272px	U5 cascade: the title column follows the copy column
+*	*span.copy/span.title	rect.x	*	*	[cascade] U5 the title column starts where the 28pt tile ends: +2
+*	*span.copy/span.title	rect.w	*	*	[cascade] U5 the title column gives up the 2pt the tile took
+*	*span.copy/span.sub	width	274px	272px	U5 cascade: the sub column follows the copy column
+*	*span.copy/span.sub	rect.x	*	*	[cascade] U5 the sub column starts where the 28pt tile ends: +2
+*	*span.copy/span.sub	rect.w	*	*	[cascade] U5 the sub column gives up the 2pt the tile took
+*	#panel-remote	height	*	*	[cascade] U5 the panel is the sum of its blocks; the display list gained 4
+*	#panel-remote	rect.h	*	*	[cascade] U5 the same box, measured
+*	#panel-agents/div.empty.center	rect.h	33	25	U6 the empty line's own 8pt foot goes: 10 top + 15 line + 8 -> 10 + 15 + 0
+*	#panel-agents/div.empty.center	padding-bottom	8px	0px	U6 the empty state stops paying its foot twice: the panel already pads its bottom 8, and .panel > :last-child:not(.editor):not(.card) now outranks .empty.center's own padding:10px 0 8px
+*	#about-meta/span.dot	element	#about-meta/span.dot	-	U7 one separator element for the three spellings: .about-meta .dot is gone (HEAD spelled the same thing as .about-meta .dot{opacity:.45} and .mcp-line .sep{...})
+*	#about-meta/span.sep	element	-	#about-meta/span.sep	U7 the same unification, the survivor
+*	#panel-agents/div.row*/div.copy/div.title/span.bullet	element	#panel-agents/div.row*/div.copy/div.title/span.bullet	-	U7's third leg: the lease row used a private .title .bullet{color:var(--muted)} with a literal U+2022; it now calls the same separator(), so the old path is gone
+*	#panel-agents/div.row*/div.copy/div.title/span.sep	element	-	#panel-agents/div.row*/div.copy/div.title/span.sep	U7's third leg, the survivor: one element for all three spellings
+*	*span.sep	text	•	·	U7 the separator becomes U+00B7, the About meta's existing glyph (D11's correction: not U+2022). Only the MCP line's separator can show this: it exists on both pages at the same path. The lease row's separator is a NEW element, so its own text/advance/opacity are not comparable here - see the identity rows above and --match pos
+*	*span.sep	width	5.46875px	3.453125px	U7 U+00B7 advances 2.0156pt less than U+2022 AT THIS FONT SIZE (11.5px, the MCP line). The lease row inherits the title's larger size, so its advance is proportionally larger - measured by positional pairing at 6.0625 -> 3.796875 (delta -2.2656) - which is why no value line here can claim it
+*	*span.sep	rect.w	5.47	3.45	U7 the same advance at 11.5px, measured
+*	*div.mcp-line/span.name*	rect.x	*	*	[cascade] U7 the name after the separator starts 2.0156pt earlier
+*	html/body.about/main.app	position	relative	static	D6 body.about .app{position:relative} is gone: the About row anchors to the head, not to the page
+*	html/body.about/*/div.head	position	static	relative	D6 #about-inline's containing block becomes .head (40pt), so the row can centre on the head's axis
+*	#about-inline	width	380px	352px	D6 the overlay now fills the head's content box: 380 - 2*14 page padding = 352
+*	#about-inline	height	55px	40px	D6 55 was the whole app in about mode; 40 is the head
+*	#about-inline	rect.x	0	14	D6 the new containing block starts at the page's content edge
+*	#about-inline	rect.y	0	9	D6 the same, vertically: the 9px page padding
+*	#about-inline	rect.w	380	352	D6 the same box, measured
+*	#about-inline	rect.h	55	40	D6 the same box, measured
+*	#about-inline/div.about-row	rect.y	8.5	10	D6+K5 the row centres in the 40pt head: 9 + (40-38)/2 = 10, centre 29 = the head's centre (was 27.5)
+*	#about-inline/div.about-row/div.about-text	rect.y	15.5	17	D6+K5 the wordmark follows the row, +1.5
+*	*#about-icon	rect.y	8.5	10	D6+K5 the icon is the row's first child, the same +1.5
+*	#about-name	rect.y	15.5	17	D6+K5 the wordmark follows the row, +1.5
+*	*#about-meta	rect.y	26.47	27.97	D6+K5 the meta follows the row, +1.5
+*	#about-meta/span	rect.y	26.47	27.97	D6+K5 same, the meta's first span
+*	*#about-meta/button.linkish	rect.y	26.47	27.97	D6+K5 same, the GitHub link
+*	#about-inline/div.about-row	rect.x	*	*	[cascade] D6+U4+U7 the row is recentred on the head axis and its text boxes re-measured after U4's weight and U7's separator
+*	#about-inline/div.about-row	width	*	*	[cascade] D6+U4+U7 the same boxes, their intrinsic widths re-measured after U4's weight and U7's separator
+*	#about-inline/div.about-row	rect.w	*	*	[cascade] D6+U4+U7 the same boxes, measured
+*	#about-inline/div.about-row/div.about-text	rect.x	*	*	[cascade] D6+U4+U7 the row is recentred on the head axis and its text boxes re-measured after U4's weight and U7's separator
+*	#about-inline/div.about-row/div.about-text	width	*	*	[cascade] D6+U4+U7 the same boxes, their intrinsic widths re-measured after U4's weight and U7's separator
+*	#about-inline/div.about-row/div.about-text	rect.w	*	*	[cascade] D6+U4+U7 the same boxes, measured
+*	*#about-icon	rect.x	*	*	[cascade] D6+U4+U7 the row is recentred on the head axis and its text boxes re-measured after U4's weight and U7's separator
+*	#about-name	rect.x	*	*	[cascade] D6+U4+U7 the row is recentred on the head axis and its text boxes re-measured after U4's weight and U7's separator
+*	*#about-meta	rect.x	*	*	[cascade] D6+U4+U7 the row is recentred on the head axis and its text boxes re-measured after U4's weight and U7's separator
+*	*#about-meta	width	*	*	[cascade] D6+U4+U7 the same boxes, their intrinsic widths re-measured after U4's weight and U7's separator
+*	*#about-meta	rect.w	*	*	[cascade] D6+U4+U7 the same boxes, measured
+*	#about-meta/span	rect.x	*	*	[cascade] D6+U4+U7 the row is recentred on the head axis and its text boxes re-measured after U4's weight and U7's separator
+*	*#about-meta/button.linkish	rect.x	*	*	[cascade] D6+U4+U7 the row is recentred on the head axis and its text boxes re-measured after U4's weight and U7's separator
+*	#bridge	dzAboutIcon	*	*	[cascade] D6+U4 the posted rect is #about-icon's box: D6 moved it 1.5 down and the recentred row 0.43 right
+15-*	#panel-agents	display	none	block	K3 permissions regained used to leave #panel-agents hidden; the permitted state now shows its panel
+15-*	#panel-agents	width	auto	352px	K3 the panel has a box again once the permitted state renders it
+15-*	#panel-agents	rect.x	0	14	K3 the same box
+15-*	#panel-agents	rect.y	0	57	K3 9 page padding + 40 head + 8 panel margin = 57
+15-*	#panel-agents	rect.w	0	352	K3 the same box
+15-*	#panel-agents/div.empty.center*	width	auto	352px	K3 the empty line inside the panel that is shown again
+15-*	#panel-agents/div.empty.center*	height	auto	15px	K3 the same, its line box
+15-*	#panel-agents/div.empty.center*	rect.x	0	14	K3 the same box
+15-*	#panel-agents/div.empty.center*	rect.y	0	57	K3 9 page + 40 head + 8 panel margin = 57
+15-*	#panel-agents/div.empty.center*	rect.w	0	352	K3 the same box
+15-*	#panel-agents/div.empty.center*	rect.h	0	25	K3 15 line + 10 top padding + 0 foot (U6) = 25
+15-*	*span.copyable.prompt*	rect.x	0	*	K3 the prompt had no box while the panel was hidden; B is its own text position
+15-*	*span.copyable.prompt*	rect.y	0	*	K3 the same
+15-*	*span.copyable.prompt*	rect.w	0	*	K3 the same, its text width
+15-*	*span.copyable.prompt*	rect.h	0	*	K3 the same, its line box
+05-*	#panel-agents/div.card	padding-bottom	0px	8px	K7 .panel > :last-child no longer zeroes a card's bottom padding: the card ends this panel and keeps .card{padding:8px 10px}
+06-*	#panel-agents/div.card	padding-bottom	0px	8px	K7 .panel > :last-child no longer zeroes a card's bottom padding: the card ends this panel and keeps .card{padding:8px 10px}
+13-about-mid-flight	*#about-icon	opacity	*	0.732069	K9 fadeAboutContent(false,0) is 0ms now, so the open fade starts at opacity 0 and the 220ms ease-out is at 120/220 = 0.732069 when the frame freezes; HEAD's A is wherever its 200ms fade-out had got to, so A is not closed-form
+13-about-mid-flight	*#about-meta	opacity	*	0.732069	K9 fadeAboutContent(false,0) is 0ms now, so the open fade starts at opacity 0 and the 220ms ease-out is at 120/220 = 0.732069 when the frame freezes; HEAD's A is wherever its 200ms fade-out had got to, so A is not closed-form
+14-about-flight-40ms	*#about-icon	opacity	*	0.282321	K9 fadeAboutContent(false,0) is 0ms now, so the open fade starts at opacity 0 and the 220ms ease-out is at 40/220 = 0.282321 when the frame freezes; HEAD's A is wherever its 200ms fade-out had got to, so A is not closed-form
+14-about-flight-40ms	*#about-meta	opacity	*	0.282321	K9 fadeAboutContent(false,0) is 0ms now, so the open fade starts at opacity 0 and the 220ms ease-out is at 40/220 = 0.282321 when the frame freezes; HEAD's A is wherever its 200ms fade-out had got to, so A is not closed-form
+10-*	#panel-settings/div.field*/button.small.primary	element	#panel-settings/div.field*/button.small.primary	-	K13 the Apply button must survive refresh(true), so it leaves the rebuilt field and takes a stable id
+10-*	#apply-settings	element	-	#apply-settings	K13 the same move, the far end of it
+11-*	#panel-settings/div.field*/button.small.primary	element	#panel-settings/div.field*/button.small.primary	-	K13 the Apply button must survive refresh(true), so it leaves the rebuilt field and takes a stable id
+11-*	#apply-settings	element	-	#apply-settings	K13 the same move, the far end of it
+21-*	#panel-settings/div.field*/button.small.primary	element	#panel-settings/div.field*/button.small.primary	-	K13 the Apply button must survive refresh(true), so it leaves the rebuilt field and takes a stable id
+21-*	#apply-settings	element	-	#apply-settings	K13 the same move, the far end of it
+*	#panel-settings/div.field*/div.sub	height	12px	24px	D10 the parity line wraps now, so its box is two 12pt lines instead of one
+*	#panel-settings/div.field*/div.sub	rect.h	12	24	D10 the same box, measured
+*	#panel-settings/div.field*/div.sub	white-space	nowrap	normal	D10 .field .sub{white-space:normal} for that one field; .sub keeps its ellipsis everywhere else
+0[56]-*	#panel-agents/div.card/div.sub	element	#panel-agents/div.card/div.sub	-	D13 the foreground-request sentence is a .note (line-height 1.35) instead of a one-line ellipsised .sub, so the card grows 5.546875pt: the element is re-classed, so the old path is gone
+0[56]-*	#panel-agents/div.card/div.note	element	-	#panel-agents/div.card/div.note	D13 the foreground-request sentence is a .note (line-height 1.35) instead of a one-line ellipsised .sub, so the card grows 5.546875pt: and the new path exists (same box, taller line)
+05-*	#panel-agents/div.card	height	39px	44.546875px	D13 the foreground-request sentence is a .note (line-height 1.35) instead of a one-line ellipsised .sub, so the card grows 5.546875pt: 39 + 5.546875, with the card's own content unchanged by anything else
+06-*	#panel-agents/div.card	height	35px	40.546875px	D13 the foreground-request sentence is a .note (line-height 1.35) instead of a one-line ellipsised .sub, so the card grows 5.546875pt: 35 + 5.546875
+05-*	#panel-agents/div.card	rect.h	47	60.55	D13 the foreground-request sentence is a .note (line-height 1.35) instead of a one-line ellipsised .sub, so the card grows 5.546875pt + K7: 47 + 8 (the card keeps its bottom padding) + 5.546875 = 60.546875
+06-*	#panel-agents/div.card	rect.h	43	56.55	D13 the foreground-request sentence is a .note (line-height 1.35) instead of a one-line ellipsised .sub, so the card grows 5.546875pt + K7: 43 + 8 + 5.546875 = 56.546875
+05-*	#panel-agents/div.card	rect.y	157	139	D1 puts the card higher first: the two lease rows above it shrank 3 and 15, so 157-18 = 139 (D13 does not move the card's top)
+05-*	#panel-agents/div.card/div.perm-actions*	rect.y	181	168.55	D13 the foreground-request sentence is a .note (line-height 1.35) instead of a one-line ellipsised .sub, so the card grows 5.546875pt: the block below the note: 181 - 18 (D1) + 5.546875 = 168.546875
+06-*	#panel-agents/div.card*/button.small.destructive	rect.y	110	115.55	D13 the foreground-request sentence is a .note (line-height 1.35) instead of a one-line ellipsised .sub, so the card grows 5.546875pt: the button below the note: 110 + 5.546875 = 115.546875
+*	#panel-remote/div.actions-row/button.secondary*	element	#panel-remote/div.actions-row/button.secondary*	-	D15 a class whose rule no longer exists is removed with its last uses: .secondary's rule only restated button's own background, so these are the same elements with a new path - no box moves, no property changes, no pixels: the old path is gone (two buttons in 07/08/19/20, one in 09/17)
+*	#panel-remote/div.actions-row/button*	element	-	#panel-remote/div.actions-row/button*	D15 a class whose rule no longer exists is removed with its last uses: .secondary's rule only restated button's own background, so these are the same elements with a new path - no box moves, no property changes, no pixels: and the same elements appear without the dead class; the [n] appears only because dropping a class changes the sibling signature
+*	#panel-remote/div.row*/div.copy/div.title	text	Studio	""	D14 the saved-host alias and the connected profile name are wrapped in a span.name so the shared .title .name ellipsis applies (markup re-attribution, no box moves): the title's own text node moves into the child span, so the title's own text is the empty string and nothing else about it changes
+*	#panel-remote/div.row*/div.copy/div.title	text	Mini	""	D14 the saved-host alias and the connected profile name are wrapped in a span.name so the shared .title .name ellipsis applies (markup re-attribution, no box moves): the same for the second host
+*	#panel-remote/div.card.live*/div.copy/div.title	text	Studio	""	D14 the saved-host alias and the connected profile name are wrapped in a span.name so the shared .title .name ellipsis applies (markup re-attribution, no box moves): the same for the connected profile name
+*	#panel-remote/div.row*/div.copy/div.title/span.name	element	-	#panel-remote/div.row*/div.copy/div.title/span.name	D14 the saved-host alias and the connected profile name are wrapped in a span.name so the shared .title .name ellipsis applies (markup re-attribution, no box moves): the new element holding the text
+*	#panel-remote/div.card.live*/div.copy/div.title/span.name	element	-	#panel-remote/div.card.live*/div.copy/div.title/span.name	D14 the saved-host alias and the connected profile name are wrapped in a span.name so the shared .title .name ellipsis applies (markup re-attribution, no box moves): the same for the profile name
+00-*	html*	height	135.078125px	148px	page height: 135.078125 + 8 (D5 margin-top) + 8 (D5 padding-bottom) - 3.078125 (K6 descender) = 148
+00-*	html*	rect.h	135.08	148	[cascade] the same page height, measured on the page's three boxes
+00-*	#bridge	dzHeight	136	148	the page posts ceil(content height): 135.078125 + 8 (D5 margin-top) + 8 (D5 padding-bottom) - 3.078125 (K6 descender) = 148
+01-*	html*	height	104px	96px	page height: 104 - 8 (U6 drops the empty line's own foot padding)
+01-*	html*	rect.h	104	96	[cascade] the same page height, measured on the page's three boxes
+01-*	#bridge	dzHeight	104	96	the page posts ceil(content height): 104 - 8 (U6 drops the empty line's own foot padding)
+02-*	html*	height	108px	105px	page height: 108 - 3 (D1: the row is the glyph's 28+12 again, not the copy's 31+12)
+02-*	html*	rect.h	108	105	[cascade] the same page height, measured on the page's three boxes
+02-*	#bridge	dzHeight	108	105	the page posts ceil(content height): 108 - 3 (D1: the row is the glyph's 28+12 again, not the copy's 31+12)
+03-*	html*	height	178px	148px	page height: 178 - 30 (D1: two two-line rows, each 57-42)
+03-*	html*	rect.h	178	148	[cascade] the same page height, measured on the page's three boxes
+03-*	#bridge	dzHeight	178	148	the page posts ceil(content height): 178 - 30 (D1: two two-line rows, each 57-42)
+04-*	html*	height	631px	559px	page height: 631 - 72 (D1: nine one-line rows at -3 and three two-line rows at -15 = 27+45)
+04-*	html*	rect.h	631	559	[cascade] the same page height, measured on the page's three boxes
+04-*	#bridge	dzHeight	631	559	the page posts ceil(content height): 631 - 72 (D1: nine one-line rows at -3 and three two-line rows at -15 = 27+45)
+08-*	html*	height	276px	280px	page height: 276 + 4 (U5: two display rows +2 each)
+08-*	html*	rect.h	276	280	[cascade] the same page height, measured on the page's three boxes
+08-*	#bridge	dzHeight	276	280	the page posts ceil(content height): 276 + 4 (U5: two display rows +2 each)
+09-*	html*	height	327px	331px	page height: 327 + 4 (U5: the same two display rows)
+09-*	html*	rect.h	327	331	[cascade] the same page height, measured on the page's three boxes
+09-*	#bridge	dzHeight	327	331	the page posts ceil(content height): 327 + 4 (U5: the same two display rows)
+11-*	html*	height	249px	254px	page height: 249 + 5 (U3: five value boxes 24 -> 25)
+11-*	html*	rect.h	249	254	[cascade] the same page height, measured on the page's three boxes
+11-*	#bridge	dzHeight	249	254	the page posts ceil(content height): 249 + 5 (U3: five value boxes 24 -> 25)
+15-*	html*	height	55px	96px	page height: 55 + 41 (K3: the 33pt panel it now shows plus its 8pt top margin, 8+25+8 = 41)
+15-*	html*	rect.h	55	96	[cascade] the same page height, measured on the page's three boxes
+15-*	#bridge	dzHeight	55	96	the page posts ceil(content height): 55 + 41 (K3: the 33pt panel it now shows plus its 8pt top margin, 8+25+8 = 41)
+16-*	html*	height	1159px	1051px	page height: 1159 - 108 (D1: twenty-one one-line rows at -3 and three two-line rows at -15 = 63+45)
+16-*	html*	rect.h	1159	1051	[cascade] the same page height, measured on the page's three boxes
+16-*	#bridge	dzHeight	1159	1051	the page posts ceil(content height): 1159 - 108 (D1: twenty-one one-line rows at -3 and three two-line rows at -15 = 63+45)
+17-*	html*	height	336.75px	340.75px	page height: 336.75 + 4 (U5: the same two display rows)
+17-*	html*	rect.h	336.75	340.75	[cascade] the same page height, measured on the page's three boxes
+17-*	#bridge	dzHeight	337	341	the page posts ceil(content height): 336.75 + 4 (U5: the same two display rows)
+18-*	html*	height	108px	105px	page height: 108 - 3 (D1, one one-line row)
+18-*	html*	rect.h	108	105	[cascade] the same page height, measured on the page's three boxes
+18-*	#bridge	dzHeight	108	105	the page posts ceil(content height): 108 - 3 (D1, one one-line row)
+21-*	html*	height	249px	254px	page height: 249 + 5 (U3: five value boxes 24 -> 25)
+21-*	html*	rect.h	249	254	[cascade] the same page height, measured on the page's three boxes
+21-*	#bridge	dzHeight	249	254	the page posts ceil(content height): 249 + 5 (U3: five value boxes 24 -> 25)
+05-*	html*	height	218px	213.546875px	page height: 218 - 18 (D1: two lease rows) + 8 (K7: the card keeps its padding) + 5.546875 (D13: the note)
+05-*	html*	rect.h	218	213.55	[cascade] the same page height, measured on the page's three boxes
+05-*	#bridge	dzHeight	218	214	the page posts ceil(content height): 218 - 18 (D1: two lease rows) + 8 (K7: the card keeps its padding) + 5.546875 (D13: the note)
+06-*	html*	height	147px	160.546875px	page height: 147 + 8 (K7: the card keeps its padding) + 5.546875 (D13: the note)
+06-*	html*	rect.h	147	160.55	[cascade] the same page height, measured on the page's three boxes
+06-*	#bridge	dzHeight	147	161	the page posts ceil(content height): 147 + 8 (K7: the card keeps its padding) + 5.546875 (D13: the note)

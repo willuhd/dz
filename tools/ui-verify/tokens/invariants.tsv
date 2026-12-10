@@ -1,0 +1,53 @@
+# dz token invariants - the properties the token pass must not move.
+# columns: group <TAB> selector <TAB> property
+# selector * means every element in the document, in document order.
+# diffcheck.sh reads this file to decide what "computed value" means here.
+E1-type	*	font-family
+E1-type	*	font-size
+E1-type	*	font-weight
+E1-type	*	font-style
+E1-type	*	letter-spacing
+E1-type	*	line-height
+E1-type	*	text-transform
+E1-type	*	text-align
+E1-type	*	font-variant-numeric
+E1-type	*	white-space
+E2-box	*	width
+E2-box	*	height
+E2-box	*	min-width
+E2-box	*	min-height
+E2-box	*	box-sizing
+E2-box	*	display
+E3-space	*	padding-top
+E3-space	*	padding-right
+E3-space	*	padding-bottom
+E3-space	*	padding-left
+E3-space	*	margin-top
+E3-space	*	margin-right
+E3-space	*	margin-bottom
+E3-space	*	margin-left
+E3-space	*	row-gap
+E3-space	*	column-gap
+E4-shape	*	border-top-width
+E4-shape	*	border-right-width
+E4-shape	*	border-bottom-width
+E4-shape	*	border-left-width
+E4-shape	*	border-top-left-radius
+E4-shape	*	border-top-right-radius
+E4-shape	*	border-bottom-right-radius
+E4-shape	*	border-bottom-left-radius
+E4-shape	*	outline-width
+E4-shape	*	outline-offset
+E4-shape	*	grid-template-columns
+E4-shape	*	grid-template-rows
+E5-paint	*	color
+E5-paint	*	background-color
+E5-paint	*	opacity
+E5-paint	*	border-top-color
+E5-paint	*	border-bottom-color
+E5-paint	*	visibility
+E5-paint	*	accent-color
+E6-geom	*	transform
+E6-geom	*	transition-property
+E6-geom	*	transition-duration
+E6-geom	*	transition-timing-function

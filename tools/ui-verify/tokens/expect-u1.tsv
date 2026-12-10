@@ -1,0 +1,15 @@
+# renderdiff expectations - the differences a caller intends, and nothing else.
+#
+#   state <TAB> element <TAB> property <TAB> A <TAB> B [<TAB> note]
+#
+# Every field is an fnmatch glob matched against the row as printed ('*' spans
+# '/' too). Leave A or B as '*' to accept any value. The note is echoed on every
+# row the line claims, so the table says which decision owns the row. A row no
+# line claims is (c1) - an unintended difference. A line that claims no row is
+# (c2) - an intended change that did not happen. Both are UNEXPECTED.
+#
+# This file is the whole of U1 from unifications.md: .small gets the control
+# corner, 5px -> 6px, on the four corners of every rendered .small button. It
+# says nothing about any other property, so if U1 moves anything else the run is
+# (c) and the extra row is printed.
+*	*button.small*	border-*-radius	5px	6px	U1 .small gets the control corner (5 -> 6)

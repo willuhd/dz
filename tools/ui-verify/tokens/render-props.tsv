@@ -1,0 +1,83 @@
+# renderdiff invariants - the per-element properties a rewrite must not move.
+# columns: group <TAB> selector <TAB> property     (selector * = every element)
+#
+# E1-E6 are invariants.tsv verbatim: the property set diffcheck.sh already proved
+# the token pass does not move, so renderdiff and diffcheck mean the same thing by
+# "invariant". E7-E9 are what a rewrite can ALSO change and a reviewer must see:
+# flow and clipping (D10 is a wrapping/ellipsis decision), borders and effects,
+# the element's own label text, and the three bridge events the native side reads.
+# renderdiff.py reads this file; reorder it freely, it is the property order in
+# the table and in diff.json.
+
+E1-type	*	font-family
+E1-type	*	font-size
+E1-type	*	font-weight
+E1-type	*	font-style
+E1-type	*	letter-spacing
+E1-type	*	line-height
+E1-type	*	text-transform
+E1-type	*	text-align
+E1-type	*	font-variant-numeric
+E1-type	*	white-space
+E2-box	*	width
+E2-box	*	height
+E2-box	*	min-width
+E2-box	*	min-height
+E2-box	*	box-sizing
+E2-box	*	display
+E3-space	*	padding-top
+E3-space	*	padding-right
+E3-space	*	padding-bottom
+E3-space	*	padding-left
+E3-space	*	margin-top
+E3-space	*	margin-right
+E3-space	*	margin-bottom
+E3-space	*	margin-left
+E3-space	*	row-gap
+E3-space	*	column-gap
+E4-shape	*	border-top-width
+E4-shape	*	border-right-width
+E4-shape	*	border-bottom-width
+E4-shape	*	border-left-width
+E4-shape	*	border-top-left-radius
+E4-shape	*	border-top-right-radius
+E4-shape	*	border-bottom-right-radius
+E4-shape	*	border-bottom-left-radius
+E4-shape	*	outline-width
+E4-shape	*	outline-offset
+E4-shape	*	grid-template-columns
+E4-shape	*	grid-template-rows
+E5-paint	*	color
+E5-paint	*	background-color
+E5-paint	*	opacity
+E5-paint	*	border-top-color
+E5-paint	*	border-bottom-color
+E5-paint	*	visibility
+E5-paint	*	accent-color
+E6-geom	*	transform
+E6-geom	*	transition-property
+E6-geom	*	transition-duration
+E6-geom	*	transition-timing-function
+E7-render	*	overflow-x
+E7-render	*	overflow-y
+E7-render	*	text-overflow
+E7-render	*	position
+E7-render	*	z-index
+E7-render	*	justify-content
+E7-render	*	align-items
+E7-render	*	align-content
+E7-render	*	flex-direction
+E7-render	*	border-top-style
+E7-render	*	border-right-style
+E7-render	*	border-bottom-style
+E7-render	*	border-left-style
+E7-render	*	border-left-color
+E7-render	*	border-right-color
+E7-render	*	outline-style
+E7-render	*	box-shadow
+E7-render	*	filter
+E7-render	*	backdrop-filter
+E8-text	*	text
+E9-bridge	#bridge	dzHeight
+E9-bridge	#bridge	dzPermRect
+E9-bridge	#bridge	dzAboutIcon
