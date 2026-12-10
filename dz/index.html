@@ -1,7 +1,9 @@
+<!-- GENERATED PAGE - do not edit. dz/index.html is built by scripts/gen-index-html.py from dz/ui/panel.html + dz/ui/ui.css + dz/ui/ui.js; edit those three and run sh scripts/build-ui.sh. -->
 <!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8"><meta name="color-scheme" content="light dark">
 <title>dz</title>
 <style>
+/* dz/ui/ui.css - the whole stylesheet: everything that used to sit in the page's style block. */
   :root{
     --hairline: rgba(127,127,127,.20);
     --muted: rgba(127,127,127,.62);
@@ -10,7 +12,7 @@
     --field: rgba(255,255,255,.06);
     /* Values that repeat, named for the job they do. A value used once or twice
        stays a literal where it is used. */
-    --accent:#0a84ff; --danger:#ff453a;
+    --accent:#0a84ff; --danger:#ff453a; --ok:#30d158;
     --gap:6px; --pad:8px; --gutter:9px;
     --control-radius:6px; --tile-radius:7px; --box-radius:8px;
     --font-small:12px; --control-height:23px; --app-icon:38px; --tile:28px;
@@ -24,6 +26,11 @@
       --field: color-mix(in srgb, CanvasText 5%, transparent);
     }
   }
+  /* Two meanings, two colours, and only one of them cannot survive the light
+     material: the granted green measures 1.26:1 at mid and is under the 3:1
+     floor at every backdrop (u2), so it alone carries a light-block value, the
+     same green at 46% of its channels; dark keeps the system one. */
+  @media (prefers-color-scheme: light){ :root{ --ok:#166028 } }
   html,body{min-height:0;height:auto;margin:0;padding:0;background:transparent;overflow-x:hidden}
   body{font:13px -apple-system,BlinkMacSystemFont,"SF Pro Text",sans-serif;color:CanvasText;user-select:none;-webkit-user-select:none;cursor:default}
   main.app{width:100%;padding:9px 14px 6px;box-sizing:border-box}
@@ -155,7 +162,7 @@
   .perm img{display:block;width:var(--app-icon);height:var(--app-icon);border-radius:9px}
   .perm-rows{display:flex;flex-direction:column;gap:1px;font-size:var(--font-small);color:var(--muted)}
   .perm-row{display:flex;align-items:center;gap:var(--gap)}
-  .perm-row .ok{color:#30d158}.perm-row .bad{color:var(--danger)}
+  .perm-row .ok{color:var(--ok)}.perm-row .bad{color:var(--danger)}
   .perm-actions{display:flex;gap:var(--pad);justify-content:center;margin-top:4px}
 </style></head><body>
 <main class="app">
@@ -175,6 +182,7 @@
   <section class="panel" id="panel-settings" role="tabpanel" hidden></section>
 </main>
 <script>
+// dz/ui/ui.js - the whole behaviour: everything that used to sit in the page's script block.
 let state = null;
 let lastSig = "";
 let lastHeight = 0;
@@ -184,9 +192,17 @@ let tab = "agents";
 let shareDisplays = [];
 let editor = null;
 let deleting = null;
-const draft = { settings: {} };
+// What the panel is showing and the host has not been told yet. `cap` is the
+// number behind the Bitrate slider's Auto stop and outlives an Apply: it is the
+// page's memory of the user's number, not a copy of the host's report.
+const draft = { settings: {}, cap: 0, adaptive: false, anchor: null };
 // What Apply did outlives the repaint that follows it; so does why it failed.
 let applyNotice = null, applyError = '';
+// And whether one is running. The confirmation loop polls the host for a couple
+// of seconds, and a repaint inside that window rebuilds the row - so the state has
+// to outlive the node. Held only by the button, a re-enabled replacement would take
+// a second click and send the host a second time.
+let applying = false;
 const $ = id => document.getElementById(id);
 const DEFAULT_PORT = 3060, portInForce = s => s.port || DEFAULT_PORT;
 // applyError is the last Apply's verdict, so it lives exactly as long as that
@@ -757,43 +773,121 @@ const statId = k => 'stat-' + k.toLowerCase().replace(/[^a-z]/g,'');
 
 // One control for every range: label, slider, value - a number input where it can be
 // typed, a painted div where it cannot. Every row reads the draft first.
+//
+// `zero` names a bottom stop that is a mode rather than a number (the Bitrate
+// slider's Adaptive): the box says the word there and shows the figure
+// everywhere else, and the two are one grid cell, so nothing moves when it
+// changes. `onSet` hears the new value where a row needs to remember it.
 function rangeRow(o){
   const key = o.key, paint = o.format || String;
-  const shown = draft.settings[key] !== undefined ? draft.settings[key] : o.value;
+  // The stop this row is on: the draft first, the state's number otherwise.
+  const inForce = () => draft.settings[key] !== undefined ? draft.settings[key] : o.value;
+  const shown = inForce();
   const range = el('input'); range.type='range';
   range.min=String(o.min); range.max=String(o.max); range.step=String(o.step); range.value=String(shown);
+  const set = v => { setDraft(key, v); if (o.onSet) o.onSet(v); };
+  // What this row can express at all: a typed number below its floor is not a
+  // smaller stop, it is no stop - and the floor is the one the host accepts.
+  const canExpress = v => Number.isFinite(v) && v >= o.min;
+  // A zero stop is the mode of a number that can be typed, so it only exists
+  // where there is a box to put the word in.
+  const word = o.typed === undefined || o.zero === undefined ? null : el('div','value', o.zero);
   let field;
+  const settle = v => { if (word) { field.hidden = v === 0; word.hidden = v !== 0; } };
   if (o.typed === undefined) {
     field = el('div','value', paint(shown));
   } else {
     field = el('input'); field.type='number'; field.className='value';
     field.min=String(o.min); field.max=String(o.typed); field.step=String(o.step); field.value=String(shown);
+    // valueAsNumber, not Number(value): an emptied box is NaN here and 0 there,
+    // and a box with no number in it must not read as the zero stop.
     field.addEventListener('input', ()=>{
-      const v = Number(field.value);
-      if (!Number.isFinite(v)) return;
-      setDraft(key, v);
-      // Typed outside the slider's range, the range moves to the value: clamping
-      // what someone typed would throw their number away without saying so.
-      range.min = field.min = String(Math.min(o.min, v));
+      const v = field.valueAsNumber;
+      if (!canExpress(v)) return;
+      set(v);
+      // Typed above the slider's max, the range moves to the value: clamping what
+      // someone typed would throw their number away without saying so. There is no
+      // smaller stop below the floor to move to, so a value under it is not admitted
+      // instead (and the box is put back on blur, below).
       range.max = String(Math.max(o.max, v));
       field.max = String(Math.max(o.typed, v));
       range.value = String(v);
+      // Settled on every admitted value, the zero stop included: 0 IS the mode, so
+      // the row has to say the word from the first digit rather than from the blur.
+      settle(v);
+    });
+    // A box left holding something this row will not send - empty, not a number, or
+    // under the floor - is put back on the stop that is in force: what it shows is
+    // then exactly what Apply sends.
+    field.addEventListener('change', ()=>{
+      const v = field.valueAsNumber;
+      if (canExpress(v)) { settle(v); return; }
+      const on = inForce();
+      field.value = String(on);
+      settle(on);
     });
   }
+  settle(shown);
   range.addEventListener('input', ()=>{
     const v = Number(range.value);
-    setDraft(key, v);
+    set(v);
     if (o.typed === undefined) field.textContent = paint(v); else field.value = String(v);
+    settle(v);
   });
   const row = el('div','field');
   row.append(el('div','label', o.label), range, field);
+  if (word) row.append(word);
   return row;
 }
+
+// Bitrate is the user's number, and Adaptive is the far-left stop of the same
+// slider: 0 means the host may scale the encoder below the cap, and every other
+// stop IS the cap. That floor is fixed - a typed number may only grow the top,
+// never move the bottom - so no stop this row can express is one the host would
+// have to refuse. The control shows the mode and never the live rate - the
+// Remote tab's own Bitrate row reports that, from the host's counters - so
+// nothing the host reports can move this thumb.
+const BITRATE = { min: 0, max: 10, step: 0.5 };
+// bits/s -> the Mbps the slider counts in. Named for the unit it converts: the
+// row's grid is a separate fact, put on the number by snapToStep below.
+const mbps = bits => (bits || 0) / 1000000;
+// The row's own grid. A number off it would leave the box and the thumb a step
+// apart, so anything seeded onto the control is snapped to it first.
+const snapToStep = (v, step) => Math.round(v / step) * step;
+// The settings a session owns. The MCP port is this machine's own, not the
+// host's, so it is not one of them and survives the sessions.
+const SESSION_KEYS = ['resolutionScale', 'bitrate', 'frameRate', 'audioKbps'];
+// One session's profile seeds the control, once. After that the control is the
+// page's: a repaint, a retune, or a host that steps its own encoder down may
+// not move it.
+function seedBitrate(sess, stream){
+  const anchor = (sess.hostId || '') + '|' + (sess.profileName || '');
+  if (draft.anchor === anchor) return;
+  // A different session is a different host's profile: a number dragged or typed
+  // against the last one is not this one's, and it would be applied here if it
+  // stayed. The draft is the page's, the session is the anchor.
+  for (const k of SESSION_KEYS) delete draft.settings[k];
+  // On the control's own grid, so the box and the thumb cannot disagree about a
+  // number the row has no stop for.
+  const cap = snapToStep(mbps(stream.bitrate), BITRATE.step);
+  draft.anchor = anchor;
+  // A profile with no number in it has no cap, and the smallest honest one is
+  // the slider's own first step - not a default invented above it.
+  draft.cap = cap > 0 ? cap : BITRATE.step;
+  draft.adaptive = !!stream.adaptive;
+}
+// Where the thumb stands: what the draft says while it is being moved, and the
+// policy the page last had in between.
+const bitrateStop = () => draft.settings.bitrate !== undefined
+  ? Number(draft.settings.bitrate)
+  : (draft.adaptive ? 0 : draft.cap);
 
 function renderSettings(s){
   const P = $('panel-settings'); P.replaceChildren();
   const sess = s.session || {role:'idle'};
   const client = sess.role === 'client';
+  // Nothing is connected: the next session seeds the bitrate control afresh.
+  if (!client) draft.anchor = null;
 
   const stream = sess.settings || s.stream || {};
   const hostState = sess.hostState || null;
@@ -812,12 +906,16 @@ function renderSettings(s){
   if (client && display) P.append(rangeRow({label:'Resolution', min:25, max:100, step:5,
     key:'resolutionScale', value:scaleNow, format:atScale}));
 
-  let bitrate = 0, fps = 0, audio = 0;
+  let fps = 0, audio = 0;
   if (client) {
-    bitrate = Math.round((stream.bitrate || 8000000) / 100000) / 10;
+    seedBitrate(sess, stream);
     fps = stream.frameRate || 60;
     audio = stream.audioKbps === 0 ? 0 : (stream.audioKbps || 96);
-    P.append(rangeRow({label:'Bitrate', min:0.5, max:10, step:0.5, key:'bitrate', value:bitrate, typed:200}),
+    // The min is 0 because 0 is Adaptive; the cap rides behind the stop so a
+    // user who leaves the slider there still has a number to send.
+    P.append(rangeRow({label:'Bitrate', min:BITRATE.min, max:BITRATE.max, step:BITRATE.step,
+                       key:'bitrate', value:bitrateStop(), typed:200, zero:'Auto',
+                       onSet: v => { if (v > 0) draft.cap = v; }}),
              rangeRow({label:'Frame rate', min:5, max:60, step:1, key:'frameRate', value:fps, typed:240}),
              rangeRow({label:'Audio rate', min:0, max:448, step:16, key:'audioKbps', value:audio,
                        format:n => n === 0 ? 'off' : n + ' kbps'}));
@@ -839,14 +937,22 @@ function renderSettings(s){
   const port = el('input'); port.type='number'; port.min='1024'; port.max='65535';
   port.value = String(draft.settings.port !== undefined ? draft.settings.port : portInForce(s));
   port.addEventListener('input', ()=>{ setDraft('port', Number(port.value)); });
-  const apply = button(applyNotice ? applyNotice.text : 'Apply',
-    'small' + (applyNotice ? (applyNotice.ok ? '' : ' destructive') : ' primary'), () => applySettings());
-  apply.id = 'apply-settings'; apply.disabled = !!applyNotice;
+  // Built from that shared state, not from the node that started it: a repaint in
+  // the middle of the loop rebuilds this row, and the replacement has to say the
+  // same thing and stay inoperable.
+  const applyLabel = applying ? 'Applying' : (applyNotice ? applyNotice.text : 'Apply');
+  const applyTint = applyNotice && !applyNotice.ok ? ' destructive'
+    : (applying || applyNotice ? '' : ' primary');
+  const apply = button(applyLabel, 'small' + applyTint, () => applySettings());
+  apply.id = 'apply-settings'; apply.disabled = applying || !!applyNotice;
   portRow.append(el('div','label','MCP port'), port, apply); P.append(portRow);
   if (applyError) { const note = el('div','hint error', applyError); note.id = 'apply-error'; P.append(note); }
 
   async function applySettings(){
-    if (apply.disabled) return;
+    // Not `apply.disabled`: that is one node's, and a rebuild has already replaced
+    // it. One Apply at a time is the page's state.
+    if (applying) return;
+    applying = true;
     clearApplyError();
     apply.disabled = true;
     apply.classList.remove('primary');
@@ -856,11 +962,17 @@ function renderSettings(s){
     let ok = true;
 
     if (client) {
+      // The stop is the mode; the cap is a number either way, so a user sitting
+      // on Auto still sends the ceiling they meant.
+      const stop = bitrateStop();
+      const adaptive = stop === 0;
+      const cap = adaptive ? draft.cap : stop;
       const patch = {
         resolutionScale: scale / 100,
         width: Math.round(nativeWidth * scale / 100 / 2) * 2,
         height: Math.round(nativeHeight * scale / 100 / 2) * 2,
-        bitrate: Math.round((draft.settings.bitrate !== undefined ? draft.settings.bitrate : bitrate) * 1000000),
+        bitrate: Math.round(cap * 1000000),
+        adaptive: adaptive,
         frameRate: Number(draft.settings.frameRate !== undefined ? draft.settings.frameRate : fps),
         audioKbps: Number(draft.settings.audioKbps !== undefined ? draft.settings.audioKbps : audio)
       };
@@ -876,18 +988,27 @@ function renderSettings(s){
           state = fresh;
           const now = (fresh.session && fresh.session.settings) || {};
           if (now.width === patch.width && now.frameRate === patch.frameRate
+              && !!now.adaptive === adaptive
               && Math.round((now.bitrate||0)/10000) === Math.round(patch.bitrate/10000)) {
             confirmed = true; break;
           }
         }
         ok = confirmed;
       }
+      // What the host took is the page's policy from here on. A refusal leaves
+      // it alone, so the control goes back to the number that is in force.
+      if (ok) { draft.adaptive = adaptive; draft.cap = cap; }
     }
 
     if (ok && wantedPort !== portInForce(s)) {
       const moved = await postJSON('/api/port',{port:wantedPort});
       if (!moved.ok) ok = false;
-      else { location.replace('http://127.0.0.1:' + wantedPort + '/'); return; }
+      else {
+        // A navigation that does not happen must not leave the row saying Applying.
+        applying = false;
+        location.replace('http://127.0.0.1:' + wantedPort + '/');
+        return;
+      }
     }
 
     // The outcome has to outlive the repaint that reports it - and there may be no
@@ -897,6 +1018,7 @@ function renderSettings(s){
     // render below is what a refusal gets instead of a repaint: without it the note
     // would wait for the next unrelated one. The timer looks the button up by id, so
     // it resets whichever node is on screen.
+    applying = false;
     applyNotice = {ok, text: ok ? 'Applied' : 'Failed'};
     applyError = ok ? '' : 'The settings were not applied.';
     draft.settings = {};

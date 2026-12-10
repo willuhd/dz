@@ -1,0 +1,161 @@
+/* dz/ui/ui.css - the whole stylesheet: everything that used to sit in the page's style block. */
+  :root{
+    --hairline: rgba(127,127,127,.20);
+    --muted: rgba(127,127,127,.62);
+    --fill: rgba(255,255,255,.09);
+    --fill-strong: rgba(255,255,255,.16);
+    --field: rgba(255,255,255,.06);
+    /* Values that repeat, named for the job they do. A value used once or twice
+       stays a literal where it is used. */
+    --accent:#0a84ff; --danger:#ff453a; --ok:#30d158;
+    --gap:6px; --pad:8px; --gutter:9px;
+    --control-radius:6px; --tile-radius:7px; --box-radius:8px;
+    --font-small:12px; --control-height:23px; --app-icon:38px; --tile:28px;
+  }
+  @supports (color: color-mix(in srgb, black, white)) {
+    :root{
+      --hairline: color-mix(in srgb, CanvasText 15%, transparent);
+      --muted: color-mix(in srgb, CanvasText 58%, transparent);
+      --fill: color-mix(in srgb, CanvasText 8%, transparent);
+      --fill-strong: color-mix(in srgb, CanvasText 15%, transparent);
+      --field: color-mix(in srgb, CanvasText 5%, transparent);
+    }
+  }
+  /* Two meanings, two colours, and only one of them cannot survive the light
+     material: the granted green measures 1.26:1 at mid and is under the 3:1
+     floor at every backdrop (u2), so it alone carries a light-block value, the
+     same green at 46% of its channels; dark keeps the system one. */
+  @media (prefers-color-scheme: light){ :root{ --ok:#166028 } }
+  html,body{min-height:0;height:auto;margin:0;padding:0;background:transparent;overflow-x:hidden}
+  body{font:13px -apple-system,BlinkMacSystemFont,"SF Pro Text",sans-serif;color:CanvasText;user-select:none;-webkit-user-select:none;cursor:default}
+  main.app{width:100%;padding:9px 14px 6px;box-sizing:border-box}
+
+  .head{display:flex;align-items:center;gap:var(--gap);min-height:40px;position:relative}
+  .mark{height:28px;min-width:28px;padding:0 4px;display:flex;align-items:center;justify-content:center;
+        font:350 23px/1 -apple-system,BlinkMacSystemFont,"SF Pro Text",sans-serif;letter-spacing:.2px;
+        margin:0 auto 0 0;border-radius:var(--tile-radius);background:transparent;color:CanvasText}
+  .mark.back{color:var(--muted)}
+  .mark .chev{width:9px;height:9px;border-left:1.6px solid currentColor;border-bottom:1.6px solid currentColor;transform:rotate(45deg);margin:2px 0 0 3px}
+  .tabs,#quit{transition:opacity .16s ease-out}
+  body.about .panel,body.about .tabs,body.about #quit{display:none}
+  .mark:hover,.tabs button:hover,.quit:hover,.display:hover{background:var(--field)}
+  /* The row centres on the head: its own axis, and the one box whose height a
+     panel coming or going cannot move. */
+  /* The about row is centred across the head, so the wordmark's auto right
+     margin has to go while it is open. */
+  body.about .mark{margin-right:0}
+  #about-inline{position:absolute;left:0;right:0;top:0;bottom:0;display:flex;align-items:center;justify-content:center;pointer-events:none}
+  #about-inline .about-row{display:flex;align-items:center;gap:var(--gutter);pointer-events:auto}
+  /* The version rides on the wordmark's baseline, but its box must not make the
+     block taller or the wordmark stops being centred against the icon. */
+  #about-inline .about-text{display:inline-flex;align-items:baseline;gap:var(--gap)}
+  .about-icon{width:var(--app-icon);height:var(--app-icon);flex:0 0 auto;background:transparent;align-self:center}
+  .about-name{font:300 24px/1 -apple-system,BlinkMacSystemFont,"SF Pro Text",sans-serif;letter-spacing:.2px}
+  .about-meta{display:inline-flex;align-items:baseline;gap:var(--gap);line-height:1;font-size:11.5px;color:var(--muted)}
+  .sep{flex:0 0 auto;color:var(--muted);opacity:.45}
+  .linkish{height:auto;padding:0;background:transparent;font-size:11.5px;font-weight:400;color:var(--muted);border-bottom:.5px solid transparent;border-radius:0}
+  .linkish:hover{color:CanvasText;border-bottom-color:var(--hairline)}
+  .about-name{transform-origin:0 0}
+  .tabs{display:flex;gap:1px;padding:2px;border-radius:var(--tile-radius);background:var(--fill)}
+  .tabs button{height:var(--control-height);padding:0 10px;font-size:var(--font-small);border-radius:5px;background:transparent;color:var(--muted)}
+  .tabs button[aria-selected="true"]{background:Canvas;color:CanvasText}
+  .quit{height:var(--control-height);padding:0 var(--gutter);font-size:var(--font-small);border-radius:var(--control-radius);background:transparent;color:var(--danger)}
+
+  button{-webkit-appearance:none;appearance:none;border:0;height:27px;padding:0 11px;border-radius:var(--control-radius);font:500 13px/1 -apple-system,BlinkMacSystemFont,"SF Pro Text",sans-serif;color:CanvasText;cursor:default;white-space:nowrap;background:var(--fill)}
+  button:active{background:var(--fill-strong)}
+  button:focus-visible{outline:2px solid -webkit-focus-ring-color;outline-offset:2px}
+  button:disabled{opacity:.4;pointer-events:none}
+  .primary{background:var(--accent);color:#fff}
+  .destructive{color:var(--danger);background:transparent}
+  .small{height:var(--control-height);font-size:var(--font-small);padding:0 var(--gutter);border-radius:var(--control-radius)}
+  .icon{width:var(--control-height);height:var(--control-height);padding:0;background:transparent;color:var(--muted);font-size:14px}
+
+  input,select{height:25px;padding:0 7px;box-sizing:border-box;border-radius:var(--control-radius);border:1px solid var(--hairline);background:var(--field);color:CanvasText;font:inherit;font-size:var(--font-small);outline:none}
+  input:focus,select:focus{border-color:color-mix(in srgb, CanvasText 40%, transparent)}
+  input[type=number]{font-variant-numeric:tabular-nums;text-align:right}
+  /* Deliberately unstyled: WebKit's own slider, so it behaves and looks like
+     every other slider on the system. */
+  input[type=range]{height:18px;padding:0;border:0;background:transparent;accent-color:var(--accent)}
+
+  section[hidden],#about-inline[hidden]{display:none}
+  /* Height, in three rules and nothing else:
+       1. the page measures the app and reports it - no other owner of a measurement
+       2. the window keeps a floor and remembers the last height it was given
+       3. the panel's own bottom pad is the page's foot: its last child loses its
+          margin, and its padding too - unless it is a box that draws its own pad
+          (a card, an editor), whose padding is the inside of that box, not a foot
+     Rule 3 is the one that was missing: a list row ends with 6 points of padding,
+     a form row 3, a centred paragraph 8, an actions grid a 6 point margin. Three
+     tabs, three different feet, and the difference showed up as a hairline that
+     moved every time a panel's last element changed shape. */
+  .panel{margin-top:var(--pad);padding-bottom:var(--pad);overflow:visible}
+  /* The panel owns its foot; a box with padding of its own keeps it. */
+  .panel > :last-child{margin-bottom:0}
+  .panel > :last-child:not(.editor):not(.card){padding-bottom:0}
+  .hint{font-size:11px;color:var(--muted);line-height:1.35;margin:2px 0 0}
+  .hint.error{color:var(--danger)}
+  .empty{font-size:var(--font-small);color:var(--muted);padding:4px 0 2px}
+  .empty.center{text-align:center;padding:10px 0 var(--pad)}
+  .empty .copyable:hover,.mcp-line .value:hover{color:CanvasText}
+
+  .actions-row{display:grid;grid-template-columns:1fr 1fr 1fr;gap:var(--gap);margin-bottom:var(--gap)}
+
+  .row{display:flex;align-items:center;gap:var(--gutter);padding:var(--gap) 0;min-width:0}
+  .row+.row,.display+.display{border-top:.5px solid var(--hairline)}
+  .glyph{width:var(--tile);height:var(--tile);border-radius:var(--tile-radius);background:var(--fill);display:flex;align-items:center;justify-content:center;font-size:15px;flex:0 0 auto}
+  .glyph img{width:var(--tile);height:var(--tile);border-radius:var(--tile-radius)}
+  .copy{flex:1;min-width:0;display:flex;flex-direction:column;gap:1px}
+  .title{font-size:13px;display:flex;align-items:baseline;gap:5px;min-width:0}
+  .title .app,.title .name{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .title .token{flex:0 0 auto;font-size:11px;color:var(--muted);font-variant-numeric:tabular-nums}
+  .sub{font-size:10.5px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  /* The one sentence in the panel that is an ask rather than a label: it wraps. */
+  .note{line-height:1.35}
+  .row-actions{display:flex;align-items:center;gap:2px;flex:0 0 auto}
+
+  .editor{display:grid;grid-template-columns:1fr auto;gap:var(--gap);padding:var(--pad);border:.5px solid var(--hairline);border-radius:var(--box-radius);background:var(--field);margin:var(--gap) 0}
+  .editor-inputs{display:flex;flex-direction:column;gap:var(--gap)}
+  .editor-buttons{display:flex;flex-direction:column;gap:var(--gap);justify-content:center}
+  .row.confirming .glyph,.row.confirming .copy{opacity:.45}
+  .row.confirming .small:not(.destructive){background:transparent}
+  .row.confirming .destructive{background:rgba(255,69,58,.15);background:color-mix(in srgb, var(--danger) 15%, transparent)}
+
+  .displays{border:.5px solid var(--hairline);border-radius:var(--box-radius);overflow:hidden;margin:2px 0 var(--pad)}
+  .display{display:flex;align-items:center;gap:var(--gutter);width:100%;height:auto;padding:7px var(--gutter);border-radius:0;background:transparent;text-align:left}
+  .display[aria-checked="true"]{background:var(--fill)}
+  .display[aria-checked="true"]:hover{background:var(--fill-strong)}
+  .display .art{width:var(--tile);height:var(--tile);border-radius:var(--tile-radius);background:var(--fill);display:flex;align-items:center;justify-content:center;flex:0 0 auto;font-size:13px;color:var(--muted)}
+  .display .title{font-size:12.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .display .check{width:14px;flex:0 0 auto;color:var(--accent);opacity:0;font-size:var(--font-small)}
+  .display[aria-checked="true"] .check{opacity:1}
+
+  .field{display:grid;grid-template-columns:78px 1fr 92px;align-items:center;gap:var(--pad);padding:3px 0}
+  .field .label{font-size:var(--font-small);color:var(--muted)}
+  .field .sub{white-space:normal}
+  .field input[type=range]{width:100%}
+  .field input[type=number],.field select,.field .value{width:100%;box-sizing:border-box}
+  .value{font-size:11px;color:var(--muted);text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
+  .field .value{height:25px;line-height:25px;font-size:var(--font-small)}
+  .mcp-line{display:flex;flex-wrap:wrap;align-items:baseline;gap:5px;font-size:11.5px;line-height:1.5}
+  /* A value that copies on click keeps its width: the confirmation sits over it,
+     so nothing on the row moves to say that it worked. */
+  .copyable{position:relative;border-radius:4px;padding:0 3px;margin:0 -3px;transition:background .12s ease-out}
+  .copyable:hover{background:var(--fill)}
+  .copyable.copied .text{visibility:hidden}
+  .copyable .overlay{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;border-radius:4px;background:var(--fill);color:CanvasText;pointer-events:none}
+  .mcp-line .name{color:var(--muted)}
+
+
+
+  .stat{display:grid;grid-template-columns:78px 1fr;align-items:baseline;gap:var(--pad);font-size:var(--font-small);padding:3px 0}
+  .stat .k{color:var(--muted)}
+  .stat .v{text-align:right;font-variant-numeric:tabular-nums}
+  .card{padding:var(--pad) 10px;border-radius:var(--box-radius);background:var(--field);margin-bottom:var(--gap)}
+  .card.live{display:flex;align-items:center;gap:10px}
+
+  .perm{display:flex;align-items:center;justify-content:center;gap:10px;padding:var(--gap) 0}
+  .perm img{display:block;width:var(--app-icon);height:var(--app-icon);border-radius:9px}
+  .perm-rows{display:flex;flex-direction:column;gap:1px;font-size:var(--font-small);color:var(--muted)}
+  .perm-row{display:flex;align-items:center;gap:var(--gap)}
+  .perm-row .ok{color:var(--ok)}.perm-row .bad{color:var(--danger)}
+  .perm-actions{display:flex;gap:var(--pad);justify-content:center;margin-top:4px}

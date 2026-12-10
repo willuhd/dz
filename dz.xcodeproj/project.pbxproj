@@ -79,6 +79,7 @@
 			buildPhases = (
 				BEBFEABB30A95F6A0076E67D /* Sources */,
 				BEBFEABC30A95F6A0076E67D /* Frameworks */,
+				DEADBEEF00000000000000F1 /* Generate dz/index.html */,
 				BEBFEABD30A95F6A0076E67D /* Resources */,
 				DEADBEEF00000000000000E1 /* Embed codec libraries */,
 			);
@@ -139,6 +140,34 @@
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 /* End PBXResourcesBuildPhase section */
+
+/* Begin PBXShellScriptBuildPhase section */
+		DEADBEEF00000000000000F1 /* Generate dz/index.html */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputFileListPaths = (
+			);
+			inputPaths = (
+				"$(SRCROOT)/dz/ui/panel.html",
+				"$(SRCROOT)/dz/ui/ui.css",
+				"$(SRCROOT)/dz/ui/ui.js",
+				"$(SRCROOT)/scripts/gen-index-html.py",
+				"$(SRCROOT)/scripts/build-ui.sh",
+			);
+			name = "Generate dz/index.html";
+			outputFileListPaths = (
+			);
+			outputPaths = (
+				"$(SRCROOT)/dz/index.html",
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "\"$SRCROOT/scripts/build-ui.sh\"\n";
+		};
+/* End PBXShellScriptBuildPhase section */
 
 /* Begin PBXSourcesBuildPhase section */
 		BEBFEABB30A95F6A0076E67D /* Sources */ = {

@@ -1,0 +1,22 @@
+<!-- dz/ui/panel.html - the panel markup alone; dz/index.html is generated from this file, ui.css and ui.js. -->
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="color-scheme" content="light dark">
+<title>dz</title>
+<link rel="stylesheet" href="ui.css"></head><body>
+<main class="app">
+  <div class="head">
+    <button id="about" class="mark" type="button" aria-label="About dz">dz</button>
+    <div id="about-inline" hidden></div>
+    <nav class="tabs" role="tablist" aria-label="dz">
+      <button role="tab" data-tab="agents" aria-selected="true">Agents</button>
+      <button role="tab" data-tab="remote" aria-selected="false">Remote</button>
+      <button role="tab" data-tab="settings" aria-selected="false">Settings</button>
+    </nav>
+    <button id="quit" class="quit" type="button" title="Quit dz">Quit</button>
+  </div>
+<section class="panel" id="perms"></section>
+  <section class="panel" id="panel-agents" role="tabpanel"></section>
+  <section class="panel" id="panel-remote" role="tabpanel" hidden></section>
+  <section class="panel" id="panel-settings" role="tabpanel" hidden></section>
+</main>
+<script src="ui.js"></script></body></html>
