@@ -50,25 +50,11 @@ final class AppIconView: NSImageView {
     required init?(coder: NSCoder) { fatalError("not used") }
 }
 
-/// A container whose origin is its top-left, so a subview at y = 0 is at the
-/// top. Placing anything "at the top" without flipping is how the page ended up
-/// moving instead of staying put.
+/// The popover's content view. Flipped, because the page reports both overlay
+/// rects measured from its own top-left: in an unflipped view they would land
+/// mirrored. It sizes nothing and holds nothing but the page and those overlays.
 final class TopAnchoredView: NSView {
     override var isFlipped: Bool { true }
-
-    /// Laid out by hand: the page always starts at the container's top edge,
-    /// which is what makes the panel resize around it without it moving.
-    var pageView: NSView?
-    var pageHeight: CGFloat = 360 {
-        didSet { needsLayout = true }
-    }
-
-    override func layout() {
-        super.layout()
-        let frame = NSRect(x: 0, y: 0, width: bounds.width, height: pageHeight)
-        guard let pageView, pageView.frame != frame else { return }
-        pageView.frame = frame
-    }
 }
 
 // MARK: – menubar UI
@@ -79,22 +65,26 @@ final class PopoverVC: NSViewController, WKNavigationDelegate, WKScriptMessageHa
     private static let revealFallbackDelay: TimeInterval = 0.5
     /// The shortest the panel may be: a row of controls plus the arrow.
     private static let minimumPanelHeight: CGFloat = 58
-    /// A height change this small is not worth sliding: jump to it instead.
+    /// Between two CLAMPED heights this small, a slide is not worth its ten
+    /// frames: the change lands in one call. The page's own report can be far
+    /// bigger than this and still land here - under a screen ceiling the clamp
+    /// is what is small - so the two ends compared below are the heights both
+    /// ends come out as, not the numbers the page reported.
     private static let animateThreshold: CGFloat = 0.5
-    /// Both already this close to the target: there is nothing to do at all.
-    private static let settleTolerance: CGFloat = 0.01
     private static let rememberedHeightKey = "panelHeight"
 
     var webView: WKWebView!
-    /// The web view keeps its final height; the popover window reveals it, so
-    /// nothing reflows while the height animates.
-    private var container: TopAnchoredView { view as! TopAnchoredView }
-    var onHeight: ((CGFloat) -> Void)?
-    private var heightConstraint: NSLayoutConstraint!
-    private var heightTimer: Timer?
-    /// The height the page last asked for, kept so the popover opens at the
-    /// size it was rather than at a guess.
-    private var lastHeight: CGFloat = PopoverVC.rememberedHeight()
+    /// The slide's 60Hz timer, while one is in flight. It holds no height of its
+    /// own: it only hands applyHeight the frames between two reported heights.
+    /// Added to the run loop in the common modes - see slide() for why.
+    private var slideTimer: Timer?
+    /// The height the slide in flight is heading for, unclamped: what it lands on
+    /// when something interrupts it, so an interruption settles rather than stalls.
+    private var slideTarget: CGFloat?
+    /// The screen the panel was last sized for. A window posts a screen change
+    /// while it is only being placed, so a real move is told apart by comparing
+    /// the screens rather than by trusting the notification.
+    private var panelScreen: NSScreen?
     private var revealed = false
     /// The two overlays the page places by rect, created on first ask.
     private var permDrag: NSView?
@@ -114,10 +104,19 @@ final class PopoverVC: NSViewController, WKNavigationDelegate, WKScriptMessageHa
         fx.wantsLayer = true
         fx.layer?.isOpaque = false
         fx.layer?.backgroundColor = NSColor.clear.cgColor
-        fx.translatesAutoresizingMaskIntoConstraints = false
         // The window can be shorter than the page while it animates open.
         fx.layer?.masksToBounds = true
         view = fx
+        // The size the panel opens at: remembered, clamped once through
+        // boundedHeight, and written by applyHeight below like any other height.
+        //
+        // After `view = fx`, always: screenBudget() asks the view for its window,
+        // and asking before the view exists re-enters loadView until the stack ends.
+        let opening = boundedHeight(Self.rememberedHeight())
+        // Given its opening frame now, not by the popover later: the page is
+        // added with autoresizing margins pinned, and a container that starts at
+        // zero height would pin the page that much taller than the panel forever.
+        fx.frame = NSRect(x: 0, y: 0, width: Self.panelWidth, height: opening)
 
         let wm = WKWebViewConfiguration()
         wm.websiteDataStore = .nonPersistent()
@@ -129,7 +128,11 @@ final class PopoverVC: NSViewController, WKNavigationDelegate, WKScriptMessageHa
         let tokenScript = WKUserScript(source: "window.__DZ_UI_TOKEN = \"\(token)\"",
                                        injectionTime: .atDocumentStart, forMainFrameOnly: true)
         wm.userContentController.addUserScript(tokenScript)
-        webView = WKWebView(frame: .zero, configuration: wm)
+        // The page is the container: it fills it by autoresizing and never asks
+        // for a height of its own, so applyHeight is the only thing that moves
+        // either of them.
+        webView = WKWebView(frame: NSRect(x: 0, y: 0, width: Self.panelWidth, height: opening),
+                            configuration: wm)
         webView.underPageBackgroundColor = .clear
         webView.setValue(false, forKey: "drawsBackground")
         webView.wantsLayer = true
@@ -137,19 +140,22 @@ final class PopoverVC: NSViewController, WKNavigationDelegate, WKScriptMessageHa
         webView.layer?.backgroundColor = NSColor.clear.cgColor
         webView.layer?.borderWidth = 0
         webView.layer?.shadowOpacity = 0
-        // Positioned by hand in the flipped container: top-left is top-left.
+        // Autoresized, not constrained: the page is exactly the container's box.
         webView.translatesAutoresizingMaskIntoConstraints = true
-        webView.autoresizingMask = [.width]
+        webView.autoresizingMask = [.width, .height]
         fx.addSubview(webView)
-        let opening = boundedHeight(lastHeight)
-        heightConstraint = fx.heightAnchor.constraint(equalToConstant: opening)
-        NSLayoutConstraint.activate([
-            fx.widthAnchor.constraint(equalToConstant: Self.panelWidth),
-            heightConstraint,
-        ])
-        fx.pageView = webView
-        fx.pageHeight = opening
-        applyHeight(opening)
+        // Not a report: the seed comes from the store, so it neither slides nor
+        // is written back. The page says what the height really is in a moment.
+        applyHeight(Self.rememberedHeight(), persist: false)
+        // The ceiling under the panel can change while the panel is up - a display
+        // rearranged, added or re-resolved - and the page has no resize listener to
+        // report again, so the stored height is re-applied instead. See
+        // reapplyRememberedHeight().
+        NotificationCenter.default.addObserver(self, selector: #selector(displayParametersChanged),
+                                               name: NSApplication.didChangeScreenParametersNotification,
+                                               object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(windowChangedScreen(_:)),
+                                               name: NSWindow.didChangeScreenNotification, object: nil)
         // Hidden until the page has measured itself: a cold open's first frame
         // should not be the guess above.
         webView.isHidden = true
@@ -160,6 +166,70 @@ final class PopoverVC: NSViewController, WKNavigationDelegate, WKScriptMessageHa
         webView.load(URLRequest(url: url()))
     }
 
+    /// The panel is going away: land the slide in flight on its target.
+    ///
+    /// Nothing else ends a slide but a report, and the page does not report again
+    /// while the panel is closed. So without this the remaining frames keep writing
+    /// the size of a window nobody is looking at, and the panel comes back at
+    /// whatever height the last frame had reached instead of the height the page
+    /// asked for.
+    private func settleSlide() {
+        guard slideTimer != nil else { return }
+        slideTimer?.invalidate()
+        slideTimer = nil
+        if let target = slideTarget { applyHeight(target, persist: true) }
+        slideTarget = nil
+    }
+
+    /// NSViewController tells this side when its view leaves the popover's window,
+    /// which is what closing the panel is; a popover that is merely hidden keeps
+    /// the view where it is.
+    override func viewWillDisappear() {
+        super.viewWillDisappear()
+        settleSlide()
+    }
+
+    /// The panel is on another screen from now on. Its budget is that screen's, and
+    /// nothing else re-clamps the height it is holding.
+    @objc private func windowChangedScreen(_ note: Notification) {
+        // Not `note.object === view.window`: the notification a popover posts while
+        // it is being placed comes from a window beside its own, so the screens are
+        // compared instead of the windows' identity. The first sighting only records
+        // one: an opening panel has not moved yet.
+        guard let screen = view.window?.screen else { return }
+        guard screen !== panelScreen else { return }
+        let firstSighting = panelScreen == nil
+        panelScreen = screen
+        guard !firstSighting else { return }
+        reapplyRememberedHeight()
+    }
+
+    /// The displays were rearranged, added, removed or re-resolved: the ceiling
+    /// under the panel may be a different number on the same screen.
+    @objc private func displayParametersChanged() {
+        panelScreen = view.window?.screen
+        reapplyRememberedHeight()
+    }
+
+    /// Puts the height the page reported back on the panel, clamped by the screen it
+    /// is on now.
+    ///
+    /// The stored height is RAW - applyHeight puts the current screen's ceiling back
+    /// on whenever the value is used - so a panel clamped to a short screen's budget
+    /// grows to the reported height when it reaches a taller one, exactly as the page
+    /// asked, without the page having to report again. An interruption, not a new
+    /// report: it neither slides nor is written back.
+    private func reapplyRememberedHeight() {
+        // A slide in flight knows a newer report than the store does: the store is
+        // written when a slide lands, so taking it here would put back the height of
+        // the report before the one being animated.
+        let pending = slideTarget
+        slideTimer?.invalidate()
+        slideTimer = nil
+        slideTarget = nil
+        applyHeight(pending ?? Self.rememberedHeight(), persist: pending != nil)
+    }
+
     /// Shows the page the first time it is ready to be seen.
     private func reveal() {
         guard !revealed else { return }
@@ -167,11 +237,75 @@ final class PopoverVC: NSViewController, WKNavigationDelegate, WKScriptMessageHa
         webView.isHidden = false
     }
 
-    /// The panel is this tall - constraint, preferred size and page together.
-    private func applyHeight(_ h: CGFloat) {
-        heightConstraint.constant = h
-        preferredContentSize = NSSize(width: Self.panelWidth, height: h)
-        onHeight?(h)
+    /// The panel is this tall: the one place the size is written.
+    ///
+    /// Clamped here and nowhere else, and the value stored is the height the page
+    /// reported rather than the ceiling that applied to it - boundedHeight puts
+    /// the current screen's ceiling back on when the value is used.
+    ///
+    /// The popover takes this as its content size and resizes itself, the window
+    /// and the page in one frame, so nothing else holds a copy of the height to
+    /// keep in step. AppKit does not interpolate that resize (it jumps with
+    /// popover.animates on or off), so a slide is ten calls of this, not one.
+    ///
+    /// `persist` is for the call that carries the page's own report; the frames
+    /// never carry it, or the remembered height becomes whichever frame the panel
+    /// was passing through when it was closed.
+    private func applyHeight(_ height: CGFloat, persist: Bool) {
+        if persist { UserDefaults.standard.set(Double(height), forKey: Self.rememberedHeightKey) }
+        preferredContentSize = NSSize(width: Self.panelWidth, height: boundedHeight(height))
+    }
+
+    /// Slides the panel to `height` in ten steps at 1/60s, on the ease-out the
+    /// old 60Hz timer drew - `1 - pow(1 - t, 3)` - and lands the last step on the
+    /// exact target rather than on the ease's approach to it, so the panel ends
+    /// on the page's own height.
+    ///
+    /// A timer here and not in the page: WebKit throttles requestAnimationFrame
+    /// in an occluded web view, and a menubar popover can be shown while it is
+    /// occluded, so a page-driven slide can stall half-way with nothing left to
+    /// finish it. AppKit applies each step in the frame it is written, so ten
+    /// writes are the slide.
+    ///
+    /// In the common run-loop modes, not the default one: AppDelegate opens an
+    /// NSAlert with runModal() while this page is live, and a modal loop services
+    /// only its own mode. A default-mode timer is suspended there, which leaves a
+    /// slide frozen half-way and the panel between two heights until the alert
+    /// goes away.
+    ///
+    /// A new target cancels a slide in flight and starts from wherever the last
+    /// frame left the panel; within animateThreshold it lands in one call. Every
+    /// call carries a report of the page's own height, so the height that lands is
+    /// also the one stored; the frames in between store nothing.
+    private func slide(to height: CGFloat) {
+        slideTimer?.invalidate()
+        slideTimer = nil
+        let from = preferredContentSize.height
+        let target = boundedHeight(height)
+        guard abs(target - from) > Self.animateThreshold else {
+            slideTarget = nil
+            applyHeight(height, persist: true)
+            return
+        }
+        slideTarget = height
+        let steps = 10
+        var step = 0
+        let timer = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] timer in
+            guard let self else { timer.invalidate(); return }
+            step += 1
+            guard step < steps else {
+                timer.invalidate()
+                self.slideTimer = nil
+                self.slideTarget = nil
+                self.applyHeight(height, persist: true)
+                return
+            }
+            let t = Double(step) / Double(steps)
+            let eased = 1 - pow(1 - t, 3)
+            self.applyHeight(from + (target - from) * CGFloat(eased), persist: false)
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        slideTimer = timer
     }
 
     /// The tallest the panel may be on the screen it is on: that screen's
@@ -189,39 +323,36 @@ final class PopoverVC: NSViewController, WKNavigationDelegate, WKScriptMessageHa
     /// the height the page reports, so the ceiling here belongs to whichever
     /// screen is current when the value is used: one key, not one per screen.
     /// A stored value may also be +inf - a page can report it and it passes
-    /// rememberedHeight()'s `stored > 0` - and a non-finite constraint aborts
-    /// the app at launch: this guard must not be simplified.
+    /// rememberedHeight()'s `stored > 0` - and a non-finite size reaches AppKit
+    /// as a broken panel: this guard must not be simplified.
     private func boundedHeight(_ raw: CGFloat) -> CGFloat {
         max(Self.minimumPanelHeight, min(screenBudget, raw))
     }
 
+    /// One router, one body shape per channel: a channel names exactly one thing
+    /// to do, so no case falls through into the next.
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
-        if message.name == "dzHeight" {
+        switch message.name {
+        // A height is the page saying how tall it is: a number, and nothing here
+        // reads a rect out of it.
+        case "dzHeight":
             let raw = (message.body as? NSNumber).map { CGFloat(truncating: $0) }
                 ?? (message.body as? Double).map { CGFloat($0) }
             guard let raw else { return }
-            let height = boundedHeight(raw)
             reveal()
-            // The page's own height, not the ceiling that applied to it:
-            // boundedHeight puts the current screen's ceiling back on.
-            UserDefaults.standard.set(Double(raw), forKey: Self.rememberedHeightKey)
-            // Nothing to animate, but the popover still has to agree with the view.
-            guard abs(height - lastHeight) > Self.animateThreshold else { settle(to: height); return }
-            lastHeight = height
-            // The page takes its final height once and is anchored at the top,
-            // then the panel animates to match.
-            container.pageHeight = height
-            container.layoutSubtreeIfNeeded()
-            animate(to: height)
-        }
+            slide(to: raw)
         // dzAboutIcon and dzPermRect carry the same payload and differ only in
         // the view they place, so both go through place().
-        guard let dict = message.body as? [String: Any] else { return }
-        let rect = Self.pageRect(dict)
-        switch message.name {
-        case "dzAboutIcon": place(&aboutIcon, rect: rect) { AppIconView(fileURL: Bundle.main.bundleURL) }
-        case "dzPermRect": place(&permDrag, rect: rect) { AppDragView(fileURL: Bundle.main.bundleURL) }
-        default: break
+        case "dzAboutIcon", "dzPermRect":
+            guard let dict = message.body as? [String: Any] else { return }
+            let rect = Self.pageRect(dict)
+            if message.name == "dzAboutIcon" {
+                place(&aboutIcon, rect: rect) { AppIconView(fileURL: Bundle.main.bundleURL) }
+            } else {
+                place(&permDrag, rect: rect) { AppDragView(fileURL: Bundle.main.bundleURL) }
+            }
+        default:
+            break
         }
     }
 
@@ -247,32 +378,6 @@ final class PopoverVC: NSViewController, WKNavigationDelegate, WKScriptMessageHa
         }
         slot?.frame = rect
         slot?.isHidden = false
-    }
-
-    /// Brings the window and the view to one height when there is nothing to
-    /// animate between them: both move in one call.
-    private func settle(to height: CGFloat) {
-        guard abs(heightConstraint.constant - height) > Self.settleTolerance
-                || abs(preferredContentSize.height - height) > Self.settleTolerance else { return }
-        applyHeight(height)
-    }
-
-    /// Steps the height at the display rate, keeping preferredContentSize and
-    /// the layout constraint at the same value on every frame.
-    private func animate(to height: CGFloat) {
-        heightTimer?.invalidate()
-        let from = heightConstraint.constant
-        guard abs(from - height) > Self.animateThreshold else { settle(to: height); return }
-        let steps = 10
-        var step = 0
-        heightTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 60.0, repeats: true) { [weak self] timer in
-            guard let self else { timer.invalidate(); return }
-            step += 1
-            let t = min(1.0, Double(step) / Double(steps))
-            let eased = 1 - pow(1 - t, 3)
-            self.applyHeight(from + (height - from) * CGFloat(eased))
-            if step >= steps { timer.invalidate() }
-        }
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) { clog("webview fail: \(error.localizedDescription)") }

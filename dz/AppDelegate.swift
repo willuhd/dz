@@ -33,14 +33,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         popover.contentViewController = popVC
         popover.behavior = .transient
         popover.animates = true
-        // Build the web view now; every show takes its height from the
-        // controller, which keeps it across appearances.
+        // Build the web view now; every show takes its size from the
+        // controller's preferredContentSize, which keeps it across appearances.
         _ = popVC.view
-        // The controller animates; the popover is told each frame's height so
-        // it follows the same curve rather than imposing one of its own.
-        popVC.onHeight = { [weak self] h in
-            self?.popover.contentSize = NSSize(width: PopoverVC.panelWidth, height: h)
-        }
 
         // Permissions are prompted from the popover's grant button, never on launch.
         let refreshUI = { [weak self] in
@@ -152,8 +147,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if popover.isShown { popover.close() }
         else {
             popVC.refresh(force: true)
-            // A height reported while the popover was closed applies here.
-            popover.contentSize = popVC.preferredContentSize
             popover.show(relativeTo: btn.bounds, of: btn, preferredEdge: .minY)
         }
     }
