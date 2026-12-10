@@ -487,8 +487,6 @@ final class HostSession {
         }
     }
 
-    /// Closes a block that a quiet stream left open.
-    ///
     /// Judges the audio path once a second, and gives up on it when it has
     /// stopped delivering.
     ///
@@ -1058,6 +1056,16 @@ final class InputCoalescer {
 
 // MARK: - Client
 
+/// The one frame waiting for the main thread, with the clock it arrived on.
+///
+/// The buffer and its trace travel together: a frame that a newer one replaces
+/// used to leave nothing behind at all, which is why the readout could not tell
+/// a drawn frame from a decoded one.
+private struct PendingDisplay {
+    let buffer: CVPixelBuffer
+    let seq: UInt64
+}
+
 final class ClientSession {
     private var requestedSettings: StreamSettings
     private var effectiveSettings: StreamSettings?
@@ -1105,17 +1113,31 @@ final class ClientSession {
     private var lastAudioLog = 0
 
     /// The frame waiting for the main thread, and whether a dispatch is out.
-    private var pendingDisplay: CVPixelBuffer?
+    private var pendingDisplay: PendingDisplay?
     private var displayDispatchPending = false
+    /// The per-frame clock: the newest 256 frames, by `seq`. A ring rather than
+    /// a growing array, because a session runs for hours and this is an
+    /// instrument, not a log. Written from the decode queue and from the
+    /// layer's presentation callback, read from the readout's queue, so it sits
+    /// behind stateLock like the counters beside it.
+    private var traceRing = [FrameTrace](repeating: FrameTrace(), count: 256)
+    private var traceSeq: UInt64 = 0
     /// Work the receive loop must do itself, since it owns the assembler.
     private var pendingAssemblerAge: Double?
     private var pendingReset = false
     private var nextRecoveryAt = Date.distantPast
     private var recoveryBackoff: TimeInterval = 0.4
     private(set) var videoResets = 0
-    /// Frames decoded in the last second, as the panel and title report it.
+    /// Frames decoded in the last second: what arrived, not what was drawn.
     private(set) var receivedFps: Double = 0
     private var framesAtLastSecond = 0
+    /// Frames the display actually showed in the last second. The title names
+    /// this number as presented, because it is the one the eye sees.
+    private(set) var presentedFps: Double = 0
+    /// How many of the last second's decoded frames were coalesced away.
+    private(set) var coalescedFps: Double = 0
+    private var presentedAtLastSecond = 0
+    private var coalescedAtLastSecond = 0
     /// True between deciding the video path is silent and a frame arriving.
     private(set) var videoStalled = false
     /// Frames discarded because the picture they reference never arrived.
@@ -1143,7 +1165,18 @@ final class ClientSession {
     private var running = false
     private let stateLock = NSLock()
 
-    private(set) var framesShown = 0
+    /// Frames decoded and converted for display. This is the liveness figure -
+    /// the picture is being built whether or not the layer ends up showing it.
+    /// It is NOT the rate on screen, which is `framesPresented`.
+    private(set) var framesDecoded = 0
+    /// Frames the layer says it presented, counted from the display's own
+    /// callback. A frame that was decoded and then replaced before it was drawn
+    /// never appears here.
+    private(set) var framesPresented = 0
+    /// Decoded frames that never reached the layer because a newer one took
+    /// their place: in the single display slot above, or in the view's own slot
+    /// when a draw was skipped. `framesShown` used to count these as shown.
+    private(set) var framesCoalesced = 0
     private(set) var framesDropped = 0
     private(set) var packetsReceived = 0
     private(set) var hostStats: SessionStats?
@@ -1205,6 +1238,11 @@ final class ClientSession {
         view.onInput = { [weak self] event in
             self?.coalescer.submit(event)
         }
+        // The view is the only thing that knows whether a frame reached the
+        // display, so both outcomes are counted where they happen rather than
+        // inferred from what was decoded.
+        view.onPresented = { [weak self] trace in self?.notePresented(trace) }
+        view.onSuperseded = { [weak self] trace in self?.noteSuperseded(trace) }
         coalescer.send = { [weak self] event in self?.sendInput(event) }
         control.onMessage = { [weak self] message in
             guard let self else { return }
@@ -1395,6 +1433,16 @@ final class ClientSession {
         max(0.25, Double(settings.jitterFrames) / Double(max(1, settings.frameRate)) * 2)
     }
 
+    /// The session's one clock for the frame path: this Mac's uptime in
+    /// microseconds. `drawable.presentedTime` is reported on the same mach
+    /// clock, so the arrival, decode, dispatch, main and present stamps all sit
+    /// on one origin with nothing to reconcile - which is the whole point of the
+    /// trace. The host's timestamps are on the host's clock and are deliberately
+    /// not mixed in here.
+    static func clockMicros() -> UInt64 {
+        DispatchTime.now().uptimeNanoseconds / 1000
+    }
+
     private func notifyChanged() {
         DispatchQueue.main.async { [weak self] in self?.onStateChange?() }
     }
@@ -1507,9 +1555,9 @@ final class ClientSession {
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 6) { [weak self] in
             guard let self else { return }
-            self.stateLock.lock(); let shown = self.framesShown; let alive = self.running
+            self.stateLock.lock(); let decoded = self.framesDecoded; let alive = self.running
             self.stateLock.unlock()
-            if alive && shown == 0 {
+            if alive && decoded == 0 {
                 self.stateLock.lock(); let packets = self.packetsReceived; self.stateLock.unlock()
                 if packets == 0 {
                     self.view.setStatus("No video arriving. Is the other Mac sharing, and is UDP 47900 open?")
@@ -1568,12 +1616,70 @@ final class ClientSession {
         }
     }
 
-    /// Called once a second with the running frame count, so the title can
-    /// report a rate rather than a total.
-    func noteSecond(shown: Int) {
+    /// Called once a second so the readouts report rates rather than totals.
+    ///
+    /// Two of them, and they are different numbers: what the decoder produced
+    /// and what the display showed. The title used to print the first as if it
+    /// were the second.
+    func noteSecond() {
         stateLock.lock()
-        receivedFps = Double(max(0, shown - framesAtLastSecond))
-        framesAtLastSecond = shown
+        let decoded = framesDecoded
+        receivedFps = Double(max(0, decoded - framesAtLastSecond))
+        framesAtLastSecond = decoded
+        let presented = framesPresented
+        presentedFps = Double(max(0, presented - presentedAtLastSecond))
+        presentedAtLastSecond = presented
+        let coalesced = framesCoalesced
+        coalescedFps = Double(max(0, coalesced - coalescedAtLastSecond))
+        coalescedAtLastSecond = coalesced
+        stateLock.unlock()
+    }
+
+    /// The four counters as one reading, so a reader on another thread cannot
+    /// see a frame in one of them and not the other: presented frames are
+    /// counted by the layer while decoded ones are counted by the decoder.
+    var frameCounts: (decoded: Int, presented: Int, coalesced: Int, dropped: Int) {
+        stateLock.lock(); defer { stateLock.unlock() }
+        return (framesDecoded, framesPresented, framesCoalesced, framesDropped)
+    }
+
+    /// The clock for the frames still in the ring, oldest first. Read by the
+    /// --selftest trace and available to the readout.
+    var recentFrameTraces: [FrameTrace] {
+        stateLock.lock(); defer { stateLock.unlock() }
+        return traceRing.filter { $0.seq != 0 }.sorted { $0.seq < $1.seq }
+    }
+
+    /// The frame's ring entry, for the writer that owns `seq`. Silently does
+    /// nothing once the frame has fallen out of the ring: the counters are what
+    /// the readout uses, and a present that lands 256 frames late is not worth
+    /// a log line.
+    private func updateTrace(_ seq: UInt64, _ body: (inout FrameTrace) -> Void) {
+        let index = Int(seq % UInt64(traceRing.count))
+        guard traceRing[index].seq == seq else { return }
+        body(&traceRing[index])
+    }
+
+    /// The layer presented a frame: the only event that proves it was shown.
+    private func notePresented(_ trace: FrameTrace) {
+        stateLock.lock()
+        framesPresented += 1
+        updateTrace(trace.seq) { entry in
+            entry.displayOnMain = trace.displayOnMain
+            entry.presented = trace.presented
+            entry.handed = trace.handed
+            entry.drawStart = trace.drawStart
+            entry.mainRan = trace.mainRan
+            entry.dispatch = trace.dispatch
+        }
+        stateLock.unlock()
+    }
+
+    /// A frame was handed to the view and replaced before it was drawn.
+    private func noteSuperseded(_ trace: FrameTrace) {
+        stateLock.lock()
+        framesCoalesced += 1
+        updateTrace(trace.seq) { $0.coalesced = true }
         stateLock.unlock()
     }
 
@@ -1692,40 +1798,71 @@ final class ClientSession {
             awaitingKeyframe = false
             awaitingSince = nil
         }
+        let arrival = Self.clockMicros()
         do {
             guard let frame = try decoder.decode(whole) else { return }
-            if let bgra = try display?.convert(frame) {
+            let converted = try display?.convert(frame)
+            let decodeEnd = Self.clockMicros()
+            if let bgra = converted {
                 // One frame waits for the main thread, and a newer one replaces
                 // it. Queueing a block per frame let a slow renderer build an
                 // unbounded backlog of 8 MB buffers and keep the view alive
                 // after the session stopped.
                 stateLock.lock()
-                pendingDisplay = bgra
+                traceSeq &+= 1
+                var trace = FrameTrace()
+                trace.seq = traceSeq
+                trace.arrival = arrival
+                trace.decodeEnd = decodeEnd
+                // The frame in the slot is being replaced: it was decoded and
+                // it will never be drawn. This is the count the readout used to
+                // have no way of making.
+                if let waiting = pendingDisplay {
+                    framesCoalesced += 1
+                    updateTrace(waiting.seq) { $0.coalesced = true }
+                }
                 let needsDispatch = !displayDispatchPending
-                if needsDispatch { displayDispatchPending = true }
+                if needsDispatch {
+                    displayDispatchPending = true
+                    // Queued for the main thread, stamped here on this one.
+                    trace.dispatch = Self.clockMicros()
+                }
+                let index = Int(trace.seq % UInt64(traceRing.count))
+                traceRing[index] = trace
+                pendingDisplay = PendingDisplay(buffer: bgra, seq: trace.seq)
+                framesDecoded += 1
+                lastFrameAt = Date()
+                // A frame that can actually be decoded arrived.
+                recoveryBackoff = 0.4
+                nextRecoveryAt = .distantPast
+                videoStalled = false
                 stateLock.unlock()
                 if needsDispatch {
                     DispatchQueue.main.async { [weak self] in
                         guard let self else { return }
+                        // The main thread picked the frame up: the reading the
+                        // receive thread cannot take for us.
+                        let mainRan = Self.clockMicros()
                         self.stateLock.lock()
                         let next = self.pendingDisplay
                         self.pendingDisplay = nil
                         self.displayDispatchPending = false
+                        var trace = FrameTrace()
+                        if let next {
+                            self.updateTrace(next.seq) { $0.mainRan = mainRan }
+                            let index = Int(next.seq % UInt64(self.traceRing.count))
+                            if self.traceRing[index].seq == next.seq { trace = self.traceRing[index] }
+                        }
                         self.stateLock.unlock()
-                        if let next { self.view.display(next) }
+                        if let next { self.view.display(next.buffer, trace: trace) }
                     }
                 }
             } else {
                 NSLog("dz: could not convert a decoded frame for display")
+                stateLock.lock()
+                lastFrameAt = Date()
+                stateLock.unlock()
             }
-            stateLock.lock()
-            framesShown += 1
-            lastFrameAt = Date()
-            // A frame that can actually be decoded arrived.
-            recoveryBackoff = 0.4
-            nextRecoveryAt = .distantPast
-            videoStalled = false
-            stateLock.unlock()
         } catch {
             stateLock.lock(); framesDropped += 1; stateLock.unlock()
             // A refused frame means the reference chain is broken.

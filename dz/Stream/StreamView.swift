@@ -20,6 +20,43 @@ import Metal
 import MetalKit
 import CoreVideo
 
+/// One frame's clock.
+///
+/// Every stamp is this Mac's own uptime in microseconds, and
+/// `drawable.presentedTime` is reported on that same mach clock, so these
+/// numbers subtract from each other with no second origin anywhere - the
+/// mistake commit 3fa586d deleted from the control channel. Nothing here
+/// decides when a frame is shown; it records when it was.
+struct FrameTrace {
+    /// Matches a decode with the present that followed it. Never zero once set.
+    var seq: UInt64 = 0
+    /// The whole frame was released to the decoder: the datagram that
+    /// completed it had just arrived.
+    var arrival: UInt64 = 0
+    /// Decode and the BGRA convert had both finished.
+    var decodeEnd: UInt64 = 0
+    /// Queued for the main thread. Stamped on the receive thread, so the
+    /// difference from `mainRan` is the main thread's backlog, not its work.
+    var dispatch: UInt64 = 0
+    /// The main thread picked the frame up.
+    var mainRan: UInt64 = 0
+    /// `renderNow` began. The difference from `mainRan` is the hop this frame
+    /// paid between "on the main thread" and "being drawn".
+    var drawStart: UInt64 = 0
+    /// `present` was called on a drawable.
+    var handed: UInt64 = 0
+    /// What the display itself says, from `drawable.presentedTime`. Zero until
+    /// the layer presents the frame, and zero for a frame that never got there.
+    var presented: UInt64 = 0
+    /// A newer frame took this one's place and it never reached the layer.
+    var coalesced = false
+    /// Whether `display` was entered on the main thread. It is: the decode loop
+    /// hands over through the main queue. Measured per frame rather than
+    /// assumed, because it is what makes a second main-queue hop inside
+    /// `display` a re-queue of work that is already there.
+    var displayOnMain = false
+}
+
 final class StreamView: NSView {
     private let device: MTLDevice?
     private let queue: MTLCommandQueue?
@@ -28,6 +65,20 @@ final class StreamView: NSView {
     private var textureCache: CVMetalTextureCache?
 
     private var currentFrame: CVPixelBuffer?
+    /// The clock that came with `currentFrame`, cleared as soon as the frame is
+    /// handed to the layer so a later redraw of the same picture is not counted
+    /// as another present.
+    private var currentTrace: FrameTrace?
+    /// Handed over and not drawn yet. A newer frame replacing it means this one
+    /// was decoded, converted and never shown.
+    private var pendingTrace: FrameTrace?
+    /// Frames the layer says it presented, counted from the display's own
+    /// callback: the only event that proves a frame reached the display.
+    /// `presentCount` above counts the call into the layer instead, which also
+    /// counts a frame that was handed over at a moment nothing was composited.
+    private var presentedFrames = 0
+    /// Frames handed over and then replaced before they were drawn.
+    private var supersededFrames = 0
     private var statusText = "Waiting for frames..."
     private var statusLayer: CATextLayer?
     private var framesSeen = 0
@@ -44,6 +95,24 @@ final class StreamView: NSView {
     private(set) var drawCount = 0
     private(set) var presentCount = 0
     private let stateLock = NSLock()
+
+    /// A frame's completed clock, on whatever thread the layer reports the
+    /// present: the moment the display put it on screen, on the same clock the
+    /// frame arrived on.
+    var onPresented: ((FrameTrace) -> Void)?
+    /// A frame that was handed over and never drawn, because a newer one took
+    /// its place.
+    var onSuperseded: ((FrameTrace) -> Void)?
+
+    /// The two counters above, for a reader that is not the main thread.
+    var presentedCount: Int {
+        stateLock.lock(); defer { stateLock.unlock() }
+        return presentedFrames
+    }
+    var supersededCount: Int {
+        stateLock.lock(); defer { stateLock.unlock() }
+        return supersededFrames
+    }
 
     override init(frame: NSRect) {
         device = MTLCreateSystemDefaultDevice()
@@ -114,6 +183,8 @@ final class StreamView: NSView {
         onLocalShortcut = nil
         stateLock.lock()
         currentFrame = nil
+        currentTrace = nil
+        pendingTrace = nil
         framesSeen = 0
         stateLock.unlock()
 
@@ -203,9 +274,21 @@ final class StreamView: NSView {
     override var isFlipped: Bool { true }
 
     /// Hands a decoded frame to the display. Safe to call from the decode queue.
-    func display(_ buffer: CVPixelBuffer) {
+    func display(_ buffer: CVPixelBuffer, trace: FrameTrace = FrameTrace()) {
         guard !tornDown else { return }
+        var trace = trace
+        trace.displayOnMain = Thread.isMainThread
+        var replaced: FrameTrace?
         stateLock.lock()
+        // A frame still waiting to be drawn is about to be replaced: it was
+        // decoded, converted and will never be shown. Counting it here is what
+        // separates presented frames from decoded ones.
+        if let waiting = pendingTrace {
+            supersededFrames += 1
+            replaced = waiting
+        }
+        currentTrace = trace
+        pendingTrace = trace
         currentFrame = buffer
         let w = CVPixelBufferGetWidth(buffer), h = CVPixelBufferGetHeight(buffer)
         if w > 0, h > 0 { frameAspect = Double(w) / Double(h) }
@@ -220,15 +303,30 @@ final class StreamView: NSView {
         framesSeen += 1
         let first = framesSeen == 1
         stateLock.unlock()
+        if let replaced { onSuperseded?(replaced) }
         if first || statusForced {
             DispatchQueue.main.async { [weak self] in
                 self?.statusForced = false
                 self?.statusLayer?.isHidden = true
             }
         }
-        DispatchQueue.main.async { [weak self] in
-            self?.renderNow()
-        }
+        // The frame is already on the main thread here. The decode loop hands it
+        // over through DispatchQueue.main.async - that is the hop that leaves the
+        // receive queue - and this is only ever reached from that block, which
+        // the clock in FrameTrace confirms frame by frame (displayOnMain was true
+        // for every frame that got here). Re-queueing it there drew every frame
+        // one run-loop turn later than it needed to be.
+        //
+        // What that turn costs is what the main thread was doing when the block
+        // landed. Idle, it is one queue drain: the draw began 0.04 ms (median,
+        // p95 0.06) after the main thread had the frame, against 0.02 ms (p95
+        // 0.03) now. Busy with 0.4 ms of its own work every 2 ms, it is that
+        // turn's worth of whatever is ahead of it: 0.04 ms median but 0.42 ms at
+        // the 95th percentile, against 0.02 ms median and 0.03 ms at the 95th
+        // with the hop gone. renderNow() takes the hop itself when it is called
+        // off the main thread, so this stays safe from anywhere else - it just
+        // takes one hop instead of two.
+        renderNow()
     }
 
     private func buildPipeline(device: MTLDevice, pixelFormat: MTLPixelFormat) {
@@ -283,6 +381,7 @@ final class StreamView: NSView {
         setupIfNeeded()
         guard pipeline != nil else { return }
         drawCount += 1
+        let drawStart = DispatchTime.now().uptimeNanoseconds / 1000
         updateDrawableSize()
         guard let device, let queue, let pipeline, let textureCache,
               let metalLayer,
@@ -292,6 +391,7 @@ final class StreamView: NSView {
 
         stateLock.lock()
         let frame = currentFrame
+        let frameTrace = currentTrace
         stateLock.unlock()
         let viewport = pictureViewport(drawableSize: metalLayer.drawableSize)
 
@@ -322,6 +422,30 @@ final class StreamView: NSView {
 
         encoder.endEncoding()
         presentCount += 1
+        // The frame's clock ends at the display, not at the commit: the layer is
+        // asked for the time it actually presented, which is a refresh boundary
+        // rather than "now", and is the number a playout decision would be
+        // judged on. The handler runs on the layer's own thread.
+        if var trace = frameTrace {
+            trace.drawStart = drawStart
+            trace.handed = DispatchTime.now().uptimeNanoseconds / 1000
+            drawable.addPresentedHandler { [weak self] drawable in
+                guard let self else { return }
+                var done = trace
+                done.presented = UInt64(max(0, drawable.presentedTime) * 1_000_000)
+                self.stateLock.lock()
+                self.presentedFrames += 1
+                self.stateLock.unlock()
+                self.onPresented?(done)
+            }
+            stateLock.lock()
+            // Handed: a redraw of the same picture (a resize, coming back on
+            // screen) draws the frame again and must not count as another
+            // present.
+            if currentTrace?.seq == trace.seq { currentTrace = nil }
+            if pendingTrace?.seq == trace.seq { pendingTrace = nil }
+            stateLock.unlock()
+        }
         commandBuffer.present(drawable)
         commandBuffer.commit()
         _ = device

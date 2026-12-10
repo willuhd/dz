@@ -72,7 +72,16 @@ final class SessionController: NSObject {
             out["received"] = host?.packetsSent ?? 0
             out["skippedCadence"] = host?.skippedCadenceCount ?? 0
         case .client:
-            out["frames"] = client?.framesShown ?? 0
+            // What was decoded, and what the display actually showed. The panel
+            // paints "Received" from receivedFps, so the presented pair travels
+            // beside it rather than replacing it: the two are different numbers
+            // and the page owns its own labels.
+            out["frames"] = client?.framesDecoded ?? 0
+            out["decoded"] = client?.framesDecoded ?? 0
+            out["presented"] = client?.framesPresented ?? 0
+            out["coalesced"] = client?.framesCoalesced ?? 0
+            out["presentedFps"] = client?.presentedFps ?? 0
+            out["coalescedFps"] = client?.coalescedFps ?? 0
             out["received"] = client?.packetsReceived ?? 0
             // The measured round trip, not a one-way latency: the panel used to
             // be handed the difference between two machines' clocks here.
@@ -126,9 +135,12 @@ final class SessionController: NSObject {
             let p = host?.packetsSent ?? 0
             return "Hosting: \(f) frames, \(p) packets"
         case .client:
-            let s = client?.framesShown ?? 0
+            // Named as what they are: frames that reached the display, frames a
+            // newer one replaced before they did, and frames the decoder refused.
+            let p = client?.framesPresented ?? 0
+            let c = client?.framesCoalesced ?? 0
             let d = client?.framesDropped ?? 0
-            return "Connected: \(s) frames shown, \(d) dropped"
+            return "Connected: \(p) presented, \(c) coalesced, \(d) dropped"
         }
     }
 
@@ -366,16 +378,22 @@ final class SessionController: NSObject {
             // Whatever the video path decides is what the title says. Counting
             // frames here as well meant two opinions about whether the picture
             // was stalled, and this one lagged by three seconds.
-            let shown = client.framesShown
-            client.noteSecond(shown: shown)
+            client.noteSecond()
             let stalled = client.videoStalled
             let name = self.activeProfileName ?? "Remote"
             let mbps = client.hostStats?.mbps ?? 0
-            let fps = client.receivedFps
+            // The title used to print the decoded rate and call it the frame
+            // rate. Both numbers are printed now, named: the display's and the
+            // decoder's, with the coalesced share when there is one.
+            let presented = client.presentedFps
+            let decoded = client.receivedFps
+            let coalesced = client.coalescedFps
+            let fps = String(format: "%.0f presented / %.0f decoded fps", presented, decoded)
+            let loss = coalesced > 0.5 ? String(format: " — %.0f coalesced", coalesced) : ""
             DispatchQueue.main.async {
                 self.window?.title = stalled
                     ? name + " — reconnecting…"
-                    : name + " — " + String(format: "%.1f", mbps) + " Mbps — " + String(format: "%.0f", fps) + " fps"
+                    : name + " — " + String(format: "%.1f", mbps) + " Mbps — " + fps + loss
             }
         }
         timer.resume()

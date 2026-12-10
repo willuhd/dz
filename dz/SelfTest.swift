@@ -44,6 +44,11 @@ enum SelfTest {
         if !intraPeriodTest() { failures += 1 }
         if !renderTest() { failures += 1 }
         if !qualityTest() { failures += 1 }
+        // The frame clock is opt-in: it opens a window and runs a real session
+        // for five seconds, which is not something a gate should do while it
+        // judges. DZ_FRAME_TRACE=1 runs it and prints the trace.
+        if ProcessInfo.processInfo.environment["DZ_FRAME_TRACE"] != nil,
+           !frameClockTest() { failures += 1 }
 
         say(failures == 0 ? "PASS" : "FAIL: " + String(failures) + " check(s) failed")
         return failures == 0 ? 0 : 1
@@ -3590,6 +3595,365 @@ enum SelfTest {
         let mse = sum / Double(width * height)
         guard mse > 0 else { return 99 }
         return 10 * log10(255.0 * 255.0 / mse)
+    }
+    // MARK: - frame clock
+
+    /// The per-frame clock, measured through the real path: a real window, a
+    /// real CAMetalLayer, a real session, real video over loopback UDP.
+    ///
+    ///     DZ_FRAME_TRACE=1 dz.app/Contents/MacOS/dz --selftest
+    ///
+    /// One row per frame, every stamp on this machine's own uptime clock:
+    /// arrival, the end of decode and the BGRA convert, the queue for the main
+    /// thread, the main thread picking it up, the draw, the layer taking it, and
+    /// the time the display itself says it presented it. Nothing here decides
+    /// when a frame is shown - it is the instrument the held playout decision
+    /// would be judged by, so it measures the shipped path rather than a
+    /// stand-in for it.
+    ///
+    /// It is opt-in because it opens a window and runs a session for five
+    /// seconds: a gate that does that while it judges is not a gate.
+    private static func frameClockTest() -> Bool {
+        say("frame clock (real window, real layer, loopback video)")
+        let app = NSApplication.shared
+        app.setActivationPolicy(.accessory)
+
+        var settings = StreamSettings()
+        settings.width = 640
+        settings.height = 360
+        settings.frameRate = 60
+        settings.bitrate = 4_000_000
+        settings.preset = 10
+
+        do {
+            settings = try settings.validated()
+        } catch {
+            say("  FAIL: profile: " + String(describing: error))
+            return false
+        }
+
+        let listener: ControlChannel
+        let session: ClientSession
+        // Where the host half below sends: the client's own receiver, so this has
+        // to be the number the session bound rather than one written here.
+        let videoPort: UInt16
+        do {
+            let controlPort = try Ports.free()
+            listener = try ControlChannel.listen(port: controlPort)
+            // A listener that reads and answers nothing: this end is the host's
+            // video path and its sockets, not its control protocol.
+            DispatchQueue.global().async { _ = try? listener.acceptAndRead() }
+            Thread.sleep(forTimeInterval: 0.15)
+            let channel = try ControlChannel(host: "127.0.0.1", port: controlPort)
+            // The client binds all three itself - a video receiver, an audio
+            // receiver and a clipboard listener - so each has to be a port that
+            // is actually free.
+            videoPort = try Ports.free()
+            let audioPort = try Ports.free()
+            let clipboardPort = try Ports.free()
+            session = try ClientSession(settings: settings, channel: channel,
+                                        videoPort: videoPort,
+                                        audioPort: audioPort, clipboardPort: clipboardPort)
+        } catch {
+            say("  FAIL: session: " + String(describing: error))
+            return false
+        }
+
+        let view = session.view
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: settings.width,
+                                                 height: settings.height),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.title = "dz frame clock"
+        window.contentView = view
+        window.makeKeyAndOrderFront(nil)
+        // The compositor hands out drawables to a window it can see, and a
+        // menubar app is not frontmost on its own.
+        app.activate(ignoringOtherApps: true)
+        session.start()
+        say("  session started; window fronted")
+
+        // The host half, as much as one Mac needs of it: encode and send on a
+        // thread of its own, at 60 Hz and then all at once.
+        let steadySeconds = 4.0
+        let burstFrames = 40
+        let gate = NSLock()
+        var finished = false
+        var bursting = false
+        var sampled = false
+        let encoder = try? AV1Encoder(settings: settings)
+        let sender = try? VideoSender(host: "127.0.0.1", port: videoPort)
+        let width = settings.width, height = settings.height
+        let luma = width * height, chroma = (width / 2) * (height / 2)
+        let packetSize = settings.packetSize
+        let parity = settings.fecOverhead
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            var picture = [UInt8](repeating: 0, count: luma + chroma * 2)
+            var index: UInt32 = 0
+            func send(_ f: Int) {
+                for y in 0..<height {
+                    let row = y * width
+                    for x in 0..<width { picture[row + x] = UInt8((x &+ y &+ f &* 4) & 0xFF) }
+                }
+                for i in 0..<(chroma * 2) { picture[luma + i] = 128 }
+                guard let encoder, let sender else { return }
+                var scratch = picture
+                let packets = (try? scratch.withUnsafeMutableBytes { raw -> [Data] in
+                    try encoder.encode(i420: raw.baseAddress!)
+                }) ?? []
+                for packet in packets {
+                    let parts = VideoFragmenter.fragments(for: packet, frameIndex: index,
+                                                          timestampMicros: UInt64(index) * 16_666,
+                                                          keyframe: index % 120 == 0,
+                                                          mtu: packetSize,
+                                                          parityOverhead: parity)
+                    sender.send(parts)
+                }
+                index &+= 1
+            }
+            let start = Date()
+            var f = 0
+            while Date().timeIntervalSince(start) < steadySeconds {
+                send(f); f += 1
+                Thread.sleep(forTimeInterval: 1.0 / 60.0)
+            }
+            // Long enough that the steady phase is fully drawn before it is
+            // counted, so the two halves of the report are exact.
+            Thread.sleep(forTimeInterval: 0.35)
+            gate.lock(); bursting = true; gate.unlock()
+            while true {
+                gate.lock(); let ready = sampled; gate.unlock()
+                if ready { break }
+                Thread.sleep(forTimeInterval: 0.004)
+            }
+            // No gap at all: this is what makes presented and coalesced
+            // different numbers on a single slot.
+            for _ in 0..<burstFrames { send(f); f += 1 }
+            Thread.sleep(forTimeInterval: 0.5)
+            gate.lock(); finished = true; gate.unlock()
+        }
+
+        // Two threads of the harness's own, because the main one is busy being
+        // the thing under measurement.
+        //
+        // The frame path runs on the application's own run loop, which is the
+        // one a stream draws on. A hand-pumped \`RunLoop.run(mode:before:)\` is
+        // not the same thing: it returns without draining the main queue in this
+        // process even when the queue has blocks waiting, and a trace taken on
+        // it measures the harness instead of the session. (The pre-existing
+        // --render-check mode pumps by hand and today draws nothing, which is
+        // the same defect from the other side.) NSApplication.run() does service
+        // the queue - checked below, per run - but it does not return here, so
+        // nothing that matters may be waiting on it.
+        var steady: (decoded: Int, presented: Int, coalesced: Int, dropped: Int)?
+        let sampler = DispatchQueue(label: "dz.trace.sample")
+        sampler.async {
+            while true {
+                gate.lock()
+                let started = bursting
+                let ready = sampled
+                gate.unlock()
+                if started, !ready {
+                    steady = session.frameCounts
+                    gate.lock(); sampled = true; gate.unlock()
+                    return
+                }
+                Thread.sleep(forTimeInterval: 0.005)
+            }
+        }
+
+        let reporter = DispatchQueue(label: "dz.trace.report")
+        reporter.async {
+            // The steady phase, its drain, the burst, and the last presents.
+            Thread.sleep(forTimeInterval: steadySeconds + 2.5)
+            gate.lock(); finished = true; gate.unlock()
+
+            let traces = session.recentFrameTraces
+            let total = session.frameCounts
+            let before = steady ?? (0, 0, 0, 0)
+
+            // What the ring holds, one line per frame: the four stamps the
+            // decision needs, the two splits that say where the time went, and
+            // the time the display itself reports.
+            let presented = traces.filter { $0.presented != 0 && $0.handed != 0 }
+            say("  clock: one row per frame, milliseconds from that frame's own arrival")
+            say("    seq  decode  queued   main   draw  layer  screen   receive->layer  receive->screen  main")
+            // Every subtraction here is guarded: these are unsigned counts of
+            // microseconds and an unset stamp is zero, so a bare difference
+            // traps rather than printing a dash.
+            func ms(_ value: UInt64, from base: UInt64) -> String {
+                guard base != 0, value >= base else { return "     —" }
+                return String(format: "%6.2f", Double(value - base) / 1000)
+            }
+            var shown = 0
+            for trace in traces where trace.handed != 0 && shown < 10 {
+                say("    " + String(format: "%4d", Int(truncatingIfNeeded: trace.seq))
+                    + " " + ms(trace.decodeEnd, from: trace.arrival)
+                    + " " + ms(trace.dispatch, from: trace.arrival)
+                    + " " + ms(trace.mainRan, from: trace.arrival)
+                    + " " + ms(trace.drawStart, from: trace.arrival)
+                    + " " + ms(trace.handed, from: trace.arrival)
+                    + " " + ms(trace.presented, from: trace.arrival)
+                    + "     " + ms(trace.handed, from: trace.arrival)
+                    + "           " + ms(trace.presented, from: trace.arrival)
+                    + "     " + (trace.displayOnMain ? "yes" : "NO")
+                    + (trace.coalesced ? "  coalesced" : ""))
+                shown += 1
+            }
+            let neverDrawn = traces.filter { $0.handed == 0 }
+            for trace in neverDrawn.prefix(4) {
+                say("    " + String(format: "%4d", Int(truncatingIfNeeded: trace.seq))
+                    + " decoded at +" + ms(trace.decodeEnd, from: trace.arrival)
+                    + " ms and never reached the layer" + (trace.coalesced ? " (coalesced)" : " (no draw)"))
+            }
+
+            func span(_ label: String, _ values: [UInt64]) -> String {
+                guard !values.isEmpty else { return label + ": n=0" }
+                let sorted = values.sorted()
+                func at(_ share: Double) -> Double {
+                    let index = min(sorted.count - 1, max(0, Int((Double(sorted.count - 1) * share).rounded())))
+                    return Double(sorted[index]) / 1000
+                }
+                return String(format: "%@ median %.2f ms (p05 %.2f, p95 %.2f, max %.2f, n=%d)",
+                              label, at(0.5), at(0.05), at(0.95), at(1.0), sorted.count)
+            }
+            var receiveToLayer: [UInt64] = [], receiveToScreen: [UInt64] = []
+            var queued: [UInt64] = [], mainToDraw: [UInt64] = [], layerToScreen: [UInt64] = []
+            var mainToLayer: [UInt64] = []
+            var decodeTo: [UInt64] = []
+            for trace in traces where trace.decodeEnd >= trace.arrival {
+                decodeTo.append(trace.decodeEnd - trace.arrival)
+            }
+            for trace in presented {
+                if trace.handed >= trace.arrival { receiveToLayer.append(trace.handed - trace.arrival) }
+                if trace.presented >= trace.arrival { receiveToScreen.append(trace.presented - trace.arrival) }
+                // A frame that replaced another in the slot inherited an
+                // already-pending dispatch and has no stamp of its own, so it
+                // has no queue wait to report either.
+                if trace.dispatch != 0, trace.mainRan >= trace.dispatch {
+                    queued.append(trace.mainRan - trace.dispatch)
+                    mainToLayer.append(trace.handed - trace.mainRan)
+                }
+                if trace.drawStart >= trace.mainRan { mainToDraw.append(trace.drawStart - trace.mainRan) }
+                if trace.presented >= trace.handed { layerToScreen.append(trace.presented - trace.handed) }
+            }
+            say("  " + span("decode+convert ", decodeTo))
+            say("  " + span("receive->layer ", receiveToLayer))
+            say("  " + span("receive->screen", receiveToScreen))
+            say("  " + span("main queue wait", queued))
+            say("  " + span("main->draw     ", mainToDraw))
+            say("  " + span("main->layer    ", mainToLayer))
+            say("  " + span("layer->screen  ", layerToScreen))
+            // The tail is the symptom: an idle main thread makes one extra turn
+            // cheap, and a busy one makes it a refresh.
+            let slowDraw = mainToDraw.filter { $0 > 1000 }.count
+            let slowHand = receiveToLayer.filter { $0 > 2000 }.count
+            say("  frames whose draw started more than 1 ms after the main thread had them: "
+                + String(slowDraw) + " of " + String(mainToDraw.count))
+            say("  frames that took more than 2 ms from arrival to the layer: "
+                + String(slowHand) + " of " + String(receiveToLayer.count))
+
+            // The counters, split either side of the burst: this is the
+            // difference the old single counter could not show.
+            say("  counters at the end of the steady phase: "
+                + String(before.decoded) + " decoded, " + String(before.presented) + " presented, "
+                + String(before.coalesced) + " coalesced")
+            let burstDecoded = total.decoded - before.decoded
+            let burstPresented = total.presented - before.presented
+            let burstCoalesced = total.coalesced - before.coalesced
+            say("  counters over the burst of " + String(burstFrames) + " back to back: "
+                + String(burstDecoded) + " decoded, " + String(burstPresented) + " presented, "
+                + String(burstCoalesced) + " coalesced")
+            say("  totals: " + String(total.decoded) + " decoded, " + String(total.presented)
+                + " presented, " + String(total.coalesced) + " coalesced, "
+                + String(total.dropped) + " refused by the decoder")
+            // Coalescing in the single slot is one thing; a frame replaced in the
+            // view after the slot let it through is another, and the second is
+            // what a second main-queue hop could add. It has to be zero in both
+            // builds or the frames presented are not the same frames.
+            say("  frames replaced in the view before they were drawn: "
+                + String(view.supersededCount))
+            let entered = traces.filter { $0.handed != 0 }
+            let onMain = entered.filter { $0.displayOnMain }.count
+            say("  display entered on the main thread: " + String(onMain) + " of "
+                + String(entered.count) + " frames that reached display()")
+            // Order: a frame may be dropped, but an older one may never be drawn
+            // after a newer one. Sorted by the moment the layer took them, the
+            // sequence numbers have to climb.
+            var reordered = 0
+            var lastSeq: UInt64 = 0
+            for trace in entered.sorted(by: { $0.handed < $1.handed }) {
+                if trace.seq < lastSeq { reordered += 1 }
+                lastSeq = trace.seq
+            }
+            say("  frames drawn out of order: " + String(reordered) + " of " + String(entered.count))
+
+            var ok = true
+            if total.decoded == 0 {
+                say("  FAIL: nothing decoded, so the clock measured nothing")
+                ok = false
+            }
+            if total.presented == 0 {
+                say("  FAIL: nothing reached the layer, so there is no presented time to report")
+                ok = false
+            }
+            if total.coalesced == 0 || burstCoalesced == 0 {
+                say("  FAIL: a burst of " + String(burstFrames)
+                    + " frames coalesced nothing, so the two counters cannot be told apart")
+                ok = false
+            }
+            if total.presented + total.coalesced > total.decoded {
+                say("  FAIL: more frames reached an outcome than were decoded")
+                ok = false
+            }
+            if reordered != 0 {
+                say("  FAIL: frames reached the layer out of order")
+                ok = false
+            }
+
+            // Closing is part of the path: a teardown that faults would take the
+            // trace with it. It is AppKit's, so it goes to the main queue.
+            DispatchQueue.main.async {
+                session.stop()
+                view.prepareForTeardown()
+                window.close()
+            }
+            Thread.sleep(forTimeInterval: 0.8)
+            listener.close()
+            say("  closed without crashing")
+            say("  frame clock: " + (ok ? "PASS" : "FAIL")
+                + " (this run stops here; --selftest without DZ_FRAME_TRACE is the gate)")
+            exit(ok ? 0 : 1)
+        }
+
+        // A main thread that has something to do, which is what a session's
+        // main thread has: the event tap, AppKit's own transactions, the panel
+        // and the stall timer all run on it. Left idle, the redundant second hop
+        // costs one queue drain - tens of microseconds - and hides in the
+        // jitter. The question the defect actually poses is what that hop costs
+        // when the main thread is busy, so this can be measured both ways. The
+        // load is the same for both builds and is declared in the output.
+        let loaded = ProcessInfo.processInfo.environment["DZ_FRAME_LOAD"] != nil
+        if loaded {
+            func spin() {
+                let deadline = DispatchTime.now().uptimeNanoseconds + 400_000
+                while DispatchTime.now().uptimeNanoseconds < deadline { }
+                gate.lock(); let carry = !finished; gate.unlock()
+                guard carry else { return }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.002) { spin() }
+            }
+            DispatchQueue.main.async { spin() }
+        }
+        say("  main thread: " + (loaded
+            ? "busy, 0.4 ms of its own work every 2 ms (DZ_FRAME_LOAD)"
+            : "idle (DZ_FRAME_LOAD=1 measures it busy)"))
+        say("  measuring: " + String(format: "%.1f", steadySeconds) + " s at 60 Hz, then a burst of "
+            + String(burstFrames) + " frames; reporting from a thread of its own")
+        app.run()
+        // The reporter exits the process, so this only runs if the run loop
+        // returns, which it has not on this build.
+        return true
     }
     private static func say(_ message: String) {
         FileHandle.standardError.write(Data((message + "\n").utf8))
