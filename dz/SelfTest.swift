@@ -1356,6 +1356,54 @@ enum SelfTest {
                 ok = false
             }
         }
+        // 6. What the profile's number is: the WIRE budget. Parity is paid out
+        //    of it, always. The division used to happen only when adaptation was
+        //    on - and that is off by default - so a PINNED session whose link
+        //    drove parity to its ceiling ran the encoder at the full profile
+        //    rate and priced half as much again on the wire: 9.32 Mbps offered
+        //    to a 4 Mbps link, 34 "reconnecting video" in 60 s and 0.40 fps
+        //    delivered, measured on the session harness. The bar is the number
+        //    the bucket is fed for: at most the profile, whatever the parity is.
+        do {
+            var pinned = Congestion(profileOverhead: max(0, settings.fecOverhead))
+            for _ in 0..<10 {
+                var report = LinkReport(received: 300, recovered: 0, dropped: 0,
+                                        malformed: 0, resets: 0)
+                report.erased = 700
+                report.released = 100
+                pinned.absorb(report)
+            }
+            let parity = pinned.overhead(keyframe: false)
+            let target = pinned.bitrate(configured: settings.bitrate, adaptive: false)
+            var encoderSettings = settings
+            encoderSettings.bitrate = target
+            let priced = Pacer.wireRate(encoderSettings, parity: parity) ?? 0
+            let profilePriced = Pacer.wireRate(settings, parity: 0) ?? 0
+            say("  pinned at the parity ceiling: parity " + String(format: "%.3f", parity)
+                + " -> encoder " + String(target / 1000) + " kbps of a "
+                + String(settings.bitrate / 1000) + " kbps profile, priced "
+                + String(format: "%.0f", priced / 1000) + " KB/s on the wire against the profile's "
+                + String(format: "%.0f", profilePriced / 1000) + " KB/s")
+            if parity < 0.499 {
+                say("  FAIL: the pinned case never reached the parity ceiling - parity "
+                    + String(format: "%.3f", parity) + " of 0.500")
+                ok = false
+            }
+            if target >= settings.bitrate {
+                say("  FAIL: a pinned profile paid no parity out of its number - the encoder is at "
+                    + String(target / 1000) + " kbps with parity at "
+                    + String(format: "%.3f", parity))
+                ok = false
+            }
+            // The 10 kbps the target is rounded to is 0.17% of this profile; the
+            // defect is 50%, so the line is drawn an order of magnitude under it.
+            if priced > profilePriced * 1.002 {
+                say("  FAIL: a pinned profile with parity at its ceiling prices "
+                    + String(format: "%.2f", priced / max(1, profilePriced))
+                    + "x the profile on the wire")
+                ok = false
+            }
+        }
                 let phaseStalls = phase.stop()
         say("  machine across those runs: " + phaseStalls.why)
 

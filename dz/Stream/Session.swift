@@ -131,13 +131,15 @@ final class HostSession {
     /// the control thread and read from the encode queue, so it is behind
     /// stateLock like everything else both of them touch.
     private let congestion: Congestion
-    /// What the profile asked for: the ceiling the rate may return to, and the
-    /// rate itself unless the user turned adaptation on.
+    /// What the profile asked for: the wire budget, and the ceiling the encoder
+    /// may never be configured above.
     private var profileBitrate = 0
-    /// What the encoder is configured with right now. This is what the client is
-    /// told - through SessionStats.targetBitrate, never through the profile - and
-    /// it sits below the profile only when adaptation is on and the link has
-    /// pulled it down. The profile's own number is the user's and never moves.
+    /// What the encoder is configured with right now: the wire budget less the
+    /// parity the fragments are built with, and less whatever adaptation has
+    /// taken off it. This is what the client is told - through
+    /// SessionStats.targetBitrate, never through the profile - so it sits below
+    /// the profile whenever parity is owed, which on a lossy link is always.
+    /// The profile's own number is the user's and never moves.
     private var appliedBitrate = 0
     /// A retune rebuilds the encoder and costs a keyframe, so they are spaced
     /// out rather than chased.
@@ -450,6 +452,13 @@ final class HostSession {
     /// Capture keeps running: only the encoder is replaced, and a fresh encoder
     /// starts with a keyframe, which is what a rate change needs anyway. So the
     /// cost of this is one hitch and one keyframe rather than a new session.
+    ///
+    /// A pinned session arrives here too. Its budget does not follow the link,
+    /// but the parity taken out of that budget does, so the encoder's rate moves
+    /// with it - and only when the move is worth the keyframe it costs, which is
+    /// what acceptLinkReport's hysteresis decides. The profile stays the ceiling
+    /// either way: nothing here can configure the encoder above the number the
+    /// user set.
     private func applyBitrate(_ bitrate: Int) {
         encodeQueue.async { [weak self] in
             guard let self else { return }
@@ -466,6 +475,16 @@ final class HostSession {
             _ = try? self.encoder?.finish()
             self.encoder = replacement
             self.applyPacing(next)
+            // Then the parity. applyPacing has just re-seeded the pacer with the
+            // PROFILE's ratio, which is not what the next frames are built with,
+            // and the next link report is up to a second away: priced with the
+            // ratio in force now, the bucket is fed for exactly the budget. This
+            // is the same mismatch c58f852 fixed on the report path, and a
+            // rebuild is the other way into it.
+            self.stateLock.lock()
+            let parity = self.congestion.overhead(keyframe: false)
+            self.stateLock.unlock()
+            self.pacer?.retune(parity: parity)
             self.stateLock.lock()
             self.appliedBitrate = next.bitrate
             self.stateLock.unlock()
@@ -732,6 +751,11 @@ final class HostSession {
                 self.stateLock.unlock()
                 self.stateLock.lock()
                 self.profileBitrate = accepted.bitrate
+                // The first encoder runs at the profile's own number, undivided:
+                // nothing has been measured, so the profile's ratio is the best
+                // estimate parity there is, and the division arrives with the
+                // first link report whose parity moves the target by more than
+                // the keyframe a rebuild costs. See Congestion.bitrate.
                 self.appliedBitrate = accepted.bitrate
                 self.congestion.reset(profileOverhead: accepted.fecOverhead)
                 self.stateLock.unlock()

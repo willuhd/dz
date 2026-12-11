@@ -22,10 +22,11 @@
 //  on the smallest protection that holds the residual frame loss under target.
 //  The same two numbers move the bitrate, because parity is the smaller half
 //  of the answer - paying for redundancy you did not need is cheaper than
-//  losing frames, and cheaper still is asking for fewer bits. That half of the
-//  loop only runs when the user turned adaptation on: a pinned session runs at
-//  exactly the number the user set, and this keeps to parity, which is the part
-//  that estimates either way.
+//  losing frames, and cheaper still is asking for fewer bits. The profile's
+//  number is what the wire may carry, and parity is paid out of it: the
+//  encoder's rate is that budget divided by the parity the fragments are built
+//  with, whether or not the user turned adaptation on. Adaptation only ever
+//  scales the budget down.
 //
 
 import Foundation
@@ -163,20 +164,30 @@ final class Congestion {
         return min(1, max(0, keyframe ? want * 1.5 : want))
     }
 
-    /// The bitrate to configure the encoder with, given what the profile asked
-    /// for and what the link has been doing.
+    /// The bitrate to configure the encoder with: the profile's number, less
+    /// what parity costs.
     ///
-    /// `adaptive` is the user's answer and the whole of it. Off, the profile's
-    /// number is the rate, exactly: the controller may not scale the encoder,
-    /// and the parity it sizes from the same measurements is the only thing it
-    /// spends them on. On, the result is at most the profile's number.
+    /// The profile's bitrate is the WIRE budget - what the link may carry - and
+    /// not what the encoder may emit. Parity rides on the same wire, so it is
+    /// paid out of that budget, always: the encoder gets `budget / (1 + parity)`.
+    /// Dividing only when `adaptive` was on - and it is off by default - let a
+    /// session pinned at 6 Mbps run the encoder at the full picture rate while
+    /// parity climbed to its 0.5 ceiling and nothing spent the allowance it was
+    /// given: 9.32 Mbps offered to a 4 Mbps link, 34 "reconnecting video" in
+    /// 60 s, 0.40 fps delivered (dx session harness, 720p60/6 Mbps fec10). The
+    /// old frame-dropping in the pacer was what had been limiting the rate.
+    ///
+    /// `adaptive` is the scale and the whole of it: off, the budget is the
+    /// profile's number exactly, so the wire never runs above what the user
+    /// typed; on, the controller may pull the budget down to a quarter of it,
+    /// and may never push it above.
     func bitrate(configured: Int, adaptive: Bool) -> Int {
-        guard adaptive, hasMeasurement, configured > 0 else { return configured }
-        // Parity is not free and it is not extra: it comes out of the same
-        // allowance. Leaving it out let a lossy link raise its own load, which
-        // is the opposite of what the loss asked for - at full parity the
-        // stream offered twice the bits it had been told it could have.
-        let budget = Double(configured) * bitrateScale
+        guard configured > 0 else { return configured }
+        let budget = Double(configured) * (adaptive ? bitrateScale : 1)
+        // The parity those same bytes will be built with: the profile's ratio
+        // until there is a measurement, the link's own loss after, and never
+        // above the 0.5 ceiling - which still leaves the encoder two thirds of
+        // the budget rather than the whole of it and the redundancy besides.
         let forData = budget / (1 + overhead(keyframe: false))
         return max(100_000, Int((forData / 10_000).rounded()) * 10_000)
     }
