@@ -50,6 +50,18 @@ final class AV1Encoder {
     private var isLowDelay: Bool { settings.rateControl == .cbr }
     private let settings: StreamSettings
 
+    /// The preset this encoder is configured with, after `validated()`.
+    ///
+    /// The library does not echo back the preset it decides to run: it maps
+    /// anything above its own ceiling down to M10 inside `enc_handle.c`
+    /// (copy_api_from_app, 4266-4276) and reports that only on stderr, so a
+    /// profile saying 13 encoded at 10 and nothing in dz could tell. The
+    /// settings stop below that ceiling now (`StreamSettings.presetRange`), so
+    /// what this says is what runs; the library's own answer is a line of the
+    /// config summary it prints to stderr, and `--selftest` reads it:
+    /// `SVT [config]: preset / tune / pred struct : 10 / PSNR / low delay`.
+    private(set) var appliedPreset = 0
+
     /// SVT's quality metric: 0 = VQ, 1 = PSNR, 2 = SSIM.
     ///
     /// The library default is PSNR, and this app inherited it by never saying
@@ -147,7 +159,14 @@ final class AV1Encoder {
         cfg.frame_rate_denominator = 1
         cfg.encoder_bit_depth = UInt32(EB_EIGHT_BIT.rawValue)
         cfg.encoder_color_format = EB_YUV420
+        // `validated()` has already clamped this to `StreamSettings.presetRange`,
+        // which is the highest preset this build implements, so the library's
+        // silent mapping has nothing to do: a preset it would have mapped - and
+        // warned about on stderr where nobody reads it - cannot reach it from a
+        // valid profile, or from any profile, because validated() clamps rather
+        // than throws.
         cfg.enc_mode = Int8(self.settings.preset)
+        appliedPreset = self.settings.preset
         cfg.tune = UInt8(max(0, min(2, tune)))
         cfg.screen_content_mode = screenContentMode ? 1 : 0
         cfg.rate_control_mode = UInt8(self.settings.rateControl == .cbr
@@ -239,7 +258,7 @@ final class AV1Encoder {
         // VBR and resets it to zero for low delay, telling you to use the input
         // picture type instead, which is what requestKeyframe does.
 
-        NSLog("dz: encoder preset %d gop %d", cfg.enc_mode, cfg.intra_period_length)
+        NSLog("dz: encoder preset M%d gop %d", appliedPreset, cfg.intra_period_length)
         let set = svt_av1_enc_set_parameter(handle, &cfg)
         guard set == EB_ErrorNone else { throw EncodeError.setup("set_parameter(\(set.rawValue))") }
         let started = svt_av1_enc_init(handle)

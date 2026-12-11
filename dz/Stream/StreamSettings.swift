@@ -42,8 +42,27 @@ struct StreamSettings: Codable, Equatable {
     /// picked from the list used to stream at whatever the profile said rather
     /// than at its own resolution. The size is derived per display.
     var resolutionScale: Double? = 1.0
-    /// SVT-AV1 preset, 0 (slowest, best) through 13 (fastest).
+    /// SVT-AV1 preset, `presetRange`: 0 is the slowest and the best, 10 the
+    /// fastest this build implements.
     var preset: Int = 10
+
+    /// The presets this build of SVT-AV1 implements, 0...10.
+    ///
+    /// The library's own `EncMode` goes to M13 (EbSvtAv1Enc.h:43-60), but it
+    /// maps anything above M10 down to M10 unless `rtc` is set
+    /// (enc_handle.c:4266-4276), and dz never sets it. It says so only on
+    /// stderr - `Svt[warn]: Preset M13 is mapped to M10.` - so the settings
+    /// offered 0...13 and three of the presets a person could pick quietly
+    /// encoded at M10. An encode benchmark across 10, 11, 12 and 13 measured
+    /// one encoder four times: 7,134 kbps at every one of them, to the byte
+    /// (.agents/tmp/k2 §6). A setting a user can choose has to be the setting
+    /// that runs, so the range stops where the library stops.
+    ///
+    /// Read off the library's own enum rather than written as 10, so a build
+    /// that implements more presets moves the range with it. `--selftest`
+    /// states 0...10 as a literal and turns red if this moves, because a wider
+    /// range is then a decision to take, not a silent widening.
+    static let presetRange: ClosedRange<Int> = 0...Int(ENC_M10.rawValue)
     var rateControl: RateControl = .cbr
 
     /// Fraction of the stream spent on parity, 0...1. Fixed, not adaptive:
@@ -68,7 +87,11 @@ struct StreamSettings: Codable, Equatable {
         s.frameRate = max(1, min(frameRate, 240))
         s.bitrate = max(100_000, min(bitrate, 200_000_000))
         if let scale = resolutionScale { s.resolutionScale = max(0.1, min(1.0, scale)) }
-        s.preset = max(0, min(preset, 13))
+        // Clamped, not refused, like every other field here: a profile saved
+        // while the range ran to 13 carries a preset this build does not have,
+        // and the answer is the nearest one it does - an error would throw away
+        // the rest of the profile with it.
+        s.preset = max(Self.presetRange.lowerBound, min(preset, Self.presetRange.upperBound))
         s.fecOverhead = max(0, min(fecOverhead, 1))
         s.jitterFrames = max(1, min(jitterFrames, 30))
         // 0 is off: nothing is captured, encoded or sent.

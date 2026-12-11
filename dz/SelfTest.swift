@@ -31,6 +31,7 @@ enum SelfTest {
         if !controlTest() { failures += 1 }
         if !roundTripTest() { failures += 1 }
         if !configurationTest() { failures += 1 }
+        if !presetClampTest() { failures += 1 }
         if !rateControlTest() { failures += 1 }
         if !bitrateCeilingTest() { failures += 1 }
         if !largeFrameTest() { failures += 1 }
@@ -1771,11 +1772,25 @@ enum SelfTest {
 
     /// Times the encoder over a fixed number of frames at a given size, so
     /// configuration choices are decided by measurement rather than by feel.
+    ///
+    /// The sweep is the range the settings offer, and that is the whole point
+    /// of it: this build does not implement presets 11, 12 or 13 (see
+    /// `StreamSettings.presetRange`), so the four rows this used to print for
+    /// 10-13 were one encoder measured four times - 7,134 kbps at every one, to
+    /// the byte (.agents/tmp/k2 §6) - and nobody could choose a preset from a
+    /// table whose last three rows were the same row. A request above the range
+    /// is now printed at the end rather than timed, because it is the row it
+    /// clamps to.
+    ///
+    /// The slow presets are slow by design: M0 at 1080p is not a real-time
+    /// setting for a screen stream, and this sweep pays for it once, on demand.
     static func encodeBenchmark() -> Int32 {
         let width = 1920, height = 1080, frames = 90
-        print("encode benchmark: " + String(width) + "x" + String(height) + ", " + String(frames) + " frames")
-        for (label, preset) in [("preset 10", 10), ("preset 11", 11),
-                                ("preset 12", 12), ("preset 13", 13)] {
+        let presets = StreamSettings.presetRange
+        print("encode benchmark: " + String(width) + "x" + String(height) + ", " + String(frames)
+              + " frames, presets " + String(presets.lowerBound) + "-" + String(presets.upperBound))
+        for preset in presets {
+            let label = "preset " + String(preset)
             var settings = StreamSettings()
             settings.width = width
             settings.height = height
@@ -1818,6 +1833,16 @@ enum SelfTest {
             let cores = cpuUsed / elapsed
             print("  " + label + ": " + String(format: "%.2f ms/frame (copy %.2f, send %.2f, get %.2f), %.0f fps, %.1f cores busy, %.1f Mbit",
                                               msPerFrame, copyMs, sendMs, getMs, fps, cores, Double(bytes) * 8 / elapsed / 1e6))
+        }
+        // A preset this build does not implement is not timed: it is the row it
+        // clamps to, and timing it would be measuring the same encoder twice -
+        // which is the defect, not the measurement.
+        for asked in [11, 12, 13] {
+            var settings = StreamSettings()
+            settings.preset = asked
+            let applied = (try? settings.validated())?.preset ?? -1
+            print("  preset " + String(asked) + " is not implemented in this build: the settings clamp"
+                  + " it to M" + String(applied) + ", timed above")
         }
         return 0
     }
@@ -3457,6 +3482,273 @@ enum SelfTest {
         }
         say("  configuration: protocol, host state and address resolution ok")
         return true
+    }
+
+    // MARK: - the preset a user picks is the preset that runs
+
+    /// Presets 11, 12 and 13 do not exist in this build, and the settings used
+    /// to offer them.
+    ///
+    /// `enc_handle.c:4266-4276` maps anything above M10 back to M10 unless
+    /// `rtc` is set, which dz never sets, and it says so only on stderr:
+    /// `Svt[warn]: Preset M12 is mapped to M10.` So a profile could say 13 and
+    /// encode at 10, and an encode benchmark across presets 10-13 measured the
+    /// same encoder four times - 7,134 kbps at every one of them, to the byte
+    /// (.agents/tmp/k2 §6). The range is 0...10 now and `validated()` clamps
+    /// anything else, which on its own is only a statement about dz's
+    /// arithmetic. So the question this test asks is what the encoder says.
+    ///
+    /// The library prints the preset it will actually run before it encodes
+    /// anything, in its own config summary: `SVT [config]: preset / tune /
+    /// pred struct : 10 / PSNR / low delay`. That line is read here out of the
+    /// encoder's own words, with fd 2 held open for the length of one encoder's
+    /// construction, and it is the number compared against the settings.
+    ///
+    /// Two controls keep that reading from being a tautology. The same
+    /// configuration with no dz clamp in the way - what a profile carrying 12
+    /// used to reach - must report M10 *and* the mapping warning, which is the
+    /// defect itself reproduced in the suite; and the same at M9 must report 9,
+    /// so an instrument that can only ever say 10 fails here instead of
+    /// passing. Through dz's path nothing is mapped at all, so no warning may
+    /// appear: "impossible to hit from a valid profile" is measured here rather
+    /// than argued.
+    ///
+    /// The raw control also holds the ceiling. If a future SVT build implements
+    /// M12 the warning stops, this goes red, and `StreamSettings.presetRange`
+    /// is widened on purpose instead of silently.
+    private static func presetClampTest() -> Bool {
+        var ok = true
+        // Stated, not read off `StreamSettings.presetRange`: a test that reads
+        // the constant it guards only restates it.
+        let implemented = 0...10
+        if StreamSettings.presetRange != implemented {
+            say("  FAIL: presets: the settings offer "
+                + String(describing: StreamSettings.presetRange)
+                + ", and this test states 0...10")
+            ok = false
+        }
+
+        // What `validated()` answers, value by value - the values, not the
+        // intent, including the two a saved profile is most likely to carry.
+        var rows: [String] = []
+        for asked in [-4, 0, 7, 10, 11, 12, 13, 99] {
+            var settings = StreamSettings()
+            settings.preset = asked
+            rows.append(String(asked) + " -> " + String((try? settings.validated())?.preset ?? -1))
+        }
+        say("  presets: validated() clamps " + rows.joined(separator: ", "))
+        for (asked, want) in [(11, 10), (12, 10), (13, 10), (99, 10), (10, 10), (7, 7), (0, 0), (-4, 0)] {
+            var settings = StreamSettings()
+            settings.preset = asked
+            let got = (try? settings.validated())?.preset ?? -1
+            if got != want {
+                say("  FAIL: presets: " + String(asked) + " was clamped to " + String(got)
+                    + ", not " + String(want))
+                ok = false
+            }
+        }
+
+        // A profile saved while the range ran to 13 still decodes, and the rest
+        // of it survives the clamp: this is the path a saved profile takes - the
+        // decoder hands the field back as it was written, validated() is what
+        // makes it runnable.
+        var saved = StreamSettings()
+        saved.width = 320
+        saved.height = 240
+        saved.frameRate = 30
+        saved.bitrate = 1_000_000
+        saved.preset = 12
+        var restored: StreamSettings?
+        if let data = try? JSONEncoder().encode(saved),
+           let decoded = try? JSONDecoder().decode(StreamSettings.self, from: data),
+           let clean = try? decoded.validated() {
+            restored = clean
+        }
+        guard let profile = restored else {
+            say("  FAIL: presets: a profile carrying preset 12 no longer decodes")
+            return false
+        }
+        if profile.preset != 10 {
+            say("  FAIL: presets: a profile carrying 12 decoded to " + String(profile.preset)
+                + ", not 10")
+            ok = false
+        }
+        if profile.width != 320 || profile.height != 240 || profile.frameRate != 30 {
+            say("  FAIL: presets: clamping the preset changed the rest of the profile")
+            ok = false
+        }
+
+        // The encoder's own report, through dz's path. The profile above says
+        // 12; the encoder must be handed 10, the library must agree, and the
+        // mapping warning must not appear at all.
+        var applied = -1
+        let shipped = captureStderr {
+            guard let encoder = try? AV1Encoder(settings: profile) else { return }
+            applied = encoder.appliedPreset
+            let w = profile.width, h = profile.height
+            var frame = [UInt8](repeating: 96, count: w * h + (w / 2) * (h / 2) * 2)
+            for i in stride(from: 0, to: w * h, by: 5) { frame[i] = UInt8(truncatingIfNeeded: i &* 7) }
+            for _ in 0..<4 {
+                _ = try? frame.withUnsafeMutableBytes { try encoder.encode(i420: $0.baseAddress!) }
+            }
+            _ = try? encoder.finish()
+        }
+        let shippedPreset = presetReported(by: shipped)
+        say("  presets: a profile carrying 12 -> dz configured M" + String(applied)
+            + ", the encoder reports M" + (shippedPreset.map(String.init) ?? "nothing")
+            + ", mapping warning: " + (shipped.contains("is mapped to") ? "PRESENT" : "none"))
+        if applied != 10 {
+            say("  FAIL: presets: the encoder was configured with M" + String(applied) + ", not M10")
+            ok = false
+        }
+        if shippedPreset != 10 {
+            say("  FAIL: presets: the encoder reports M"
+                + (shippedPreset.map(String.init) ?? "nothing (it printed no preset at all)")
+                + ", not M10")
+            ok = false
+        }
+        if shipped.contains("is mapped to") {
+            say("  FAIL: presets: the library had to map the preset, so an unimplemented one reached it")
+            ok = false
+        }
+
+        // The controls. Nothing in the app builds an encoder this way any more:
+        // it is the shape of the configuration that used to reach the library.
+        let raw12 = captureStderr { rawPresetReport(12) }
+        let raw9 = captureStderr { rawPresetReport(9) }
+        let report12 = presetReported(by: raw12)
+        let report9 = presetReported(by: raw9)
+        say("  presets: with no clamp in the way, M12 -> the encoder reports M"
+            + (report12.map(String.init) ?? "nothing") + ", "
+            + (raw12.contains("Preset M12 is mapped to M10")
+               ? "\"Svt[warn]: Preset M12 is mapped to M10\""
+               : "no mapping warning"))
+        say("  presets: with no clamp in the way, M9 -> the encoder reports M"
+            + (report9.map(String.init) ?? "nothing"))
+        if report12 != 10 {
+            say("  FAIL: presets: an unclamped M12 did not report M10 ("
+                + (report12.map(String.init) ?? "nothing") + "), so this test is not reading the encoder")
+            ok = false
+        }
+        if !raw12.contains("Preset M12 is mapped to M10") {
+            say("  FAIL: presets: M12 no longer maps to M10, so this build's ceiling has moved: widen"
+                + " StreamSettings.presetRange to the encoder's own report on purpose")
+            ok = false
+        }
+        if report9 != 9 {
+            say("  FAIL: presets: an unclamped M9 did not report M9 ("
+                + (report9.map(String.init) ?? "nothing") + "), so the reading cannot tell presets apart")
+            ok = false
+        }
+
+        return ok
+    }
+
+    /// The preset the library says it will run, out of its own config summary.
+    ///
+    /// `svt_av1_enc_set_parameter` prints `SVT [config]: preset / tune / pred
+    /// struct : 10 / PSNR / low delay` for every encoder it is given, after the
+    /// mapping, so the number in it is the library's answer to "which preset am
+    /// I running" and not dz's.
+    private static func presetReported(by stderr: String) -> Int? {
+        for line in stderr.split(separator: "\n") where line.contains("preset / tune / pred struct") {
+            guard let field = line.split(separator: ":").last,
+                  let first = field.split(separator: "/").first else { continue }
+            if let value = Int(first.trimmingCharacters(in: .whitespaces)) { return value }
+        }
+        return nil
+    }
+
+    /// The library on a preset dz would no longer hand it.
+    ///
+    /// No clamp anywhere in between: this is what a profile carrying 12 used to
+    /// reach, and it is the control that keeps `presetClampTest`'s reading
+    /// honest. Both the config summary and the mapping warning are produced by
+    /// `svt_av1_enc_set_parameter`, so nothing is encoded - a 320x240 encoder
+    /// comes up in milliseconds.
+    private static func rawPresetReport(_ preset: Int) {
+        var handle: UnsafeMutablePointer<EbComponentType>?
+        var cfg = EbSvtAv1EncConfiguration()
+        guard svt_av1_enc_init_handle(&handle, &cfg) == EB_ErrorNone, let handle else { return }
+        cfg.source_width = 320
+        cfg.source_height = 240
+        cfg.frame_rate_numerator = 30
+        cfg.frame_rate_denominator = 1
+        cfg.encoder_bit_depth = UInt32(EB_EIGHT_BIT.rawValue)
+        cfg.encoder_color_format = EB_YUV420
+        // The line under test: the preset, untouched.
+        cfg.enc_mode = Int8(preset)
+        cfg.rate_control_mode = UInt8(SVT_AV1_RC_MODE_CBR.rawValue)
+        cfg.target_bit_rate = 1_000_000
+        cfg.pred_structure = UInt8(SVT_AV1_PRED_LOW_DELAY_B.rawValue)
+        cfg.intra_period_length = 150
+        if svt_av1_enc_set_parameter(handle, &cfg) == EB_ErrorNone {
+            _ = svt_av1_enc_init(handle)
+        }
+        _ = svt_av1_enc_deinit(handle)
+        _ = svt_av1_enc_deinit_handle(handle)
+    }
+
+    /// Everything the encoder library writes to stderr while `body` runs.
+    ///
+    /// The library's only statement about the preset it will run - and about a
+    /// preset it refuses to run - goes to stderr, so the only honest way to ask
+    /// it is to read its own words. fd 2 is pointed at a pipe for the length of
+    /// the call, and a thread of its own drains it, because a library that
+    /// prints while an encoder is being built must not be handed a pipe that
+    /// can fill up.
+    ///
+    /// Said rather than hidden: anything else written to stderr inside `body`
+    /// comes back in the string and does not reach the console, so `body` is
+    /// kept to the encoder and `say` stays out of it.
+    private static func captureStderr(_ body: () -> Void) -> String {
+        var fds: [Int32] = [-1, -1]
+        guard pipe(&fds) == 0 else {
+            body()
+            return ""
+        }
+        let saved = dup(STDERR_FILENO)
+        guard saved >= 0 else {
+            close(fds[0])
+            close(fds[1])
+            body()
+            return ""
+        }
+        fflush(stderr)
+        guard dup2(fds[1], STDERR_FILENO) >= 0 else {
+            close(fds[0])
+            close(fds[1])
+            close(saved)
+            body()
+            return ""
+        }
+        close(fds[1])
+        let done = DispatchSemaphore(value: 0)
+        let lock = NSLock()
+        var text = Data()
+        let reader = Thread {
+            var buffer = [UInt8](repeating: 0, count: 4_096)
+            while true {
+                let filled = read(fds[0], &buffer, buffer.count)
+                if filled <= 0 { break }
+                lock.lock()
+                text.append(contentsOf: buffer[0..<filled])
+                lock.unlock()
+            }
+            done.signal()
+        }
+        reader.start()
+        body()
+        fflush(stderr)
+        // Restoring fd 2 is also what closes the pipe: it was the last writer.
+        dup2(saved, STDERR_FILENO)
+        close(saved)
+        done.wait()
+        close(fds[0])
+        lock.lock()
+        let captured = String(decoding: text, as: UTF8.self)
+        lock.unlock()
+        return captured
     }
 
     // MARK: - rate control
