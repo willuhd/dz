@@ -59,6 +59,11 @@ final class Pacer {
     /// picture that cannot be on the wire within one of these is one the display
     /// will have replaced before it arrives.
     private var frameNanos: Double
+    /// The rate with no parity in it: the profile's bitrate plus the header on
+    /// every datagram. The rate above is this times the parity being sent, so a
+    /// link that needs more redundancy is fed for more redundancy without the
+    /// profile being re-read.
+    private var base: Double
     private let lock = NSLock()
     /// Frames handed over and not finished. Anything above zero means the wire
     /// is still carrying a frame.
@@ -75,8 +80,9 @@ final class Pacer {
     /// keeps counting what left rather than what was queued.
     var onSent: ((Int, Int) -> Void)?
 
-    init(bytesPerSecond: Double, capacity: Double, frameRate: Double = 60) {
+    init(bytesPerSecond: Double, capacity: Double, frameRate: Double = 60, parity: Double = 0) {
         self.rate = max(1, bytesPerSecond)
+        self.base = max(1, bytesPerSecond) / (1 + max(0, parity))
         // The allowance is what the caller says it is. It used to be floored at
         // a whole second of the link - 750 KB on a 6 Mbps profile - which is the
         // stream's budget rather than a burst allowance, so nothing the encoder
@@ -93,7 +99,8 @@ final class Pacer {
         guard let wireRate = Pacer.wireRate(settings) else { return nil }
         self.init(bytesPerSecond: wireRate,
                   capacity: Pacer.capacity(settings: settings, wireRate: wireRate),
-                  frameRate: Double(max(1, settings.frameRate)))
+                  frameRate: Double(max(1, settings.frameRate)),
+                  parity: max(0, settings.fecOverhead))
     }
 
     /// The burst ceiling for a profile: eight frames of the wire rate, and never
@@ -123,12 +130,27 @@ final class Pacer {
     /// real thread now, a permanent frame drop. This number is the one the stream
     /// has to keep up with for a frame interval to hold a frame.
     static func wireRate(_ settings: StreamSettings) -> Double? {
+        wireRate(settings, parity: max(0, settings.fecOverhead))
+    }
+
+    /// The same, at the parity the fragments are actually built with.
+    ///
+    /// The profile's ratio is what the profile asked for; it is not what the wire
+    /// is handed once the link has been measured. Pricing the profile while
+    /// sending the controller's answer leaves the balance wrong by the
+    /// difference, in whichever direction the link moved: a link driven to 0.396
+    /// was fed for 0.10, which is 27% less than the wire needed and compounds
+    /// every frame's deficit, and the same mismatch on a lossless link prices
+    /// 1.10 while 0.00 goes out, which hides because the bucket is only too full.
+    /// The session retunes with the controller's ratio on every link report; see
+    /// acceptLinkReport.
+    static func wireRate(_ settings: StreamSettings, parity: Double) -> Double? {
         guard settings.bitrate > 0, settings.frameRate > 0 else { return nil }
         let datagrams = Double(settings.packetSize)
         let payload = datagrams - Double(VideoPacket.headerSize)
         guard payload > 0 else { return nil }
         return Double(settings.bitrate) / 8
-            * (1 + max(0, settings.fecOverhead))
+            * (1 + max(0, parity))
             * datagrams / payload
     }
 
@@ -140,14 +162,34 @@ final class Pacer {
     /// the next one uses the new one.
     func retune(settings: StreamSettings) {
         guard let wireRate = Pacer.wireRate(settings) else { return }
-        retune(bytesPerSecond: wireRate,
-               capacity: Pacer.capacity(settings: settings, wireRate: wireRate),
-               frameRate: Double(max(1, settings.frameRate)))
+        apply(rate: wireRate,
+              capacity: Pacer.capacity(settings: settings, wireRate: wireRate),
+              frameRate: Double(max(1, settings.frameRate)),
+              parity: max(0, settings.fecOverhead))
     }
 
-    func retune(bytesPerSecond: Double, capacity: Double, frameRate: Double) {
+    /// Retunes the rate to the parity the fragments are actually being built
+    /// with, keeping the ceiling the same number of frames wide.
+    ///
+    /// The ceiling is sized in frames, so it moves with the rate - by the same
+    /// frames, not by the parity: a link that needs more redundancy is not a link
+    /// that may be handed a bigger burst of pictures. A keyframe carries half as
+    /// much parity again and is not priced separately: the stream is delta frames
+    /// almost all of the time, and a keyframe's extra is the burst the spreading
+    /// is for.
+    func retune(parity: Double) {
         lock.lock()
-        rate = max(1, bytesPerSecond)
+        let frames = capacity / max(1, rate)
+        rate = max(1, base * (1 + max(0, parity)))
+        capacity = max(1, rate * frames)
+        tokens = min(tokens, capacity)
+        lock.unlock()
+    }
+
+    private func apply(rate: Double, capacity: Double, frameRate: Double, parity: Double) {
+        lock.lock()
+        self.rate = max(1, rate)
+        base = max(1, rate) / (1 + max(0, parity))
         self.capacity = max(1, capacity)
         tokens = min(tokens, self.capacity)
         frameNanos = 1_000_000_000 / Double(max(1, frameRate))

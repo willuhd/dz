@@ -1299,7 +1299,64 @@ enum SelfTest {
         steadyReceived = steadyRun.received
         report("steady stream", String(format: "40 frames at 60 Hz, %d datagrams, %d pictures skipped, %d/%d datagrams through the socket, worst hold %.2f ms",
                                        steady, steadySkipped, steadyReceived, steady, steadyRun.held * 1000))
-        let phaseStalls = phase.stop()
+        // 5. What the bucket is fed for. Same keyframe, same pacer, retuned to the
+        //    parity a lossy link drives the controller to: the send must take the
+        //    wire time that parity is worth, not the profile's.
+        //
+        //    Both numbers are printed because the defect was a ratio: the rate
+        //    was priced at settings.fecOverhead while the fragments were built
+        //    with congestion.overhead(keyframe:), which on a link losing a third
+        //    of its fragments is 0.10 against 0.39 - the bucket fed 27% short -
+        //    and on a lossless one, where parity falls to 0.00, the same mismatch
+        //    prices 1.10 for 0.00 and hides.
+        do {
+            var lossy = Congestion(profileOverhead: max(0, settings.fecOverhead))
+            for _ in 0..<10 {
+                var report = LinkReport(received: 600, recovered: 0, dropped: 0,
+                                        malformed: 0, resets: 0)
+                report.erased = 400
+                report.released = 100
+                lossy.absorb(report)
+            }
+            let sentParity = lossy.overhead(keyframe: false)
+            let profilePrice = Pacer.wireRate(settings) ?? 0
+            let sentPrice = Pacer.wireRate(settings, parity: sentParity) ?? 0
+            let sentWireTime = Double(wireBytes) / max(1, sentPrice)
+            var wall = 0.0
+            if let repriced = Pacer(settings: settings) {
+                repriced.retune(parity: sentParity)
+                let run = measure(buffer: 8 * 1024 * 1024, drainPerSecond: 0, settle: 0.1) { sender in
+                    let start = now()
+                    repriced.send(fragments, through: sender)
+                    _ = repriced.waitUntilIdle(10)
+                    return now() - start
+                }
+                wall = run.wall
+            }
+            say("  pacing: parity " + String(format: "%.3f", sentParity) + " priced "
+                + String(format: "%.0f", sentPrice / 1000) + " KB/s against the profile's "
+                + String(format: "%.0f", profilePrice / 1000) + " KB/s; the frame took "
+                + String(format: "%.0f", wall * 1000) + " ms for "
+                + String(format: "%.0f", sentWireTime * 1000) + " ms of wire time at that parity")
+            if wall <= 0 {
+                say("  FAIL: pacing: no pacer to retune to a measured parity")
+                ok = false
+            }
+            if wall >= wireTime * 0.9 {
+                say("  FAIL: pacing: the parity retune changed nothing - the frame still took "
+                    + String(format: "%.0f", wall * 1000) + " ms against the "
+                    + String(format: "%.0f", wireTime * 1000) + " ms the profile's rate prices it at")
+                ok = false
+            }
+            if wallClock("the frame took " + String(format: "%.0f", wall * 1000)
+                         + " ms at parity " + String(format: "%.3f", sentParity),
+                         observed: wall * 1000, limit: sentWireTime * 1600,
+                         allowance: 0, stalls: Stalls(), unit: " ms", digits: 0,
+                         so: "the pacer is not pacing at the parity it was retuned with") {
+                ok = false
+            }
+        }
+                let phaseStalls = phase.stop()
         say("  machine across those runs: " + phaseStalls.why)
 
         // The gate: the same frame, and the three paths it could take. The old

@@ -425,6 +425,14 @@ final class HostSession {
               report.audio ?? 0, report.audioRecovered ?? 0,
               report.audioUnderruns ?? 0, report.audioLate ?? 0,
               overhead, retune ? wanted : current)
+        // The pacer prices what the wire is actually asked to carry, and parity
+        // is the larger half of that difference once the link has been measured.
+        // It used to price the profile's ratio while the fragments were built
+        // with this one, so a link driven to 0.396 was fed for 0.10 - 27% less
+        // than its own wire needed, on top of every other deficit - and a
+        // lossless link, where parity falls to 0.00, was fed for 1.10 and hid.
+        // On the encode queue because that is the thread that owns the pacer.
+        encodeQueue.async { [weak self] in self?.pacer?.retune(parity: overhead) }
         if retune { applyBitrate(wanted) }
     }
 
