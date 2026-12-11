@@ -706,7 +706,7 @@ final class AudioSender {
 struct AudioLiveness: Equatable {
     /// Windows of "sent, and nothing arrived" before the path is dead. One
     /// second each, so the user is silent for about two rather than for the
-    /// session.
+    /// session. Windows that measured nothing do not count towards it.
     static let deadAfter = 2
 
     /// Whether a report has ever shown this host's audio arriving.
@@ -715,16 +715,28 @@ struct AudioLiveness: Equatable {
     private(set) var stalled = 0
     /// The path is dead: fall back to the control stream and stay there.
     private(set) var dead = false
-    /// The client's total as of the previous report, or -1 before the first.
-    private var lastTotal = -1
+    /// The client's total as of the previous report. Zero is a real reading and
+    /// the baseline both: the host zeroes its own accumulator at the moment it
+    /// opens the socket, so zero means "nothing has arrived since the socket
+    /// opened" rather than "no report yet". Seeding this at -1 to mean "not
+    /// seen" made the first window impossible to pass - a path that had sent
+    /// audio and received a report like every other one still counted as a
+    /// stall, because nothing can be larger than a number that does not exist.
+    private var lastTotal = 0
 
     /// One window of the judge: the client's running total of datagrams it has
-    /// received on its own socket, and whether audio went out since the last
-    /// look. A quiet system sends nothing, which is why the window is keyed on
-    /// sends rather than on time alone.
-    mutating func observe(clientTotal: Int, sent: Bool) {
+    /// received on its own socket, whether audio went out since the last look,
+    /// and whether a report arrived at all. A quiet system sends nothing, which
+    /// is why the window is keyed on sends rather than on time alone.
+    ///
+    /// A window with no report in it is not a verdict. The report travels on the
+    /// control stream, which is not the path being judged, so a lost one says
+    /// nothing about the audio port - and counting it as "sent, and nothing
+    /// arrived" condemned a healthy socket the first time a report was late.
+    mutating func observe(clientTotal: Int, sent: Bool, reported: Bool = true) {
         guard !dead else { return }
-        let grew = lastTotal >= 0 && clientTotal > lastTotal
+        guard reported else { return }
+        let grew = clientTotal > lastTotal
         lastTotal = clientTotal
         if grew {
             confirmed = true

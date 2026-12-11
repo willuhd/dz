@@ -2377,17 +2377,51 @@ enum SelfTest {
                 total += 24
                 live.observe(clientTotal: total, sent: true)
             }
+            // The window the host actually sees first, in about half of all tick
+            // phases: the judge runs before the client's report lands, so nothing
+            // was measured. It must not condemn, and the reports that follow it
+            // are what the verdict is drawn from.
+            var phased = AudioLiveness()
+            phased.observe(clientTotal: 0, sent: true, reported: false)
+            let earlyDead = phased.dead
+            phased.observe(clientTotal: 38, sent: true)
+            let lateDead = phased.dead
+            phased.observe(clientTotal: 115, sent: true)
+            phased.observe(clientTotal: 0, sent: true)   // a rebuild restarts the count
+            phased.observe(clientTotal: 52, sent: true)
+            // And a port that accepts every datagram and delivers none still
+            // dies, on reports that arrive: an unmeasured window is not a free
+            // pass for a path that is really dropping them.
+            var filtered = AudioLiveness()
+            filtered.observe(clientTotal: 0, sent: true, reported: false)
+            let filteredEarly = filtered.dead
+            for _ in 0..<2 { filtered.observe(clientTotal: 0, sent: true) }
             say("  audio path, liveness: quiet " + (quiet.dead ? "condemned" : "kept") + ", sent with "
                 + "nothing arriving " + (afterOne ? "dead after one" : "alive after one")
                 + " then " + (afterTwo ? "dead after two" : "alive after two")
                 + ", delivering " + (live.confirmed ? "confirmed" : "never confirmed")
-                + (live.dead ? ", condemned" : ", kept"))
+                + (live.dead ? ", condemned" : ", kept")
+                + "; a late first report " + (earlyDead || lateDead ? "condemned it" : "kept it")
+                + ", and a report carrying nothing " + (filteredEarly ? "condemned it at once" : "waited")
+                + (filtered.dead ? " then died" : " then lived"))
             if quiet.dead || afterOne || !afterTwo {
                 say("  FAIL: audio path: the liveness verdict does not match what the link did")
                 ok = false
             }
             if !live.confirmed || live.dead {
                 say("  FAIL: audio path: a delivering path was not believed")
+                ok = false
+            }
+            if phased.dead {
+                say("  FAIL: audio path: a window that measured nothing condemned a healthy path")
+                ok = false
+            }
+            if !phased.confirmed {
+                say("  FAIL: audio path: the first report that arrived did not confirm the path")
+                ok = false
+            }
+            if filteredEarly || !filtered.dead {
+                say("  FAIL: audio path: reports carrying nothing did not condemn a port that delivers nothing")
                 ok = false
             }
         }

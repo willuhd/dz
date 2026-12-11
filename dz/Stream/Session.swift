@@ -65,6 +65,10 @@ final class HostSession {
     private var audioLiveness = AudioLiveness()
     /// The client's running total of audio datagrams, as its report says.
     private var clientAudioTotal = 0
+    /// Audio-carrying link reports seen, and the count at the last judge tick,
+    /// so a window with no report in it is known rather than assumed quiet.
+    private var audioReports = 0
+    private var audioReportsAtLastLook = 0
     /// What the sender had sent at the last look, so a window can say whether
     /// audio went out at all.
     private var audioSentAtLastLook = 0
@@ -390,6 +394,8 @@ final class HostSession {
         clientClipboardPort = 0
         clientAudioTotal = 0
         audioSentAtLastLook = 0
+        audioReports = 0
+        audioReportsAtLastLook = 0
         audioLiveness = AudioLiveness()
         stateLock.unlock()
     }
@@ -400,9 +406,12 @@ final class HostSession {
         if let audio = report.audio {
             // Delta, like every other counter on this report, and this is what
             // the audio path's verdict is drawn from: the host can see what it
-            // sent, never what arrived.
+            // sent, never what arrived. Counted as well as accumulated, because
+            // the accumulator cannot tell a report that carried zero from a
+            // report that never came, and the verdict has to.
             stateLock.lock()
             clientAudioTotal += Int(audio)
+            audioReports += 1
             stateLock.unlock()
         }
         stateLock.lock()
@@ -515,7 +524,9 @@ final class HostSession {
             stateLock.unlock()
             return
         }
-        audioLiveness.observe(clientTotal: clientAudioTotal, sent: pushed)
+        let reported = audioReports != audioReportsAtLastLook
+        audioReportsAtLastLook = audioReports
+        audioLiveness.observe(clientTotal: clientAudioTotal, sent: pushed, reported: reported)
         let dead = audioLiveness.dead
         stateLock.unlock()
         guard dead else { return }
@@ -590,6 +601,8 @@ final class HostSession {
         stateLock.lock()
         clientAudioTotal = 0
         audioSentAtLastLook = 0
+        audioReports = 0
+        audioReportsAtLastLook = 0
         audioLiveness = AudioLiveness()
         stateLock.unlock()
         NSLog("dz: audio to %@:%d, off the control stream", peer, Int(port))
@@ -1347,12 +1360,18 @@ final class ClientSession {
             // is bad: how many frames were rebuilt, given up on, and arrived too
             // late to use.
             let audio = self.audioPlayout.stats
-            let lastAudio = self.reportedAudio
+            // Both sets of counters start at zero when the session does, so the
+            // first window's delta is the totals themselves and the first report
+            // is a measurement like every other one. Swallowing it left the host
+            // with no audio number at all for the second after it opened the
+            // socket, and its liveness window - which is one second long - read
+            // that second as a stall and closed a socket that had dropped
+            // nothing.
+            let last = self.reportedCounters ?? (received: 0, recovered: 0, dropped: 0,
+                                                 malformed: 0, resets: 0, erased: 0, released: 0)
+            let lastAudio = self.reportedAudio ?? (received: 0, recovered: 0, underruns: 0, late: 0)
             self.reportedAudio = (audio.received, audio.recovered, audio.underruns, audio.late)
-            guard let last = self.reportedCounters else {
-                self.reportedCounters = (received, recovered, dropped, malformed, resets, erased, released)
-                return
-            }
+            self.reportedCounters = (received, recovered, dropped, malformed, resets, erased, released)
             // A rebuild replaces the assembler, so its counters restart at
             // zero. Subtracting across that turns into four billion frames
             // dropped and slams parity to the ceiling.
@@ -1366,13 +1385,10 @@ final class ClientSession {
                                     resets: delta(resets, last.resets))
             report.erased = delta(erased, last.erased)
             report.released = delta(released, last.released)
-            if let lastAudio {
-                report.audio = delta(audio.received, lastAudio.received)
-                report.audioRecovered = delta(audio.recovered, lastAudio.recovered)
-                report.audioUnderruns = delta(audio.underruns, lastAudio.underruns)
-                report.audioLate = delta(audio.late, lastAudio.late)
-            }
-            self.reportedCounters = (received, recovered, dropped, malformed, resets, erased, released)
+            report.audio = delta(audio.received, lastAudio.received)
+            report.audioRecovered = delta(audio.recovered, lastAudio.recovered)
+            report.audioUnderruns = delta(audio.underruns, lastAudio.underruns)
+            report.audioLate = delta(audio.late, lastAudio.late)
             self.stateLock.lock()
             let hostStats = self.hostStats
             self.stateLock.unlock()
