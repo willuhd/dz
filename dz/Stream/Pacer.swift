@@ -9,7 +9,8 @@
 //  How much may leave at once. A frame that fits the allowance is handed to the
 //  socket in one go. The allowance is deliberately generous - several frames'
 //  worth - so an ordinary frame never waits and latency stays flat. This is a
-//  ceiling on bursts, not a clock.
+//  ceiling on bursts, not a clock, and it may not become one: pacing holds a
+//  frame's spread, never its throughput.
 //
 //  What happens to a frame that does not fit. A keyframe is several hundred
 //  datagrams at once, and it is both the frame a bottleneck discards the tail
@@ -22,10 +23,11 @@
 //  object is shaped the way it is. The encode queue is the only thread that can
 //  feed the encoder, so wire time spent there is a stall: a 300 KB keyframe on
 //  a 6 Mbps link is 400 ms of it. Here the encode queue only hands a frame
-//  over - microseconds - and while the wire is busy it skips the next picture
-//  *before* encoding it. Dropping an encoded frame at this end would break the
-//  reference chain at the far end, which costs exactly the keyframe all of this
-//  exists to save, so nothing that has been encoded is ever dropped here.
+//  over - microseconds - and while the wire is more than a frame interval
+//  behind, it skips the next picture *before* encoding it. Dropping an encoded
+//  frame at this end would break the reference chain at the far end, which
+//  costs exactly the keyframe all of this exists to save, so nothing that has
+//  been encoded is ever dropped here.
 //
 
 import Foundation
@@ -35,56 +37,91 @@ final class Pacer {
     /// Bytes per second this stream puts on the wire: the profile, its parity
     /// and its headers. See wireRate(_:).
     private var rate: Double
-    /// How much may be spent at once, before any waiting.
+    /// How much may be spent at once, before any waiting: the burst ceiling.
     private var capacity: Double
+    /// Bytes of that ceiling available right now. It is the link's idle
+    /// capacity and nothing else: every frame that goes out is charged its whole
+    /// wire cost, and the clock credits the same cost back while the wire is
+    /// carrying it. A frame that finds the balance short is spread over its wire
+    /// time and leaves the balance at zero, which is the deficit being paid in
+    /// time rather than in bytes.
     private var tokens: Double
+    /// When the balance was last brought up to date. One clock, advanced only by
+    /// the accounting: advancing it anywhere else loses the credit for whatever
+    /// happened in between, which is a bucket that fills slower than the stream
+    /// spends.
     private var lastNanos: UInt64
-
+    /// When the wire will be free if nothing else is handed over. A frame that
+    /// finds the wire busy starts after it, so a spread frame is paced from its
+    /// own first datagram rather than from the moment it was submitted.
+    private var freeNanos: UInt64
+    /// One frame interval at the profile's rate. The encode gate's unit: a
+    /// picture that cannot be on the wire within one of these is one the display
+    /// will have replaced before it arrives.
+    private var frameNanos: Double
     private let lock = NSLock()
     /// Frames handed over and not finished. Anything above zero means the wire
-    /// is still carrying a frame, which is what the encode queue checks.
+    /// is still carrying a frame.
     private var pendingFrames = 0
     private var cancelled = false
-    /// Where the spreading happens. Serial, so datagrams reach the socket in
-    /// the order they were encoded even though this is a second thread.
+    /// Where the spreading happens. Serial, so datagrams reach the socket in the
+    /// order they were encoded even though this is a second thread.
     private let wire = DispatchQueue(label: "dz.wire", qos: .userInteractive)
-    /// Longest single sleep inside the pacing loop, so a cancellation is
-    /// noticed within it rather than at the end of a paced frame.
+    /// Longest single sleep inside the pacing loop, so a cancellation is noticed
+    /// within it rather than at the end of a paced frame.
     private let slice: TimeInterval = 0.005
 
     /// Called with (datagrams, bytes) as they actually leave, so the readout
     /// keeps counting what left rather than what was queued.
     var onSent: ((Int, Int) -> Void)?
 
-    init(bytesPerSecond: Double, capacity: Double) {
+    init(bytesPerSecond: Double, capacity: Double, frameRate: Double = 60) {
         self.rate = max(1, bytesPerSecond)
         // The allowance is what the caller says it is. It used to be floored at
-        // a whole second of the link - 750 KB on a 6 Mbps profile - which is
-        // the stream's budget rather than a burst allowance, so nothing the
-        // encoder produces could exceed it and the bucket never bit.
+        // a whole second of the link - 750 KB on a 6 Mbps profile - which is the
+        // stream's budget rather than a burst allowance, so nothing the encoder
+        // produces could exceed it and the bucket never bit.
         self.capacity = max(1, capacity)
         self.tokens = self.capacity
         self.lastNanos = DispatchTime.now().uptimeNanoseconds
+        self.freeNanos = self.lastNanos
+        self.frameNanos = 1_000_000_000 / Double(max(1, frameRate))
     }
 
     /// A pacer for a profile, or nil when the profile has no bitrate to pace.
     convenience init?(settings: StreamSettings) {
         guard let wireRate = Pacer.wireRate(settings) else { return nil }
+        self.init(bytesPerSecond: wireRate,
+                  capacity: Pacer.capacity(settings: settings, wireRate: wireRate),
+                  frameRate: Double(max(1, settings.frameRate)))
+    }
+
+    /// The burst ceiling for a profile: eight frames of the wire rate, and never
+    /// less than 64 KB.
+    ///
+    /// Eight and not six: the ceiling has to hold more than the pictures it
+    /// carries, and measured on the 720p60 stream the mean frame is 20.0 KB, so
+    /// six - 84 KB on that profile - is four pictures and eight leaves an
+    /// ordinary frame free after a run of large ones. Not the full second of
+    /// link this used to be: 750 KB is 890 ms of the same link, which is a
+    /// budget rather than a burst, and it is the burst 3f90c7b removed. The line
+    /// above it is the keyframe - a 210-300 ms intra is 177-337 KB - which no
+    /// allowance this side of that budget covers, and which is spread rather
+    /// than covered on purpose.
+    static func capacity(settings: StreamSettings, wireRate: Double) -> Double {
         let frameBytes = wireRate / Double(max(1, settings.frameRate))
-        // Six frames of slack and never less than 64 KB, so an ordinary frame
-        // is free and only a real burst is shaped.
-        self.init(bytesPerSecond: wireRate, capacity: max(64 * 1024, frameBytes * 6))
+        return max(64 * 1024, frameBytes * 8)
     }
 
     /// Bytes per second a profile actually puts on the wire.
     ///
-    /// Not the encoder's bitrate: what travels is that plus the parity the
-    /// frame is protected with and a header on every datagram. Pacing the
-    /// encoder's number instead makes the pacer hand the link 13% less than the
-    /// stream needs, so the bucket runs a deficit it can never recover and
-    /// every frame ends up waiting - which is a permanent latency, and with the
-    /// wire being a real thread now, a permanent frame drop. This number is the
-    /// one the stream has to keep up with for a frame interval to hold a frame.
+    /// Not the encoder's bitrate: what travels is that plus the parity the frame
+    /// is protected with and a header on every datagram. Pacing the encoder's
+    /// number instead makes the pacer hand the link 13% less than the stream
+    /// needs, so the bucket runs a deficit it can never recover and every frame
+    /// ends up waiting - which is a permanent latency, and with the wire being a
+    /// real thread now, a permanent frame drop. This number is the one the stream
+    /// has to keep up with for a frame interval to hold a frame.
     static func wireRate(_ settings: StreamSettings) -> Double? {
         guard settings.bitrate > 0, settings.frameRate > 0 else { return nil }
         let datagrams = Double(settings.packetSize)
@@ -98,70 +135,92 @@ final class Pacer {
     /// Applies a profile to this pacer.
     ///
     /// Retuned rather than replaced: a second pacer would pace a second frame
-    /// onto the same socket at the same time and the two frames' datagrams
-    /// would interleave. The frame already on the wire keeps the rate it
-    /// started with; the next one uses the new one.
+    /// onto the same socket at the same time and the two frames' datagrams would
+    /// interleave. The frame already on the wire keeps the rate it started with;
+    /// the next one uses the new one.
     func retune(settings: StreamSettings) {
         guard let wireRate = Pacer.wireRate(settings) else { return }
-        let frameBytes = wireRate / Double(max(1, settings.frameRate))
-        retune(bytesPerSecond: wireRate, capacity: max(64 * 1024, frameBytes * 6))
+        retune(bytesPerSecond: wireRate,
+               capacity: Pacer.capacity(settings: settings, wireRate: wireRate),
+               frameRate: Double(max(1, settings.frameRate)))
     }
 
-    func retune(bytesPerSecond: Double, capacity: Double) {
+    func retune(bytesPerSecond: Double, capacity: Double, frameRate: Double) {
         lock.lock()
         rate = max(1, bytesPerSecond)
         self.capacity = max(1, capacity)
         tokens = min(tokens, self.capacity)
+        frameNanos = 1_000_000_000 / Double(max(1, frameRate))
         lock.unlock()
     }
 
-    /// True while a frame is still being handed to the socket.
+    /// True while a picture captured now could not be on the wire before a
+    /// fresher one replaced it.
+    ///
+    /// This is the encode gate's input, and what it must NOT answer is "a frame
+    /// is on the wire". A frame being spread is doing its job; the question is
+    /// whether the wire is more than one frame interval behind the capture
+    /// cadence, which is the only case where encoding this picture costs a
+    /// picture that would have been shown. Measured on the build this replaced:
+    /// 29.8 skips a second of 60 captures on an unlimited loopback, where the
+    /// wire was idle 61% of the time.
     var isBusy: Bool {
         lock.lock(); defer { lock.unlock() }
-        return pendingFrames > 0
+        guard pendingFrames > 0 else { return false }
+        let now = DispatchTime.now().uptimeNanoseconds
+        return freeNanos > now &+ UInt64(max(0, frameNanos))
     }
 
     /// Hands one frame to the wire, and returns.
     ///
-    /// The caller is the encode queue and it checks isBusy first, so there is
-    /// never a second frame to hold; the count is kept rather than a flag so a
-    /// caller that gets that wrong queues instead of reordering the stream.
+    /// The caller is the encode queue. What is decided here is only whether the
+    /// frame goes as one burst or is spread; the sending happens on the wire
+    /// thread either way, so this call never waits.
     func send(_ fragments: [VideoPacket], through sender: VideoSender) {
         guard !fragments.isEmpty else { return }
-        lock.lock()
-        // A new frame means the wire is wanted again: cancelling drops what is
-        // in flight, not the pacer. A host that accepted a client after one
-        // left configures and sends again on the same session.
-        cancelled = false
-        pendingFrames += 1
-        lock.unlock()
-        wire.async { [weak self] in self?.drain(fragments, sender: sender) }
-    }
-
-    private func drain(_ fragments: [VideoPacket], sender: VideoSender) {
-        defer {
-            lock.lock(); pendingFrames -= 1; lock.unlock()
-        }
-        // What the frame costs on the wire, headers included: that is what the
-        // link has to carry.
         var wireBytes = 0
         for fragment in fragments { wireBytes += VideoPacket.headerSize + fragment.payload.count }
 
         lock.lock()
+        // A new frame means the wire is wanted again: cancelling drops what is
+        // in flight, not the pacer. A host that accepted a client after one left
+        // configures and sends again on the same session.
+        cancelled = false
+        let now = DispatchTime.now().uptimeNanoseconds
         refillLocked()
         let covered = tokens >= Double(wireBytes)
-        tokens = covered ? tokens - Double(wireBytes) : 0
+        // Charged either way. A burst spends the allowance now; a spread frame
+        // spends the same allowance as the clock credits it back over the wire
+        // time it is about to take, so the balance stays the link's idle capacity
+        // and a frame's bytes are never counted twice. What is left is the
+        // deficit, and the deficit is what the spreading is for - so it is
+        // carried at zero rather than thrown away with the balance.
+        tokens = max(0, tokens - Double(wireBytes))
         let bytesPerSecond = rate
+        let start = freeNanos > now ? freeNanos : now
+        // A frame that goes in one burst is off this thread at once; a spread
+        // frame occupies the wire for its own bytes' worth of time, and the next
+        // one handed over waits behind it.
+        if !covered {
+            freeNanos = start &+ UInt64(Double(wireBytes) / bytesPerSecond * 1_000_000_000)
+        } else if start > freeNanos {
+            freeNanos = start
+        }
+        pendingFrames += 1
         lock.unlock()
 
-        // A frame the allowance cannot cover is the burst the allowance exists
-        // to prevent, so it is spread from its own first datagram rather than
-        // spending what is left of the allowance and waiting for the rest. The
-        // wire time this frame takes is not credit the next ones can spend, so
-        // the token level is left as it is and the clock is reset below.
-        let spread = !covered
+        wire.async { [weak self] in
+            self?.drain(fragments, sender: sender, spread: !covered,
+                        start: start, bytesPerSecond: bytesPerSecond)
+        }
+    }
+
+    private func drain(_ fragments: [VideoPacket], sender: VideoSender,
+                       spread: Bool, start: UInt64, bytesPerSecond: Double) {
+        defer {
+            lock.lock(); pendingFrames -= 1; lock.unlock()
+        }
         var owed: TimeInterval = 0
-        let start = DispatchTime.now().uptimeNanoseconds
         var sentPackets = 0
         var sentBytes = 0
 
@@ -169,8 +228,8 @@ final class Pacer {
             let size = VideoPacket.headerSize + fragment.payload.count
             if spread {
                 // The frame's k-th datagram is due k datagrams' worth of wire
-                // time after the frame started: an absolute deadline, so one
-                // late wakeup does not push everything after it as well.
+                // time after the frame started: an absolute deadline, so one late
+                // wakeup does not push everything after it as well.
                 owed += Double(size) / bytesPerSecond
                 let due = start &+ UInt64(max(0, owed) * 1_000_000_000)
                 guard waitUntil(due) else { break }
@@ -180,10 +239,6 @@ final class Pacer {
             sentPackets += 1
             sentBytes += size
         }
-
-        lock.lock()
-        lastNanos = DispatchTime.now().uptimeNanoseconds
-        lock.unlock()
         if sentPackets > 0 { onSent?(sentPackets, sentBytes) }
     }
 
@@ -215,16 +270,22 @@ final class Pacer {
         lock.unlock()
     }
 
-    /// Blocks until the wire is idle. For the probe and for teardown; nothing
-    /// on the encode queue may call it.
+    /// Blocks until the wire has nothing left to hand over. For the probe and
+    /// for teardown; nothing on the encode queue may call it. This is not isBusy
+    /// inverted: a frame may be on the wire and still be on time.
     @discardableResult
     func waitUntilIdle(_ timeout: TimeInterval = 5) -> Bool {
         let deadline = Date().addingTimeInterval(timeout)
-        while isBusy {
+        while isDraining {
             if Date() > deadline { return false }
             usleep(500)
         }
         return true
+    }
+
+    private var isDraining: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return pendingFrames > 0
     }
 
     private func refillLocked() {

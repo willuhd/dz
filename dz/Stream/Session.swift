@@ -899,13 +899,16 @@ final class HostSession {
         stateLock.unlock()
         guard active, currentSender() != nil, let currentEncoder else { return }
 
-        // A wire still carrying a frame cannot take another one. The picture is
-        // skipped here, before the encoder touches it: the encoder advances its
-        // references whether or not the bytes reach the socket, so a frame
-        // encoded and then dropped would leave the client decoding against a
-        // picture it never had - which costs a keyframe and a round trip, the
-        // exact cost the pacer exists to remove. Skipping the capture instead
-        // leaves the chain intact and the next picture is the freshest one.
+        // A wire more than a frame interval behind cannot take another picture:
+        // it would reach the far end after a fresher one had already replaced
+        // it. That, and not "a frame is on the wire", is the case that skips,
+        // and it skips here, before the encoder touches the picture: the
+        // encoder advances its references whether or not the bytes reach the
+        // socket, so a frame encoded and then dropped would leave the client
+        // decoding against a picture it never had - which costs a keyframe and
+        // a round trip, the exact cost the pacer exists to remove. Skipping the
+        // capture instead leaves the chain intact and the next picture is the
+        // freshest one.
         if pacer?.isBusy == true {
             stateLock.lock(); framesSkipped += 1; skippedBusy += 1; stateLock.unlock()
             return
