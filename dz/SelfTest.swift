@@ -1770,6 +1770,20 @@ enum SelfTest {
 
     // MARK: - encode benchmark
 
+    /// The presets the default sweep times: M10, the one a session streams at,
+    /// and the two neighbours that are a real comparison against it.
+    ///
+    /// Nothing below M7 can be one. At 1080p M6 measures 30 ms/frame (33 fps)
+    /// against the 13.3 ms a 75 fps budget allows, and every preset under it is
+    /// slower still, so no one picks one for a stream. They are still worth
+    /// timing when the question is the encoder rather than the session, which
+    /// is what `--bench-encode-all` is for.
+    ///
+    /// Clamped to the range the build implements, so a build that offers fewer
+    /// presets moves the sweep with it rather than naming one it would clamp.
+    static let benchmarkPresets: ClosedRange<Int> =
+        max(StreamSettings.presetRange.lowerBound, 8)...StreamSettings.presetRange.upperBound
+
     /// Times the encoder over a fixed number of frames at a given size, so
     /// configuration choices are decided by measurement rather than by feel.
     ///
@@ -1782,13 +1796,25 @@ enum SelfTest {
     /// is now printed at the end rather than timed, because it is the row it
     /// clamps to.
     ///
-    /// The slow presets are slow by design: M0 at 1080p is not a real-time
-    /// setting for a screen stream, and this sweep pays for it once, on demand.
-    static func encodeBenchmark() -> Int32 {
+    /// The default sweep is `benchmarkPresets`, not the whole ladder. The range
+    /// the settings offer is 0...10 and the slow end of it is minutes - M0
+    /// measured 688 ms/frame at 1080p, 52x the 13.3 ms a 75 fps budget allows,
+    /// and the whole ladder took 148.8 s here - so a default that timed all
+    /// eleven presets was a diagnostic nobody would sit through. `allPresets`
+    /// is the whole range on request; either way the first line printed says
+    /// which range ran, so a short sweep can never be read as the ladder.
+    static func encodeBenchmark(allPresets: Bool = false) -> Int32 {
         let width = 1920, height = 1080, frames = 90
-        let presets = StreamSettings.presetRange
+        let ladder = StreamSettings.presetRange
+        let presets = allPresets ? ladder : Self.benchmarkPresets
+        let scope = allPresets
+            ? "the whole ladder (--bench-encode-all): expect minutes"
+            : "the default sweep: the preset a session streams, and its neighbours;"
+                + " --bench-encode-all times the whole ladder"
+                + " " + String(ladder.lowerBound) + "-" + String(ladder.upperBound)
         print("encode benchmark: " + String(width) + "x" + String(height) + ", " + String(frames)
-              + " frames, presets " + String(presets.lowerBound) + "-" + String(presets.upperBound))
+              + " frames, presets " + String(presets.lowerBound) + "-" + String(presets.upperBound)
+              + " — " + scope)
         for preset in presets {
             let label = "preset " + String(preset)
             var settings = StreamSettings()

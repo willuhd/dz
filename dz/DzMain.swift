@@ -40,8 +40,15 @@ struct DzMain {
         if CommandLine.arguments.contains("--capture-check") {
             exit(SelfTest.captureCheck())
         }
+        // The encode benchmark times the presets a session could run - M10 and
+        // its neighbours. The whole ladder is minutes at the slow end, so it is
+        // a flag: --bench-encode-all, and the range it swept is printed either
+        // way.
         if CommandLine.arguments.contains("--bench-encode") {
             exit(SelfTest.encodeBenchmark())
+        }
+        if CommandLine.arguments.contains("--bench-encode-all") {
+            exit(SelfTest.encodeBenchmark(allPresets: true))
         }
         if CommandLine.arguments.contains("--bench-quality") {
             exit(SelfTest.qualityBenchmark())
