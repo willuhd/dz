@@ -32,6 +32,7 @@ enum SelfTest {
         if !roundTripTest() { failures += 1 }
         if !configurationTest() { failures += 1 }
         if !rateControlTest() { failures += 1 }
+        if !bitrateCeilingTest() { failures += 1 }
         if !largeFrameTest() { failures += 1 }
         if !clipboardTest() { failures += 1 }
         if !clipboardPathTest() { failures += 1 }
@@ -3491,6 +3492,101 @@ enum SelfTest {
             say("  FAIL: VBR: " + String(describing: error))
             return false
         }
+    }
+
+    // MARK: - the profile is a ceiling
+
+    /// What the encoder emits has to land on the profile, not above it.
+    ///
+    /// A profile is a number a person pinned and a link was sized for, and the
+    /// pacer can only be honest about a wire the encoder filled honestly. The
+    /// encoder does not: SVT's one-pass CBR cuts a picture's target when the
+    /// bucket is short by at most under_shoot_pct/2 per cent
+    /// (pass2_strategy.c:376-413, "target -= (target * pct_low) / 200" with
+    /// pct_low clamped to that field), which is 12.5% at the library's default of
+    /// 25 for CBR, so a stream that runs further over than that can never be
+    /// brought back. Measured on this source, 1280x720 at 60 fps and a 6 Mbps
+    /// profile: +14.6% with the library's default and +0.2% with AV1Encoder's
+    /// settings. It is a steady state and not a hunt: the same rate in the first
+    /// half of the run and the second.
+    ///
+    /// The source is the one that reproduces it: a flat desktop with a noise
+    /// floor of fresh random bytes over the top quarter of the luma plane on
+    /// every picture, which is a capture of something moving with grain on it.
+    /// A still desktop is not a test of a rate: it encodes to a tenth of the
+    /// profile and never exercises the loop at all. The share is chosen so the
+    /// content still fits inside the profile - at a 35% floor the encoder is
+    /// already spending what its coarsest quantiser costs and no setting helps.
+    private static func bitrateCeilingTest() -> Bool {
+        var settings = StreamSettings()
+        settings.width = 1280
+        settings.height = 720
+        settings.frameRate = 60
+        settings.bitrate = 6_000_000
+        settings.preset = 10
+        settings.rateControl = .cbr
+        settings.fecOverhead = 0
+        guard let clean = try? settings.validated(),
+              let encoder = try? AV1Encoder(settings: clean) else {
+            say("  FAIL: bitrate ceiling: could not build an encoder")
+            return false
+        }
+
+        let w = clean.width, h = clean.height
+        let luma = w * h
+        let chroma = (w / 2) * (h / 2)
+        let noisy = luma * 25 / 100
+        let pictures = 600
+        var frame = [UInt8](repeating: 236, count: luma + chroma * 2)
+        for i in 0..<(chroma * 2) { frame[luma + i] = 128 }
+        var bytes = 0
+        var packets = 0
+        // A deterministic generator, so a rerun is byte-identical and the number
+        // this prints is the same number every time it is read. Not a plain
+        // linear-congruential sequence: consecutive draws from one lie on a
+        // lattice, neighbouring samples stay correlated, and the encoder predicts
+        // them - measured here at +1.5% instead of +15%, which is a test of
+        // nothing. SplitMix64 avalanches, so every sample is independent.
+        for index in 0..<pictures {
+            for i in 0..<noisy {
+                var x = (UInt64(truncatingIfNeeded: i) &* 0x9E37_79B9_7F4A_7C15)
+                    ^ (UInt64(truncatingIfNeeded: index) &* 0xBF58_476D_1CE4_E5B9)
+                x ^= x >> 30
+                x = x &* 0xBF58_476D_1CE4_E5B9
+                x ^= x >> 27
+                x = x &* 0x94D0_49BB_1331_11EB
+                x ^= x >> 31
+                frame[i] = UInt8(truncatingIfNeeded: x >> 56)
+            }
+            guard let out = try? frame.withUnsafeMutableBytes({
+                try encoder.encode(i420: $0.baseAddress!)
+            }) else {
+                say("  FAIL: bitrate ceiling: the encoder refused a picture")
+                return false
+            }
+            packets += out.count
+            for packet in out { bytes += packet.count }
+        }
+        for packet in (try? encoder.finish()) ?? [] {
+            packets += 1
+            bytes += packet.count
+        }
+
+        let profile = Double(clean.bitrate) / 1000
+        let achieved = Double(bytes) * 8 * Double(clean.frameRate) / Double(pictures) / 1000
+        let error = 100 * (achieved - profile) / profile
+        say(String(format: "  bitrate ceiling: %.0f kbps against a %.0f kbps profile — %+.1f%%"
+                   + " (%.2f kB a picture, %d packets in %d pictures)",
+                   achieved, profile, error, Double(bytes) / Double(pictures) / 1000,
+                   packets, pictures))
+        // Five per cent, because a profile is a budget and not a hint: the pacer
+        // and the parity budget are both sized from it, so a stream that runs
+        // wide of it makes the wire dishonest no matter how correct they are.
+        guard abs(error) <= 5 else {
+            say(String(format: "  FAIL: the encoder spent %+.1f%% of the profile, not within 5%%", error))
+            return false
+        }
+        return true
     }
 
     // MARK: - render

@@ -154,6 +154,68 @@ final class AV1Encoder {
                                       ? SVT_AV1_RC_MODE_CBR.rawValue
                                       : SVT_AV1_RC_MODE_VBR.rawValue)
         cfg.target_bit_rate = UInt32(self.settings.bitrate)
+        // The rate controller's authority, and the buffer it corrects against.
+        // Both are the same defect seen twice: a one-pass CBR encoder chooses
+        // each picture from a leaky bucket and then cuts that picture's target
+        // when the bucket is short - `pct_low = min(diff/one_pct_bits,
+        // under_shoot_pct)`, `target -= target*pct_low/200`
+        // (pass2_strategy.c:376-413). So the cut is capped at
+        // under_shoot_pct/2: 12.5% at the library's default of 25 for CBR. A
+        // stream that runs further over than that cap cannot be brought back,
+        // because the loop saturates on every picture, forever.
+        //
+        // Measured (.agents/tmp/k2). 1280x720 at 60 fps, a 6 Mbps profile, every
+        // capture fed in, no loss and no pacing: this encoder emits 7,134 kbps -
+        // +18.9%, 14.86 kB a picture - and it does so flat: +16.2% to +21.5% in
+        // every five-second window, +17.3% over the second half of the run, so
+        // it is a steady state and not a hunt. That it is the loop and not the
+        // picture follows from the same content at a 5 Mbps profile, which emits
+        // 5,979 kbps: this encoder can put this picture inside 6 Mbps, it just
+        // does not do so when it is asked for 6. Widening the cap
+        // to the whole documented range, 100, is the fix: +3.9% with the default
+        // bucket and +1.4% with the shallower one below, and it is inert where it
+        // should be: the profiles that already fit move by at most 4% and stay on
+        // the side of the profile they were on - a still desktop 558 -> 579 kbps,
+        // a text page 1,602 -> 1,541, the same page at 1080p 7,863 -> 7,931.
+        //
+        // Quality does not pay for this, it gains. At 720p the picture is 20.76
+        // dB at 6,084 kbps where the default loop spent 7,134 kbps for 19.64
+        // dB: the loop was not buying quality with the excess, it was alternating
+        // 143 kB pictures with 65-byte ones inside each four-picture mini-GOP,
+        // and an even share of the same budget codes this content better. At
+        // 1920x1080 and 75 fps the same trade is 11,775 kbps for 19.25 dB before
+        // and 8,158 kbps for 18.90 dB after - 31% of the budget for a third of a
+        // decibel, which is not a trade a constant bitrate is supposed to make.
+        //
+        // The buffer depths are the other half. They are not dz's buffer, they
+        // are the decoder buffer the loop measures its deficit against:
+        // `optimal_buffer_level` sets the bucket, and `critical_level =
+        // optimal/8` is where the quality ceiling opens all the way
+        // (rc_process.c:2163), so a 600 ms bucket is a loop gain of
+        // 1/600 per millisecond of deficit. At 200 ms the same profile holds to
+        // +1.4% where 600 ms holds it to +3.9%, for 0.01 dB of PSNR at 1080p.
+        // A periodic intra is larger than that whole bucket (101 kB at 720p,
+        // 192 kB at 1080p) and that is fine rather than a hazard: the bucket is
+        // not clipped below zero, so the intra is repaid by the pictures after
+        // it, which is what a CBR stream does with an intra.
+        //
+        // What this cannot do, and nothing inside dz can: when the content costs
+        // more than the profile at the coarsest quantiser AV1 can signal, the
+        // encoder emits that cost whatever it is told. At 720p60 a 35% noise
+        // floor still emits 6,888 kbps against the 6 Mbps profile after this
+        // change, and a 100% one emits 14,386 kbps. Those profiles need fewer
+        // pixels or fewer pictures, not a better loop; `adaptive` is the only
+        // knob dz has for them and it scales the encoder from the link
+        // measurement, not from what the picture cost.
+        //
+        // CBR only. VBR reads the same field, is not the shipped mode, and is not
+        // measured here, so it keeps the library's default.
+        if self.settings.rateControl == .cbr {
+            cfg.under_shoot_pct = 100
+            cfg.starting_buffer_level_ms = 200
+            cfg.optimal_buffer_level_ms = 200
+            cfg.maximum_buffer_size_ms = 400
+        }
         // Low delay has no lookahead, which CBR requires and which a desktop
         // stream wants anyway. VBR is refused in low delay by the library, so
         // it takes the random access structure and the latency that implies.
