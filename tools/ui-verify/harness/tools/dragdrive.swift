@@ -206,11 +206,11 @@ final class Runner: NSObject, WKNavigationDelegate {
           if (!r) return null;
           const b = r.getBoundingClientRect();
           const n = f.querySelector("input[type=number]");
-          const w = f.querySelector(".value");
+          const word = f.querySelector("div.value");
           window.__dragRange = r;
           return JSON.stringify({x:b.x, y:b.y, w:b.width, h:b.height, label:(f.querySelector(".label")||{}).textContent,
             min:r.min, max:r.max, step:r.step, value:r.value,
-            box: n ? (n.hidden ? (w?w.textContent:"?") : n.value) : (w?w.textContent:null)});
+            box: n ? (n.hidden ? (word?word.textContent:null) : n.value) : (word?word.textContent:null)});
         })()
         """
         js(body) { v in
@@ -307,7 +307,10 @@ final class Runner: NSObject, WKNavigationDelegate {
           const r = window.__dragRange;
           const f = r ? r.closest(".field") : null;
           const n = f ? f.querySelector("input[type=number]") : null;
-          const w = f ? f.querySelector(".value") : null;
+          // The number input and the zero stop's word both carry class "value",
+          // so the word has to be asked for by its tag as well: the Auto stop
+          // must read "Auto", not the hidden input's empty value.
+          const word = f ? f.querySelector("div.value") : null;
           const b = r ? r.getBoundingClientRect() : {x:0,y:0,width:0,height:0};
           const S = window.__dragStats || {renders:0,refreshes:0,heights:0,rendersWhileHeld:0,refreshWhileHeld:0};
           const label = \(json(quote(rowLabel)));
@@ -316,9 +319,10 @@ final class Runner: NSObject, WKNavigationDelegate {
           return JSON.stringify({
             t: Math.round(performance.now()*10)/10,
             value: r ? r.value : null,
-            box: n ? (n.hidden ? (w ? w.textContent : "?") : n.value) : (w ? w.textContent : null),
+            box: n ? (n.hidden ? (word ? word.textContent : null) : n.value) : (word ? word.textContent : null),
             same: !!(r && document.contains(r)),
             liveValue: lr ? lr.value : null,
+            boxShown: n ? (n.hidden ? "word" : "number") : "paint",
             liveIsPressed: !!(lr && lr === r),
             active: document.activeElement ? document.activeElement.tagName : null,
             activeIsRange: document.activeElement === r,
