@@ -17,6 +17,12 @@ import CoreVideo
 import ScreenCaptureKit
 
 enum CaptureError: Error, CustomStringConvertible {
+    /// The display asked for is not in the shareable content: it is gone, or it
+    /// belongs to a session that was configured before it went away.
+    ///
+    /// This used to be a silent fall back to "whichever display came first",
+    /// which shares a screen nobody chose and looks like a wrong picture rather
+    /// than a missing one.
     case noDisplay
     case notAuthorized
     case stream(String)
@@ -30,6 +36,33 @@ enum CaptureError: Error, CustomStringConvertible {
     }
 }
 
+/// When a capture stream that stopped is worth starting again.
+///
+/// A stream stops for reasons that heal - a display was woken, a WindowServer
+/// hiccup, a session that lost its surface - and for reasons that do not: a
+/// permission taken away or a display unplugged. Nothing on this side can tell
+/// them apart before trying, so it tries on a doubling delay and then stops,
+/// leaving the reason on the session's state. What it must never do is what it
+/// did before: log a line and leave the session looking configured while
+/// nothing captures.
+enum CaptureRecovery {
+    /// Attempts made before a stream that will not start is reported and left
+    /// alone. Six is a minute and a quarter on the delays below - long enough
+    /// to ride out a display wake, short enough that a revoked permission does
+    /// not retry for ever.
+    static let maxAttempts = 6
+
+    /// The wait before attempt `attempt` (1-based): 0.25, 0.5, 1, 2, 4, 4.
+    static func delay(after attempt: Int) -> TimeInterval {
+        guard attempt > 1 else { return 0.25 }
+        return min(4, 0.25 * pow(2, Double(attempt - 1)))
+    }
+
+    /// Whether another attempt is worth making after `attempt` consecutive
+    /// failures.
+    static func retries(after attempt: Int) -> Bool { attempt < maxAttempts }
+}
+
 final class ScreenSource: NSObject, SCStreamOutput, SCStreamDelegate {
     /// Called once per captured frame, on the capture queue.
     var onFrame: ((CVPixelBuffer) -> Void)?
@@ -37,14 +70,42 @@ final class ScreenSource: NSObject, SCStreamOutput, SCStreamDelegate {
     var onError: ((Error) -> Void)?
 
     private var stream: SCStream?
+    /// Guards `stream`: it is started and stopped from the session's encode
+    /// queue and cleared from ScreenCaptureKit's own delegate queue when a
+    /// stream dies, and those are two threads.
+    private let streamLock = NSLock()
     private let queue = DispatchQueue(label: "dz.capture", qos: .userInteractive)
     private let settings: StreamSettings
+    /// The display this source captures. Fixed for the life of the object: a
+    /// different display is a different source, because the filter, the size
+    /// and the cadence all come from it.
     private let displayID: CGDirectDisplayID
 
     init(settings: StreamSettings, displayID: CGDirectDisplayID = CGMainDisplayID()) {
         self.settings = settings
         self.displayID = displayID
         super.init()
+    }
+
+    /// Whether a stream is running right now.
+    ///
+    /// Only true between a start that returned and a stop or a failure, which
+    /// is what lets the caller tell "the stream is up" from "a stream was
+    /// asked for".
+    var isRunning: Bool {
+        streamLock.lock(); defer { streamLock.unlock() }
+        return stream != nil
+    }
+
+    var capturingDisplay: CGDirectDisplayID { displayID }
+
+    /// Takes the stream out of the way and returns it, so exactly one caller
+    /// can stop a given stream however many of them ask.
+    private func takeStream() -> SCStream? {
+        streamLock.lock(); defer { streamLock.unlock() }
+        let running = stream
+        stream = nil
+        return running
     }
 
     /// The display's refresh rate, or 60 when it cannot be read.
@@ -57,8 +118,19 @@ final class ScreenSource: NSObject, SCStreamOutput, SCStreamDelegate {
 
     /// Starts capture. Throws rather than prompting: the caller decides when to
     /// ask the user for Screen Recording.
+    ///
+    /// Safe to call again after a stream stopped: the previous one is retired
+    /// first, so a restart cannot leave two streams on one source fighting over
+    /// the same callback.
     func start() async throws {
         guard CGPreflightScreenCaptureAccess() else { throw CaptureError.notAuthorized }
+        // A stream that is still up would keep delivering to the same handler
+        // and be leaked when the new one replaced it. Its stop is awaited here
+        // rather than fired and forgotten, because the new stream is about to
+        // take its place.
+        if let previous = takeStream() {
+            try? await previous.stopCapture()
+        }
 
         let content: SCShareableContent
         do {
@@ -66,8 +138,10 @@ final class ScreenSource: NSObject, SCStreamOutput, SCStreamDelegate {
         } catch {
             throw CaptureError.stream(error.localizedDescription)
         }
-        guard let display = content.displays.first(where: { $0.displayID == displayID })
-                ?? content.displays.first else {
+        // The display that was asked for, or nothing. Falling back to the first
+        // display in the list shares a different screen than the one chosen and
+        // the picture is the only place that shows it.
+        guard let display = content.displays.first(where: { $0.displayID == displayID }) else {
             throw CaptureError.noDisplay
         }
 
@@ -95,17 +169,22 @@ final class ScreenSource: NSObject, SCStreamOutput, SCStreamDelegate {
         let stream = SCStream(filter: filter, configuration: config, delegate: self)
         do {
             try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
-            try await stream.startCapture()
         } catch {
             throw CaptureError.stream(error.localizedDescription)
         }
-        self.stream = stream
+        // Published before the start is awaited, so a stop that arrives while
+        // the stream is coming up retires this one rather than nothing.
+        streamLock.lock(); self.stream = stream; streamLock.unlock()
+        do {
+            try await stream.startCapture()
+        } catch {
+            _ = takeStream()
+            throw CaptureError.stream(error.localizedDescription)
+        }
     }
 
     func stop() {
-        let running = stream
-        stream = nil
-        guard let running else { return }
+        guard let running = takeStream() else { return }
         Task { try? await running.stopCapture() }
     }
 
@@ -127,7 +206,19 @@ final class ScreenSource: NSObject, SCStreamOutput, SCStreamDelegate {
         onFrame?(buffer)
     }
 
+    /// A stream stopped by itself: a revoked permission, a display that went
+    /// away, a WindowServer hiccup.
+    ///
+    /// The stream is retired before anything is reported, so the owner can start
+    /// this source again; and a callback from a stream that was already retired
+    /// (our own stop, or a rebuild that replaced it) is ignored rather than
+    /// reported as a failure of the stream that is running now.
     func stream(_ stream: SCStream, didStopWithError error: Error) {
+        streamLock.lock()
+        let current = self.stream
+        if current === stream { self.stream = nil }
+        streamLock.unlock()
+        guard current === stream else { return }
         onError?(error)
     }
 }

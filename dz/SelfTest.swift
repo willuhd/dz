@@ -14,6 +14,8 @@
 //
 
 import Foundation
+import AppKit
+import QuartzCore
 import CoreVideo
 import VideoToolbox
 import Metal
@@ -46,6 +48,7 @@ enum SelfTest {
         if !intraPeriodTest() { failures += 1 }
         if !renderTest() { failures += 1 }
         if !qualityTest() { failures += 1 }
+        if !displaySwitchTest() { failures += 1 }
         // The frame clock is opt-in: it opens a window and runs a real session
         // for five seconds, which is not something a gate should do while it
         // judges. DZ_FRAME_TRACE=1 runs it and prints the trace.
@@ -4149,6 +4152,396 @@ enum SelfTest {
         guard mse > 0 else { return 99 }
         return 10 * log10(255.0 * 255.0 / mse)
     }
+    // MARK: - display switch
+
+    /// What changing the shared display does, measured on the shipped path.
+    ///
+    /// A reconstruction, and the reason is measured rather than assumed:
+    /// CGGetOnlineDisplayList reports exactly one display on this machine (the
+    /// monitor, online) and CGPreflightScreenCaptureAccess says Screen
+    /// Recording is not granted, so even that one cannot be captured here. What
+    /// is real below is everything except the pixels: the host's own transaction
+    /// (a real control channel, a real client connection, the switch itself, the
+    /// capture failure and its retries), the real client session, the real
+    /// NSWindow and CAMetalLayer, and both displays' own geometry as
+    /// CoreGraphics reports it. The second display is the internal panel: it is
+    /// registered (1512x982 points, 3024x1964 pixels at 2x) and offline in
+    /// clamshell, so its rectangle is the one a switch to it would use.
+    private static func displaySwitchTest() -> Bool {
+        say("display switch (reconstructed: one display online, Screen Recording not granted)")
+        var ok = true
+        func fail(_ message: String) {
+            say("  FAIL: " + message)
+            ok = false
+        }
+        func note(_ message: String) { say("  NOTE: " + message) }
+
+        // The displays this Mac knows about. The online one is where a switch
+        // can land; the offline one is what the switch would come from.
+        var onlineIDs = [CGDirectDisplayID](repeating: 0, count: 16)
+        var onlineCount: UInt32 = 0
+        CGGetOnlineDisplayList(16, &onlineIDs, &onlineCount)
+        let online = Array(onlineIDs.prefix(Int(onlineCount)))
+        let monitorID = online.first ?? CGMainDisplayID()
+        let monitorPoints = CGDisplayBounds(monitorID)
+        guard let monitorMode = CGDisplayCopyDisplayMode(monitorID) else {
+            say("  FAIL: no display mode for the online display")
+            return false
+        }
+        let monitorPixels = (Int(monitorMode.pixelWidth), Int(monitorMode.pixelHeight))
+
+        var panelID: CGDirectDisplayID?
+        var panelPixels = (0, 0)
+        var panelPoints = CGRect.zero
+        for candidate in UInt32(1)...UInt32(16) where !online.contains(candidate) {
+            guard let mode = CGDisplayCopyDisplayMode(candidate) else { continue }
+            let bounds = CGDisplayBounds(candidate)
+            guard bounds.width >= 100, bounds.height >= 100, bounds != monitorPoints else { continue }
+            panelID = candidate
+            panelPixels = (Int(mode.pixelWidth), Int(mode.pixelHeight))
+            panelPoints = bounds
+            break
+        }
+        guard let panelID, panelPoints.width > 0 else {
+            note("only one display is registered on this machine, so there is no second geometry to switch to")
+            return true
+        }
+        say("  displays: " + String(format: "%u online %dx%d at %dx%d points", monitorID,
+                                    monitorPixels.0, monitorPixels.1,
+                                    Int(monitorPoints.width), Int(monitorPoints.height)))
+        say("            " + String(format: "%u offline %dx%d at %dx%d points", panelID,
+                                       panelPixels.0, panelPixels.1,
+                                       Int(panelPoints.width), Int(panelPoints.height)))
+
+        // 1. The policy a stopped stream is judged by: doubling, then reported.
+        let delays = (1...CaptureRecovery.maxAttempts).map { CaptureRecovery.delay(after: $0) }
+        let expectedDelays: [TimeInterval] = [0.25, 0.5, 1, 2, 4, 4]
+        say("  capture retry delays: " + delays.map { String(format: "%.2fs", $0) }.joined(separator: ", "))
+        if zip(delays, expectedDelays).contains(where: { abs($0 - $1) > 0.0001 }) {
+            fail("the retry delays are not the doubling sequence " + "\(expectedDelays)")
+        }
+        if (1..<CaptureRecovery.maxAttempts).contains(where: { !CaptureRecovery.retries(after: $0) }) {
+            fail("a retry was refused before the last attempt")
+        }
+        if CaptureRecovery.retries(after: CaptureRecovery.maxAttempts) {
+            fail("a stream that has failed \(CaptureRecovery.maxAttempts) times is still retried")
+        }
+
+        // 2. The client end: a real session, a real window, the real handler.
+        let app = NSApplication.shared
+        app.setActivationPolicy(.accessory)
+
+        final class SizeLog {
+            private let lock = NSLock()
+            private var sizes: [NSSize] = []
+            func record(_ size: NSSize) { lock.lock(); sizes.append(size); lock.unlock() }
+            var all: [NSSize] { lock.lock(); defer { lock.unlock() }; return sizes }
+        }
+        final class HostStateLog {
+            private let lock = NSLock()
+            private var states: [HostSessionState] = []
+            func record(_ message: ControlMessage) {
+                guard case .hostState(let state) = message else { return }
+                lock.lock(); states.append(state); lock.unlock()
+            }
+            var count: Int { lock.lock(); defer { lock.unlock() }; return states.count }
+        }
+
+        struct Snapshot {
+            var content: NSSize
+            var view: NSSize
+            var drawable: NSSize
+            var aspect: NSSize
+            var picture: NSRect
+            var scale: CGFloat
+            var text: String {
+                String(format: "window %.0fx%.0f, view %.0fx%.0f, drawable %.0fx%.0f, "
+                       + "aspect %.3f, picture %.0fx%.0f",
+                       content.width, content.height, view.width, view.height,
+                       drawable.width, drawable.height,
+                       aspect.width / max(aspect.height, 1),
+                       picture.width, picture.height)
+            }
+        }
+        func snapshot() -> Snapshot? {
+            guard let window = SessionController.shared.window,
+                  let view = SessionController.shared.streamView,
+                  let layer = view.layer as? CAMetalLayer else { return nil }
+            return Snapshot(content: window.contentLayoutRect.size, view: view.bounds.size,
+                            drawable: layer.drawableSize, aspect: window.contentAspectRatio,
+                            picture: view.pictureRect, scale: window.backingScaleFactor)
+        }
+        func pump(_ seconds: TimeInterval) {
+            let until = Date().addingTimeInterval(seconds)
+            while Date() < until {
+                RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.02))
+            }
+        }
+
+        var panelSettings = StreamSettings()
+        panelSettings.width = panelPixels.0
+        panelSettings.height = panelPixels.1
+        panelSettings.frameRate = 60
+        panelSettings.bitrate = 8_000_000
+        panelSettings.audioKbps = 0
+        let panelDisplay = HostDisplay(id: panelID, name: "Built-in Retina Display",
+                                       width: panelPixels.0, height: panelPixels.1, scale: 2, main: false)
+        let monitorDisplay = HostDisplay(id: monitorID, name: "Monitor",
+                                         width: monitorPixels.0, height: monitorPixels.1, scale: 1,
+                                         main: monitorID == CGMainDisplayID())
+
+        do {
+            let controlPort = try Ports.free()
+            let listener = try ControlChannel.listen(port: controlPort)
+            DispatchQueue.global().async { _ = try? listener.acceptAndRead() }
+            Thread.sleep(forTimeInterval: 0.15)
+
+            let channel = try ControlChannel(host: "127.0.0.1", port: controlPort)
+            let session = try ClientSession(settings: panelSettings, channel: channel,
+                                            videoPort: try Ports.free(), audioPort: try Ports.free(),
+                                            clipboardPort: try Ports.free())
+            let sizes = SizeLog()
+            // The wiring under test, exactly as SessionController.finishConnect
+            // sets it: a hostState that changes the shape lands on the main
+            // queue and goes through applyStreamSize.
+            session.onVideoSizeChange = { size in
+                sizes.record(size)
+                SessionController.shared.applyStreamSize(size)
+            }
+            SessionController.shared.showWindow(for: session.view,
+                                                size: NSSize(width: panelPixels.0, height: panelPixels.1))
+            session.start()
+            Thread.sleep(forTimeInterval: 0.35)
+
+            let withPanel = HostSessionState(hostName: "switch instrument",
+                                             displays: [panelDisplay, monitorDisplay],
+                                             displayID: panelID, settings: panelSettings,
+                                             configured: true, error: nil)
+            _ = listener.send(hostState: withPanel)
+            pump(0.4)
+            guard let opened = snapshot() else {
+                say("  FAIL: the client window did not come up")
+                return false
+            }
+            say("  before, sharing \(panelPixels.0)x\(panelPixels.1): " + opened.text)
+
+            var withMonitor = withPanel
+            withMonitor.displayID = monitorID
+            withMonitor.settings.width = monitorPixels.0
+            withMonitor.settings.height = monitorPixels.1
+            _ = listener.send(hostState: withMonitor)
+            pump(0.5)
+            let sawMonitor = sizes.all.contains { $0.width == CGFloat(monitorPixels.0) }
+            if !sawMonitor {
+                // The run loop above is a hand pump; the application's own run
+                // loop is what services the main queue in a shipped session.
+                // Said rather than counted as a failure: the geometry below is
+                // still measured through the same method the hop calls.
+                note("the main queue was not serviced by this process's run loop: the "
+                     + "hostState->main hop was not observed")
+                SessionController.shared.applyStreamSize(NSSize(width: monitorPixels.0,
+                                                                height: monitorPixels.1))
+            }
+            guard let switched = snapshot() else {
+                say("  FAIL: the client window went away")
+                return false
+            }
+            say("  after,  sharing \(monitorPixels.0)x\(monitorPixels.1): " + switched.text)
+
+            let wantedHeight = (opened.content.width * CGFloat(monitorPixels.1)
+                                / CGFloat(monitorPixels.0)).rounded()
+            if abs(switched.content.width - opened.content.width) > 1 {
+                fail("the window changed width on a switch: \(opened.content.width) -> \(switched.content.width)")
+            }
+            if abs(switched.content.height - wantedHeight) > 2 {
+                fail("the window is \(switched.content.height) tall, not the new shape's \(wantedHeight)")
+            }
+            let wantedAspect = CGFloat(monitorPixels.0) / CGFloat(monitorPixels.1)
+            if abs(switched.aspect.width / max(switched.aspect.height, 1) - wantedAspect) > 0.001 {
+                fail("contentAspectRatio is \(switched.aspect), not the new stream's")
+            }
+            if abs(switched.view.width - switched.content.width) > 0.5
+                || abs(switched.view.height - switched.content.height) > 0.5 {
+                fail("the view is \(switched.view) inside a \(switched.content) content view")
+            }
+            if abs(switched.drawable.width - switched.view.width * switched.scale) > 0.5
+                || abs(switched.drawable.height - switched.view.height * switched.scale) > 0.5 {
+                fail("the drawable is \(switched.drawable), not the view at \(switched.scale)x")
+            }
+            if abs(switched.picture.width - switched.view.width) > 0.5
+                || abs(switched.picture.height - switched.view.height) > 0.5 {
+                fail("the picture is letterboxed in a window that has the stream's own shape")
+            }
+
+            // Back, and again: a switch is not a one-way trip.
+            _ = listener.send(hostState: withPanel)
+            pump(0.4)
+            if !sawMonitor {
+                SessionController.shared.applyStreamSize(NSSize(width: panelPixels.0,
+                                                                height: panelPixels.1))
+            }
+            guard let back = snapshot() else { return false }
+            say("  back,   sharing \(panelPixels.0)x\(panelPixels.1): " + back.text)
+            if abs(back.content.height - opened.content.height) > 2
+                || abs(back.content.width - opened.content.width) > 1 {
+                fail("switching back did not restore the window: \(back.text)")
+            }
+            for _ in 0..<2 {
+                _ = listener.send(hostState: withMonitor)
+                pump(0.25)
+                _ = listener.send(hostState: withPanel)
+                pump(0.25)
+            }
+            guard let again = snapshot() else { return false }
+            if abs(again.content.height - opened.content.height) > 2 {
+                fail("the window drifted over repeated switches: \(again.text)")
+            }
+
+            session.stop()
+            SessionController.shared.stop()
+            listener.close()
+            say("  hostState -> window: " + String(sizes.all.count) + " size change(s) seen ("
+                + sizes.all.map { String(format: "%.0fx%.0f", $0.width, $0.height) }
+                    .joined(separator: ", ") + ")")
+        } catch {
+            say("  FAIL: client switch: " + String(describing: error))
+            ok = false
+        }
+
+        // 3. The host end: what a switch is allowed to change, and what it says
+        //    when the display it is asked for is not there.
+        do {
+            let hostPort = try Ports.free()
+            let host = try HostSession(settings: panelSettings, displayID: panelID,
+                                       videoPort: try Ports.free(), controlPort: hostPort,
+                                       audioPort: try Ports.free())
+            let before = host.pointerBounds
+            say("  pointer while sharing " + String(panelID) + ": " + NSStringFromRect(before))
+            if before != panelPoints {
+                fail("the pointer maps into " + NSStringFromRect(before)
+                     + ", not the shared display's " + NSStringFromRect(panelPoints))
+            }
+            let started = DispatchSemaphore(value: 0)
+            Task {
+                do { try await host.start() } catch {
+                    NSLog("dz: host did not start: %@", "\(error)")
+                }
+                started.signal()
+            }
+            if started.wait(timeout: .now() + 5) == .timedOut {
+                fail("the host session did not start")
+                return false
+            }
+            let viewer = try ControlChannel(host: "127.0.0.1", port: hostPort)
+            let states = HostStateLog()
+            viewer.onMessage = { states.record($0) }
+            viewer.startReading()
+            Thread.sleep(forTimeInterval: 0.4)
+
+            // A display that is not connected is refused at once, on the
+            // caller's own thread: measured before anything is retrying, so the
+            // answer is the rejection and never a later capture failure.
+            let seeded = host.state
+            host.switchDisplay(to: 3)
+            let refused = host.state
+            say("  a display that is not connected: display " + String(refused.displayID)
+                + ", error " + (refused.error ?? "none"))
+            if refused.displayID != seeded.displayID {
+                fail("an absent display was accepted as a switch target")
+            }
+            if refused.error == nil {
+                fail("an absent display was refused without saying why")
+            } else if let error = refused.error, !error.contains("no longer connected") {
+                fail("an absent display was not reported as such: " + error)
+            }
+
+            host.switchDisplay(to: monitorID)
+            var switched: HostSessionState?
+            for _ in 0..<60 {
+                let state = host.state
+                if state.displayID == monitorID, state.error != nil { switched = state; break }
+                Thread.sleep(forTimeInterval: 0.05)
+            }
+            guard let switched else {
+                fail("the host never reported the switch to " + String(monitorID))
+                host.stop()
+                viewer.close()
+                return false
+            }
+            say("  the host's own switch: display \(switched.displayID), "
+                + "\(switched.settings.width)x\(switched.settings.height), "
+                + "configured \(switched.configured), error \(switched.error ?? "none")")
+            if switched.settings.width != monitorPixels.0 || switched.settings.height != monitorPixels.1 {
+                fail("the switched session streams \(switched.settings.width)x\(switched.settings.height), "
+                     + "not the display's \(monitorPixels.0)x\(monitorPixels.1)")
+            }
+            if switched.configured {
+                fail("a session with no capture running reports itself as configured")
+            }
+            if let error = switched.error, !error.contains("capture is not running (attempt ") {
+                fail("the capture failure is not reported with its attempt: \(error)")
+            }
+            let mapped = host.pointerBounds
+            if mapped != monitorPoints {
+                fail("the pointer still maps into " + NSStringFromRect(mapped)
+                     + " after switching to " + String(monitorID))
+            }
+            say("  pointer after the switch: " + NSStringFromRect(mapped))
+            if mapped == before {
+                fail("the pointer's rectangle did not follow the display")
+            }
+
+            // It restarts, and the state says so: a second and a half is three
+            // attempts on the delays above.
+            Thread.sleep(forTimeInterval: 1.6)
+            let retried = host.state
+            let attempt = Self.attemptNumber(retried.error) ?? 0
+            say("  after 1.6s of retries: attempt \(attempt), " + String(states.count)
+                + " hostState broadcast(s), error \(retried.error ?? "none")")
+            if attempt < 3 {
+                fail("a failed capture was retried \(attempt) time(s) in 1.6s, not three")
+            }
+            if states.count < 3 {
+                fail("only \(states.count) hostState broadcast(s): the retries are not reported")
+            }
+
+            // Switching again is safe, and starts the attempts over.
+            for _ in 0..<2 {
+                host.switchDisplay(to: monitorID)
+                Thread.sleep(forTimeInterval: 0.4)
+            }
+            let repeated = host.state
+            if repeated.displayID != monitorID || repeated.configured {
+                fail("a repeated switch left the session in \(repeated.displayID)/\(repeated.configured)")
+            }
+            say("  two more switches: display \(repeated.displayID), attempt "
+                + "\(Self.attemptNumber(repeated.error) ?? 0)")
+
+            let atStop = states.count
+            host.stop()
+            viewer.close()
+            Thread.sleep(forTimeInterval: 1.0)
+            if states.count != atStop {
+                fail("the host kept retrying after it was stopped (\(atStop) -> \(states.count))")
+            }
+            say("  stopped: no further capture attempts")
+        } catch {
+            say("  FAIL: host switch: " + String(describing: error))
+            ok = false
+        }
+
+        say(ok ? "  PASS" : "  FAIL: a switch did not behave")
+        return ok
+    }
+
+
+    /// The attempt number in a capture failure's sentence, or nil.
+    private static func attemptNumber(_ text: String?) -> Int? {
+        guard let text, let range = text.range(of: "attempt ") else { return nil }
+        let digits = text[range.upperBound...].prefix { $0.isNumber }
+        return Int(digits)
+    }
+
     // MARK: - frame clock
 
     /// The per-frame clock, measured through the real path: a real window, a

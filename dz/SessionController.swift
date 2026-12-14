@@ -22,11 +22,13 @@ final class SessionController: NSObject {
     private(set) var lastError: String?
     private var host: HostSession?
     private var client: ClientSession?
-    private var window: NSWindow?
+    /// The window the client draws into. Read-only outside this file: an
+    /// instrument measures the real window rather than a copy of one.
+    private(set) var window: NSWindow?
     private var windowIsClosing = false
     /// Held separately so closing never has to message a window that AppKit
     /// has already taken apart.
-    private var streamView: StreamView?
+    private(set) var streamView: StreamView?
     private var stallTimer: DispatchSourceTimer?
     private var lastFrameCount = -1
     private var stalledTicks = 0
@@ -226,8 +228,10 @@ final class SessionController: NSObject {
             }
             session.onVideoSizeChange = { [weak self] size in
                 // A display switch changes the shape of the stream, so the
-                // window has to follow it or everything letterboxes.
-                self?.window?.contentAspectRatio = size
+                // window follows it. `contentAspectRatio` alone does not: it
+                // constrains the next resize and performs none, which is why
+                // the shape only changed once the user dragged an edge.
+                self?.applyStreamSize(size)
             }
             client = session
             role = .client
@@ -294,14 +298,58 @@ final class SessionController: NSObject {
     /// The window opens at the stream's shape and within the screen it lands
     /// on: a 5K stream is 3024 points wide, which is not a window anybody
     /// wants on a 1440-point display.
-    private func fitted(_ size: NSSize) -> NSSize {
-        guard let visible = NSScreen.main?.visibleFrame.size else { return size }
+    private func fitted(_ size: NSSize, on screen: NSScreen? = nil) -> NSSize {
+        guard let visible = (screen ?? NSScreen.main)?.visibleFrame.size else { return size }
         let room = NSSize(width: visible.width * 0.72, height: visible.height * 0.82)
         let scale = min(1, min(room.width / max(size.width, 1), room.height / max(size.height, 1)))
         return NSSize(width: (size.width * scale).rounded(), height: (size.height * scale).rounded())
     }
 
-    private func showWindow(for view: StreamView, size streamSize: NSSize) {
+    /// Gives the window the shape of the stream that is arriving.
+    ///
+    /// Called when the host reports a change of geometry, which is what a
+    /// display switch looks like from this end. The window's width is the
+    /// viewer's choice - it is how large they wanted the picture - so it is
+    /// kept and the height is derived from the new shape; only a shape that
+    /// does not fit the screen is scaled down, and the window stays where it
+    /// was centred. In fullscreen the window is the screen's shape already: the
+    /// view letterboxes inside it and the aspect below is the whole job.
+    func applyStreamSize(_ size: NSSize) {
+        guard size.width > 1, size.height > 1 else { return }
+        guard let window else { return }
+        window.contentAspectRatio = size
+        streamView?.setStreamSize(size)
+        guard !window.styleMask.contains(.fullScreen) else { return }
+
+        let content = window.contentLayoutRect.size
+        guard content.width > 1, content.height > 1 else { return }
+        var target = NSSize(width: content.width,
+                            height: (content.width * size.height / size.width).rounded())
+        if let room = (window.screen ?? NSScreen.main)?.visibleFrame.size {
+            let chrome = max(0, window.frame.height - content.height)
+            let roomForContent = NSSize(width: room.width, height: max(120, room.height - chrome))
+            let scale = min(1, min(roomForContent.width / max(target.width, 1),
+                                    roomForContent.height / max(target.height, 1)))
+            if scale < 1 {
+                target.width = (target.width * scale).rounded()
+                target.height = (target.height * scale).rounded()
+            }
+        }
+        var frame = window.frame
+        let centre = NSPoint(x: frame.midX, y: frame.midY)
+        frame.size = window.frameRect(forContentRect: NSRect(origin: .zero, size: target)).size
+        frame.origin = NSPoint(x: (centre.x - frame.width / 2).rounded(),
+                               y: (centre.y - frame.height / 2).rounded())
+        if let visible = (window.screen ?? NSScreen.main)?.visibleFrame {
+            frame.origin.x = min(max(frame.origin.x, visible.minX),
+                                 max(visible.minX, visible.maxX - frame.width))
+            frame.origin.y = min(max(frame.origin.y, visible.minY),
+                                 max(visible.minY, visible.maxY - frame.height))
+        }
+        window.setFrame(frame, display: true)
+    }
+
+    func showWindow(for view: StreamView, size streamSize: NSSize) {
         let size = fitted(streamSize)
         let window = NSWindow(contentRect: NSRect(origin: .zero, size: size),
                               styleMask: [.titled, .closable, .resizable, .miniaturizable],

@@ -222,6 +222,25 @@ final class StreamView: NSView {
                                    width: bounds.width, height: 20)
     }
 
+    /// The shape of the stream that is arriving, before its first frame does.
+    ///
+    /// `frameAspect` is otherwise taken from each decoded frame, so between a
+    /// display switch and the first new picture the window already has the new
+    /// shape while the old frame would be letterboxed against the old one - a
+    /// visible jump for the fraction of a second the switch takes. Main thread,
+    /// because it is the aspect the drawing reads.
+    func setStreamSize(_ size: NSSize) {
+        guard size.width > 1, size.height > 1 else { return }
+        guard Thread.isMainThread else {
+            DispatchQueue.main.async { [weak self] in self?.setStreamSize(size) }
+            return
+        }
+        let aspect = Double(size.width) / Double(size.height)
+        guard abs(aspect - frameAspect) > 0.0005 else { return }
+        frameAspect = aspect
+        renderNow()
+    }
+
     /// A CAMetalLayer renders into whatever its drawable size says. Left at
     /// zero, which is the default, every nextDrawable returns nil and the view
     /// stays blank however many frames arrive.

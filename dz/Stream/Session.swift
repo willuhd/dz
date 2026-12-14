@@ -35,9 +35,19 @@ final class HostSession {
     private var settings: StreamSettings
     private var source: ScreenSource?
     private var encoder: AV1Encoder?
+    /// Whether a pipeline is running: capture started and the encoder built.
+    ///
+    /// It is not "a configuration was accepted". A capture stream that will not
+    /// start used to leave this true, so the panel and the client were told the
+    /// session was configured while nothing captured - the quiet black screen
+    /// this field must never describe again.
     private var configured = false
     private var configurationError: String?
     private var captureGeneration: UInt64 = 0
+    /// Consecutive capture failures at the current generation, and the retry
+    /// waiting to run, so a display switch or a disconnect can cancel it.
+    private var captureFailures = 0
+    private var captureRetry: DispatchWorkItem?
 
     private let converter: I420Converter
     private let injector: InputInjector
@@ -173,18 +183,50 @@ final class HostSession {
         }
     }
 
-    init(settings: StreamSettings, displayID: CGDirectDisplayID = CGMainDisplayID()) throws {
+    /// The ports are defaults, overridable so an instrument can run a session
+    /// without the numbers the shipping app binds.
+    init(settings: StreamSettings,
+         displayID: CGDirectDisplayID = CGMainDisplayID(),
+         videoPort: UInt16 = 47900,
+         controlPort: UInt16 = 47901,
+         audioPort: UInt16 = 47902) throws {
         let clean = try settings.validated()
         self.settings = clean
         self.displayID = displayID
         self.congestion = Congestion(profileOverhead: clean.fecOverhead)
         self.profileBitrate = clean.bitrate
         self.appliedBitrate = clean.bitrate
-        self.videoPort = 47900
-        self.controlPort = 47901
-        self.audioPort = 47902
+        self.videoPort = videoPort
+        self.controlPort = controlPort
+        self.audioPort = audioPort
         self.converter = try I420Converter()
-        self.injector = InputInjector()
+        // The pointer is mapped into the display being shared, from the start:
+        // built against the main display it put every event on the wrong screen
+        // whenever the session was sharing anything else.
+        self.injector = InputInjector(screenBounds: Self.displayBounds(displayID))
+    }
+
+    /// The rectangle a display occupies in the coordinate space a posted event
+    /// uses, falling back to the main display when the id no longer resolves.
+    ///
+    /// `CGDisplayBounds` returns an empty rectangle for a display that is not
+    /// connected, and mapping into that would put every pointer event in the
+    /// corner of the main display.
+    static func displayBounds(_ id: CGDirectDisplayID) -> CGRect {
+        let bounds = CGDisplayBounds(id)
+        guard bounds.width > 0, bounds.height > 0 else { return CGDisplayBounds(CGMainDisplayID()) }
+        return bounds
+    }
+
+    /// The rectangle a client's normalised pointer is mapped into: the shared
+    /// display's own bounds.
+    ///
+    /// Read at the moment an event is injected rather than cached when the
+    /// display was chosen, so a switch cannot leave the mapping on the screen it
+    /// was built against.
+    var pointerBounds: CGRect {
+        stateLock.lock(); defer { stateLock.unlock() }
+        return Self.displayBounds(displayID)
     }
 
     var isRunning: Bool {
@@ -245,6 +287,10 @@ final class HostSession {
             guard let self else { return }
             switch message {
             case .input(let event):
+                // The mapping's rectangle is read here, on the thread that
+                // injects, so the injector's own field has one reader and one
+                // writer: a display switch only moves the session's record.
+                self.injector.updateScreenBounds(self.pointerBounds)
                 self.injector.inject(event)
                 self.onInput?(event)
             case .clipboard(let payload):
@@ -389,6 +435,11 @@ final class HostSession {
         }
         stateLock.lock()
         configured = false
+        // Nothing to capture for, so nothing to retry: a stream that was being
+        // restarted would otherwise keep trying until its attempts ran out.
+        captureRetry?.cancel()
+        captureRetry = nil
+        captureFailures = 0
         // Nobody is connected, so nobody has advertised an audio socket or a
         // clipboard port: the next client negotiates its own, and the audio
         // path's verdict starts again with it.
@@ -721,8 +772,23 @@ final class HostSession {
     /// The client is authoritative about the size, so the settings it asked
     /// for are re-applied against the new display's native resolution rather
     /// than carried across as a pixel count.
+    ///
+    /// This is the host's own decision and the only way into it: the client has
+    /// no counterpart. It is called from the host's picker, which lives on this
+    /// Mac, and never from a message that arrives on the wire.
     func switchDisplay(to id: CGDirectDisplayID) {
-        guard displays.contains(where: { $0.id == id }) else { return }
+        guard displays.contains(where: { $0.id == id }) else {
+            // A display can disappear between the picker's last refresh and
+            // this call. Saying so is the difference between a picker that
+            // quietly does nothing and a session that explains why.
+            NSLog("dz: cannot share display %u: it is not connected", id)
+            stateLock.lock()
+            configurationError = "display \(id) is no longer connected"
+            stateLock.unlock()
+            _ = control?.send(hostState: state)
+            self.onStateChange?()
+            return
+        }
         stateLock.lock()
         let current = settings
         stateLock.unlock()
@@ -736,17 +802,22 @@ final class HostSession {
         encodeQueue.async { [weak self] in
             guard let self else { return }
             do {
+                // Validation first, and it is the whole transaction: nothing is
+                // torn down until the display and the encoder are known to be
+                // good, so a switch that cannot happen leaves the session that
+                // was working exactly as it was.
                 let accepted = try self.settingsForDisplay(requested, display: display)
                 // With nobody connected there is nothing to send. Starting
                 // capture here lit the screen-recording indicator for a
                 // session that was not showing anything anywhere.
                 if self.currentSender() != nil {
                     try self.rebuild(with: accepted, display: display)
+                } else {
+                    self.stateLock.lock(); self.configured = false; self.stateLock.unlock()
                 }
                 self.stateLock.lock()
                 self.settings = accepted
                 self.displayID = display
-                self.configured = true
                 self.configurationError = nil
                 self.stateLock.unlock()
                 self.stateLock.lock()
@@ -759,10 +830,20 @@ final class HostSession {
                 self.appliedBitrate = accepted.bitrate
                 self.congestion.reset(profileOverhead: accepted.fecOverhead)
                 self.stateLock.unlock()
+                NSLog("dz: sharing display %u at %dx%d, pointer mapped into %@",
+                      display, accepted.width, accepted.height,
+                      NSStringFromRect(HostSession.displayBounds(display)))
                 _ = self.control?.send(hostState: self.state)
                 self.onStateChange?()
             } catch {
-                self.stateLock.lock(); self.configurationError = String(describing: error); self.stateLock.unlock()
+                // The display or the encoder refused the new shape and the old
+                // pipeline is untouched: the settings and the display stay as
+                // they were, so the viewer keeps the picture it had rather than
+                // losing it to a switch that failed.
+                NSLog("dz: cannot share display %u: %@", display, String(describing: error))
+                self.stateLock.lock()
+                self.configurationError = "cannot share display \(display): " + String(describing: error)
+                self.stateLock.unlock()
                 _ = self.control?.send(hostState: self.state)
                 self.onStateChange?()
             }
@@ -772,7 +853,9 @@ final class HostSession {
     private func settingsForDisplay(_ requested: StreamSettings,
                                     display wanted: CGDirectDisplayID) throws -> StreamSettings {
         var accepted = try requested.validated()
-        guard let display = displays.first(where: { $0.id == wanted }) ?? displays.first else {
+        // No fall back to "whichever display came first": that shares a screen
+        // nobody chose, and the picture is the only place it shows.
+        guard let display = displays.first(where: { $0.id == wanted }) else {
             throw CaptureError.noDisplay
         }
         // The display decides the size. Whatever pixel count the profile
@@ -806,7 +889,24 @@ final class HostSession {
     }
 
     private func rebuild(with accepted: StreamSettings, display: CGDirectDisplayID) throws {
-        stateLock.lock(); captureGeneration &+= 1; let generation = captureGeneration; stateLock.unlock()
+        // The encoder first: it is the one step here that can refuse the new
+        // shape, and a refusal must leave the session that was working alone.
+        // Everything below this line replaces what is running.
+        let nextEncoder = try AV1Encoder(settings: accepted)
+
+        stateLock.lock()
+        captureGeneration &+= 1
+        let generation = captureGeneration
+        captureRetry?.cancel()
+        captureRetry = nil
+        captureFailures = 0
+        // A pipeline is installed before capture is started, because a frame
+        // that arrives while the stream is coming up has to be encoded rather
+        // than dropped: the new encoder's first picture is a keyframe, and
+        // losing it gates the client until the next periodic one.
+        configured = true
+        stateLock.unlock()
+
         source?.stop()
         source = nil
         encoder = nil
@@ -851,7 +951,6 @@ final class HostSession {
             audioSource = nextAudio
             Task { try? await nextAudio.start() }
         }
-        let nextEncoder = try AV1Encoder(settings: accepted)
         let nextSource = ScreenSource(settings: accepted, displayID: display)
         encoder = nextEncoder
         source = nextSource
@@ -861,27 +960,109 @@ final class HostSession {
             guard let self else { return }
             self.enqueueFrame(buffer, generation: generation)
         }
-        nextSource.onError = { error in
-            NSLog("dz: capture error: %@", "\(error)")
+        // A stream that stops after it started - a revoked permission, a
+        // display that went away, a sleeping panel - is the same event to a
+        // viewer as a start that failed: the picture stops. It used to be an
+        // NSLog, which is why the session went black with nothing to restart it.
+        nextSource.onError = { [weak self] error in
+            guard let self else { return }
+            NSLog("dz: capture stopped on display %u: %@", display, String(describing: error))
+            self.captureFailed(error, generation: generation)
         }
 
         Task { [weak self] in
             do {
                 try await nextSource.start()
-                guard let self else { return }
-                self.stateLock.lock(); let current = self.captureGeneration; self.stateLock.unlock()
-                if current != generation { nextSource.stop() }
             } catch {
-                guard let self else { return }
-                self.stateLock.lock()
-                let current = self.captureGeneration
-                if current == generation { self.configurationError = String(describing: error) }
-                self.stateLock.unlock()
-                if current == generation {
-                    _ = self.control?.send(hostState: self.state)
-                    self.onStateChange?()
-                }
+                self?.captureFailed(error, generation: generation)
+                return
             }
+            guard let self else { return }
+            self.stateLock.lock()
+            let current = self.captureGeneration
+            let stillCurrent = current == generation
+            if stillCurrent {
+                self.captureFailures = 0
+                self.configured = true
+                self.configurationError = nil
+            }
+            self.stateLock.unlock()
+            guard stillCurrent else { nextSource.stop(); return }
+            NSLog("dz: capture running on display %u at %dx%d",
+                  display, accepted.width, accepted.height)
+            _ = self.control?.send(hostState: self.state)
+            self.onStateChange?()
+        }
+    }
+
+    /// A capture stream that is not running: report it, then try again.
+    ///
+    /// One path for a start that threw and for a stream that stopped after it
+    /// started, because to a viewer they are the same event - a picture that
+    /// stopped changing. The state carries the reason and the attempt number,
+    /// so a session can no longer be configured, black, and silent at once.
+    private func captureFailed(_ error: Error, generation: UInt64) {
+        stateLock.lock()
+        guard running, generation == captureGeneration else {
+            // A stream from a configuration that has already been replaced:
+            // its failure says nothing about the one that runs now.
+            stateLock.unlock()
+            return
+        }
+        captureFailures += 1
+        let attempt = captureFailures
+        let retrying = CaptureRecovery.retries(after: attempt)
+        let delay = CaptureRecovery.delay(after: attempt)
+        let display = displayID
+        configured = false
+        configurationError = "capture is not running (attempt \(attempt)): " + String(describing: error)
+        stateLock.unlock()
+
+        NSLog("dz: capture failure %d on display %u (%@): %@", attempt, display,
+              retrying ? String(format: "retrying in %.2fs", delay) : "giving up",
+              String(describing: error))
+        _ = control?.send(hostState: state)
+        onStateChange?()
+        guard retrying else { return }
+
+        let work = DispatchWorkItem { [weak self] in self?.restartCapture(generation) }
+        stateLock.lock(); captureRetry = work; stateLock.unlock()
+        encodeQueue.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    /// Starts the current display's capture again.
+    ///
+    /// Only the capture stream is rebuilt. The encoder, the pacer and the
+    /// session's geometry are left alone: a stream that stopped says nothing
+    /// about them, and rebuilding the pipeline for a stream that may come back
+    /// would cost a keyframe and a hitch every retry.
+    private func restartCapture(_ generation: UInt64) {
+        stateLock.lock()
+        let live = running
+        let current = captureGeneration
+        let target = displayID
+        stateLock.unlock()
+        guard live, current == generation, currentSender() != nil, let source else { return }
+        Task { [weak self] in
+            do {
+                try await source.start()
+            } catch {
+                self?.captureFailed(error, generation: generation)
+                return
+            }
+            guard let self else { return }
+            self.stateLock.lock()
+            let still = self.captureGeneration
+            self.captureFailures = 0
+            if still == generation {
+                self.configured = true
+                self.configurationError = nil
+            }
+            self.stateLock.unlock()
+            guard still == generation else { source.stop(); return }
+            NSLog("dz: capture restarted on display %u", target)
+            _ = self.control?.send(hostState: self.state)
+            self.onStateChange?()
         }
     }
 
@@ -1044,7 +1225,13 @@ final class HostSession {
     }
 
     func stop() {
-        stateLock.lock(); running = false; stateLock.unlock()
+        stateLock.lock()
+        running = false
+        // A retry that fired now would start capture for a session that is
+        // going away.
+        captureRetry?.cancel()
+        captureRetry = nil
+        stateLock.unlock()
         clipboard.stop()
         statsTimer?.cancel()
         statsTimer = nil
