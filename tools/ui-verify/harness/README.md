@@ -15,6 +15,9 @@ instead of by opinion.
     sh tools/ui-verify/harness/shoot.sh 5309ac1 out/head-2x --dpr 2
     sh tools/ui-verify/harness/shoot.sh 5309ac1 out/one  --only 17-inputs-remote
 
+    sh tools/ui-verify/harness/drag.sh HEAD   # one slow slider drag, move by move
+    sh tools/ui-verify/harness/drag.sh work --row "Frame rate" --trigger push
+
 `HEAD` is `git show HEAD:dz/index.html`; `work` is `dz/index.html` from the
 working tree. Both modes are read-only. Nothing here edits `dz/**`.
 
@@ -460,6 +463,68 @@ cannot pass on a fixed page is as worthless as one that cannot fail on a broken 
 
 `note` on each probe says what would have to change to flip it, and `observed`
 carries the numbers it was decided on.
+## The slow drag (`drag.sh`)
+
+The one input this harness could not produce was a **held** drag: WebDriver's
+click is atomic (press and release in one call), and a synthetic DOM event does
+not enter WebKit's own slider code. So the reported slider bug - "you drag and
+the thumb stops halfway" - was outside every instrument here.
+
+`drag.sh` is a second host, `tools/dragdrive.swift`: a real WKWebView fed real
+NSEvents through the window's responder chain, with the button held down between
+moves. It loads the same materialised page and the same fixture state as
+`shoot.sh`, and reads the page after every move:
+
+    sh tools/ui-verify/harness/drag.sh HEAD
+    sh tools/ui-verify/harness/drag.sh work --row "Frame rate" --trigger push
+    sh tools/ui-verify/harness/drag.sh HEAD --trigger refresh --expect lost
+    sh tools/ui-verify/harness/drag.sh work --resize-at 20 --resize-height 520
+
+The first argument is `HEAD` (`git show HEAD:dz/index.html`), `work`
+(`dz/index.html`, generated - run `sh scripts/build-ui.sh` first), a git ref or
+a page path - so a before/after pair is two runs of the same command on the same
+instrument. Output goes under `$UI_VERIFY_OUT/harness-drag` (default
+`.agents/tmp/verify/harness-drag`).
+
+### The row it prints
+
+One line per move, and after the release:
+
+| column | what it is |
+|---|---|
+| `value` / `box` | the range's own value and the value box's text (the number input, or `Auto`) |
+| `same` | whether the node under the pointer is still the node that was pressed |
+| `ptr` | whether the page's document-level `pointermove` still lands on that node |
+| `active` | `document.activeElement` - `BODY` for the whole drag: a range is never focused by a press, which is why `isTyping()` cannot guard it |
+| `held` / `defer` | the page's own `sliderHeld` and `deferredRender` |
+| `appH` / `innerH` | the page's measured height and the window's: the only things the popover can resize |
+| `rnd` | renders the page ran; a render is what replaces the row |
+
+`--trigger` decides what happens halfway through the drag:
+
+- `none` - the control: a plain slow drag.
+- `refresh` - `refresh(false)` with the fixture unchanged. On a page whose tab
+  switch did not record the signature, this paints anyway.
+- `push` - the fixture changes and `refresh(false)` runs, which is the call
+  `dz/AppDelegate.swift` makes on every state change. The panel is brought up to
+  date before the press, so the stale-tab defect above cannot be what the push
+  test measured.
+
+After the release the host waits 450 ms (the deferred render, if any), then
+presses Apply for real; the fixture server's recorded `/api/settings` body is
+printed as `Apply sent`, so "the draft is the value and Apply sends it" is a
+measurement, not a reading of the code.
+
+`--expect held|lost` turns the report into a gate (exit 4 on a miss); without it
+the command always exits 0 and just says `VERDICT ...`. A `LOST at move-N` means
+the pressed node was replaced mid-drag: every later move still reaches the page,
+but not the slider that was dragging, so the value stays where the rebuild left
+it and Apply sends that instead of where the person let go.
+
+`--resize-at N --resize-height H` resizes the window at move N, the way the
+popover's `preferredContentSize` resizes the web view; it is the control for
+"the panel moved under the pointer", and the drag survives it.
+
 ## What this harness cannot see
 
 1. **The popover's glass.** The real page is a transparent WKWebView over the

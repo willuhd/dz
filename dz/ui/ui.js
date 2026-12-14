@@ -1,6 +1,13 @@
 // dz/ui/ui.js - the whole behaviour: everything that used to sit in the page's script block.
 let state = null;
 let lastSig = "";
+// A state push that landed while the panel was in use, held for the release.
+let deferredRender = false;
+// The range input whose button is down, if any. WebKit gives a range no focus on
+// mousedown (measured: activeElement stays BODY for the whole drag), so isTyping
+// below cannot see it - which is why a refresh rebuilt the row under the pointer
+// and the thumb froze where the rebuild caught it.
+let sliderHeld = null;
 let lastHeight = 0;
 let inFlight = false;
 let pendingRefresh = false;
@@ -95,6 +102,26 @@ function isTyping(){
   const a = document.activeElement;
   return !!a && (a.tagName === 'INPUT' || a.tagName === 'SELECT' || a.tagName === 'TEXTAREA');
 }
+// The two ways a person can have a hand on a control: a focused field (typing)
+// and a slider being dragged. The drag is tracked from the pointer because the
+// control it is on never becomes the active element; the press that starts it
+// and the release that ends it are the only events needed.
+function inUse(){ return !!sliderHeld || isTyping(); }
+document.addEventListener('pointerdown', ev => {
+  const t = ev.target;
+  if (t && t.tagName === 'INPUT' && t.type === 'range') sliderHeld = t;
+}, true);
+// Release can happen outside the range (the drag does not stop at its edge), so
+// the end is heard on the document; a window that goes away ends it too, or a
+// release the page never sees would leave it holding the next repaint forever.
+function releaseSlider(){
+  if (!sliderHeld) return;
+  sliderHeld = null;
+  if (deferredRender) { deferredRender = false; refresh(); }
+}
+document.addEventListener('pointerup', releaseSlider, true);
+document.addEventListener('pointercancel', releaseSlider, true);
+window.addEventListener('blur', releaseSlider);
 // Measured from the parts rather than from the whole document. Measuring the
 // document made the size depend on the size of the view it was measured in,
 // which is a loop: resize, measure, resize.
@@ -131,7 +158,13 @@ function switchTab(name){
   tab = name;
   for (const b of document.querySelectorAll('.tabs [data-tab]')) b.setAttribute('aria-selected', String(b.dataset.tab === name));
   showPanel(name);
-  if (state) render(state);
+  if (state) {
+    render(state);
+    // What was just painted belongs to this tab. Without this the signature kept
+    // naming the tab it replaced, so the first refresh after a tab switch rebuilt
+    // the whole panel - which is the refresh that used to land in a fresh drag.
+    lastSig = signature(state);
+  }
 }
 
 function renderPerms(s){
@@ -928,10 +961,14 @@ async function refresh(force){
     if (sig !== lastSig) {
       // Never rebuild a panel underneath someone who is typing or dragging, but
       // do not record it as drawn either: the next refresh has to try again, or a
-      // pending approval card can stay invisible for ever.
-      if (!isTyping()) {
+      // pending approval card can stay invisible for ever. A render held back
+      // here is painted as soon as the slider is released (releaseSlider above).
+      if (!inUse()) {
         lastSig = sig;
         render(s);
+      } else if (sliderHeld) {
+        // A state push that arrived mid-drag. The release paints it.
+        deferredRender = true;
       }
     } else {
       updateStats(s);
