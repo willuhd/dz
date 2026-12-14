@@ -245,13 +245,25 @@ final class SessionController: NSObject {
         }
     }
 
-    /// Switches which display is being shared, from either end.
+    /// Who may change which display is shared.
     ///
-    /// On the client it asks the host; on the host it changes what this Mac
-    /// shares. Both rebuild capture against the new display's native size.
-    func selectDisplay(_ id: CGDirectDisplayID) {
-        if let client { client.selectDisplay(UInt32(id)) }
-        else if let host { host.switchDisplay(to: id) }
+    /// Exactly one end: the host that is sharing. It was both ends - the
+    /// client's picker posted the same endpoint and the request travelled the
+    /// control channel to rebuild the other Mac's capture under it - which is
+    /// one owner too many. A viewer shows which display it is looking at and
+    /// cannot change it. Read as a function of the role so the rule can be
+    /// checked without a live session.
+    static func maySwitchSharedDisplay(as role: Role?) -> Bool {
+        role == .host
+    }
+
+    /// Switches which display this Mac shares, at the host's own request.
+    ///
+    /// The only caller is the host's picker (through `POST /api/display`); a
+    /// client session has no counterpart, and the host ignores a viewer's
+    /// request if one arrives on the wire.
+    func switchSharedDisplay(_ id: CGDirectDisplayID) {
+        host?.switchDisplay(to: id)
     }
 
     /// Applies a profile on the client. The host acknowledges the effective

@@ -303,8 +303,12 @@ final class HostSession {
                 break
             case .link(let report):
                 self.acceptLinkReport(report)
-            case .display(let id):
-                self.switchDisplay(to: CGDirectDisplayID(id))
+            case .display:
+                // A viewer asking to change what this Mac shares. The host is
+                // the only owner of that decision, so the request is ignored
+                // rather than obeyed: the client's picker is gone, and a peer
+                // that predates its removal is answered by nothing happening.
+                break
             case .capabilities(let caps):
                 self.stateLock.lock()
                 self.clientBinaryAudio = caps.binaryAudio
@@ -1720,11 +1724,6 @@ final class ClientSession {
         } catch {
             DispatchQueue.main.async { [weak view] in view?.setStatus(String(describing: error)) }
         }
-    }
-
-    /// Asks the host for a different display, without reconnecting.
-    func selectDisplay(_ id: UInt32) {
-        _ = control.send(display: id)
     }
 
     /// Where a copy made on this Mac goes: the clipboard's own connection when

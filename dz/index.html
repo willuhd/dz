@@ -248,7 +248,10 @@ function listRow(glyph, titleParts, sub, actions, cls){
   copy.append(title);
   if (sub) copy.append(el('div','sub', sub));
   const row = el('div', cls || 'row');
-  row.append(glyph, copy, actions);
+  row.append(glyph, copy);
+  // A row that only states something has no action group; appending one that
+  // is not there used to put the word "undefined" in the row.
+  if (actions) row.append(actions);
   return row;
 }
 // Copy goes through the app: navigator.clipboard needs a user activation, and in
@@ -374,6 +377,13 @@ function renderPerms(s){
   requestAnimationFrame(postPermRect);
 }
 
+// What a display is, in the page's one vocabulary for it: the chooser's rows
+// and the read-only row both say it, so the two cannot drift.
+function displayDetail(d){
+  return Math.round(d.width) + ' × ' + Math.round(d.height)
+    + (d.scale && d.scale !== 1 ? '  ·  ' + d.scale + '×' : '');
+}
+
 // A display chooser: one row per panel, the current one marked. Rows are radio
 // buttons because that is what they are - exactly one display is shared.
 function displaysCard(displays, activeId, onPick){
@@ -386,14 +396,21 @@ function displaysCard(displays, activeId, onPick){
     const art = el('span','art', d.main ? '▣' : '▢');
     const copy = el('span','copy');
     copy.append(el('span','title', d.name || ('Display ' + d.id)));
-    const detail = Math.round(d.width) + ' × ' + Math.round(d.height)
-      + (d.scale && d.scale !== 1 ? '  ·  ' + d.scale + '×' : '');
-    copy.append(el('span','sub', detail));
+    copy.append(el('span','sub', displayDetail(d)));
     row.append(art, copy, el('span','check','✓'));
     row.onclick = () => onPick(d.id);
     box.append(row);
   }
   return box;
+}
+
+// Which display is being viewed, from the client end. Not a chooser: the host
+// owns what it shares, so there is one row, no radio and nothing to press. It
+// says "Viewing" because that is the only thing a viewer can do with it.
+function viewingRow(d){
+  return listRow(el('div','glyph','▣'),
+                 [el('span','name', d.name || ('Display ' + d.id))],
+                 'Viewing · ' + displayDetail(d));
 }
 
 let aboutOpen = false;
@@ -747,9 +764,10 @@ function renderRemote(s){
     if (editor && !editor.host) P.append(hostEditor(null));
   }
 
-  // Which display is being shared, and which one could be. The same rows serve
-  // both ends: choosing at share time starts a session, choosing later asks the
-  // host to switch without reconnecting.
+  // Which display is being shared, and which one could be. The picker belongs
+  // to the host that is doing the sharing; a viewer is told what it is looking
+  // at and offered no choice, because the host owns that decision - both ends
+  // able to switch was one owner too many.
   const localDisplays = s.displays || [];
   const remoteDisplays = (sess.hostState && sess.hostState.displays) || [];
   const activeId = (sess.hostState && sess.hostState.displayID) || null;
@@ -763,8 +781,11 @@ function renderRemote(s){
     }));
   } else if (hosting && localDisplays.length > 1) {
     P.append(displaysCard(localDisplays, activeId, (id) => postJSON('/api/display',{id}).then(refresh)));
-  } else if (remoting && remoteDisplays.length > 1) {
-    P.append(displaysCard(remoteDisplays, activeId, (id) => postJSON('/api/display',{id}).then(refresh)));
+  } else if (remoting) {
+    // Read-only, and from the host's own report: the row follows the host if
+    // it switches, and there is nothing here to press.
+    const showing = remoteDisplays.find(d => d.id === activeId) || remoteDisplays[0] || null;
+    if (showing) P.append(viewingRow(showing));
   }
 
   if (hosting || remoting) {

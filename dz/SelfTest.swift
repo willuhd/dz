@@ -49,6 +49,7 @@ enum SelfTest {
         if !renderTest() { failures += 1 }
         if !qualityTest() { failures += 1 }
         if !displaySwitchTest() { failures += 1 }
+        if !displayOwnershipTest() { failures += 1 }
         // The frame clock is opt-in: it opens a window and runs a real session
         // for five seconds, which is not something a gate should do while it
         // judges. DZ_FRAME_TRACE=1 runs it and prints the trace.
@@ -4534,6 +4535,111 @@ enum SelfTest {
         return ok
     }
 
+    /// One owner: only the host that is sharing decides what it shares.
+    ///
+    /// Measured on the wire with a real host session and a real viewer, because
+    /// that is the path the old client's picker used: the viewer sends .display
+    /// for a display the host is not on, and nothing changes. The owner's own
+    /// switch is then called through the same method the host's picker uses, and
+    /// it does move the session - the request is refused, not the mechanism.
+    private static func displayOwnershipTest() -> Bool {
+        say("display ownership")
+        var ok = true
+        func fail(_ message: String) {
+            say("  FAIL: " + message)
+            ok = false
+        }
+
+        // The rule both the endpoint and the page read.
+        let hostMay = SessionController.maySwitchSharedDisplay(as: .host)
+        let clientMay = SessionController.maySwitchSharedDisplay(as: .client)
+        let idleMay = SessionController.maySwitchSharedDisplay(as: nil)
+        say("  may switch the display: host \(hostMay), client \(clientMay), idle \(idleMay)")
+        if !hostMay { fail("the host cannot switch what it shares") }
+        if clientMay || idleMay { fail("something other than a sharing host may switch the display") }
+
+        // Two distinct displays, or "no change" would prove nothing: the
+        // session starts on one and the viewer asks for the other.
+        var onlineIDs = [CGDirectDisplayID](repeating: 0, count: 16)
+        var onlineCount: UInt32 = 0
+        CGGetOnlineDisplayList(16, &onlineIDs, &onlineCount)
+        let online = Array(onlineIDs.prefix(Int(onlineCount)))
+        guard let targetID = online.first else {
+            say("  FAIL: no online display to ask for")
+            return false
+        }
+        var seedID: CGDirectDisplayID?
+        for candidate in UInt32(1)...UInt32(16) where !online.contains(candidate) {
+            let bounds = CGDisplayBounds(candidate)
+            if bounds.width >= 100, bounds.height >= 100 { seedID = candidate; break }
+        }
+        if seedID == nil, online.count > 1 { seedID = online[1] }
+        guard let seedID, seedID != targetID else {
+            say("  NOTE: one display only, so a viewer's .display has no second target and the wire half is not measurable here")
+            say(ok ? "  PASS" : "  FAIL")
+            return ok
+        }
+
+        var settings = StreamSettings()
+        settings.width = 1280
+        settings.height = 720
+        settings.frameRate = 30
+        settings.bitrate = 2_000_000
+        settings.audioKbps = 0
+        do {
+            let port = try Ports.free()
+            let host = try HostSession(settings: settings, displayID: seedID,
+                                       videoPort: try Ports.free(), controlPort: port,
+                                       audioPort: try Ports.free())
+            let started = DispatchSemaphore(value: 0)
+            Task {
+                do { try await host.start() } catch {
+                    NSLog("dz: host did not start: %@", "\(error)")
+                }
+                started.signal()
+            }
+            if started.wait(timeout: .now() + 5) == .timedOut {
+                fail("the host session did not start")
+                return false
+            }
+            let viewer = try ControlChannel(host: "127.0.0.1", port: port)
+            viewer.startReading()
+            Thread.sleep(forTimeInterval: 0.4)
+
+            let before = host.state
+            _ = viewer.send(display: UInt32(targetID))
+            Thread.sleep(forTimeInterval: 0.8)
+            let after = host.state
+            say("  a viewer's .display " + String(targetID) + ": display "
+                + String(before.displayID) + " -> " + String(after.displayID)
+                + ", error " + (after.error ?? "none"))
+            if after.displayID != before.displayID {
+                fail("a viewer's .display changed what the host shares")
+            }
+            if after.error != nil {
+                fail("a viewer's .display made the host rebuild: " + (after.error ?? ""))
+            }
+
+            // The owner's own path is the same call the host's picker makes.
+            host.switchDisplay(to: targetID)
+            var moved = false
+            for _ in 0..<60 {
+                if host.state.displayID == targetID { moved = true; break }
+                Thread.sleep(forTimeInterval: 0.05)
+            }
+            say("  the host's own switch to " + String(targetID) + ": "
+                + (moved ? "obeyed" : "not obeyed"))
+            if !moved { fail("the host's own switch did not happen") }
+
+            host.stop()
+            viewer.close()
+        } catch {
+            say("  FAIL: display ownership: " + String(describing: error))
+            ok = false
+        }
+        say(ok ? "  PASS" : "  FAIL: the display had more than one owner")
+        return ok
+    }
 
     /// The attempt number in a capture failure's sentence, or nil.
     private static func attemptNumber(_ text: String?) -> Int? {
