@@ -4,7 +4,7 @@
 // rewrite dropped `data-key`, and a probe that silently measured nothing because
 // an attribute disappeared would read as a page failure rather than a probe that
 // could not find its control. `foundBy` says which route worked.
-window.__DZPANEL = window.__DZPANEL || '#panel-settings';
+window.__DZPANEL = window.__DZPANEL || '#panel-main';
 const num = v => Math.round(v * 100) / 100;
 const key = String(window.__DZKEY || '');
 const want = key.toLowerCase().replace(/[^a-z]/g, '');

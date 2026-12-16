@@ -41,9 +41,9 @@
         margin:0 auto 0 0;border-radius:var(--tile-radius);background:transparent;color:CanvasText}
   .mark.back{color:var(--muted)}
   .mark .chev{width:9px;height:9px;border-left:1.6px solid currentColor;border-bottom:1.6px solid currentColor;transform:rotate(45deg);margin:2px 0 0 3px}
-  .tabs,#quit{transition:opacity .16s ease-out}
-  body.about .panel,body.about .tabs,body.about #quit{display:none}
-  .mark:hover,.tabs button:hover,.quit:hover,.display:hover{background:var(--field)}
+  .actions,#quit{transition:opacity .16s ease-out}
+  body.about .panel,body.about .actions,body.about #quit{display:none}
+  .mark:hover,.quit:hover,.display:hover{background:var(--field)}
   /* The row centres on the head: its own axis, and the one box whose height a
      panel coming or going cannot move. */
   /* The about row is centred across the head, so the wordmark's auto right
@@ -61,9 +61,8 @@
   .linkish{height:auto;padding:0;background:transparent;font-size:11.5px;font-weight:400;color:var(--muted);border-bottom:.5px solid transparent;border-radius:0}
   .linkish:hover{color:CanvasText;border-bottom-color:var(--hairline)}
   .about-name{transform-origin:0 0}
-  .tabs{display:flex;gap:1px;padding:2px;border-radius:var(--tile-radius);background:var(--fill)}
-  .tabs button{height:var(--control-height);padding:0 10px;font-size:var(--font-small);border-radius:5px;background:transparent;color:var(--muted)}
-  .tabs button[aria-selected="true"]{background:Canvas;color:CanvasText}
+  .actions{display:flex;align-items:center;gap:var(--gap)}
+  .actions button:not(.primary):hover{background:var(--fill-strong)}
   .quit{height:var(--control-height);padding:0 var(--gutter);font-size:var(--font-small);border-radius:var(--control-radius);background:transparent;color:var(--danger)}
 
   button{-webkit-appearance:none;appearance:none;border:0;height:27px;padding:0 11px;border-radius:var(--control-radius);font:500 13px/1 -apple-system,BlinkMacSystemFont,"SF Pro Text",sans-serif;color:CanvasText;cursor:default;white-space:nowrap;background:var(--fill)}
@@ -91,7 +90,7 @@
           (a card, an editor), whose padding is the inside of that box, not a foot
      Rule 3 is the one that was missing: a list row ends with 6 points of padding,
      a form row 3, a centred paragraph 8, an actions grid a 6 point margin. Three
-     tabs, three different feet, and the difference showed up as a hairline that
+     views, three different feet, and the difference showed up as a hairline that
      moved every time a panel's last element changed shape. */
   .panel{margin-top:var(--pad);padding-bottom:var(--pad);overflow:visible}
   /* The panel owns its foot; a box with padding of its own keeps it. */
@@ -99,11 +98,8 @@
   .panel > :last-child:not(.editor):not(.card){padding-bottom:0}
   .hint{font-size:11px;color:var(--muted);line-height:1.35;margin:2px 0 0}
   .hint.error{color:var(--danger)}
-  .empty{font-size:var(--font-small);color:var(--muted);padding:4px 0 2px}
-  .empty.center{text-align:center;padding:10px 0 var(--pad)}
-  .empty .copyable:hover,.mcp-line .value:hover{color:CanvasText}
+  .mcp-line .value:hover{color:CanvasText}
 
-  .actions-row{display:grid;grid-template-columns:1fr 1fr 1fr;gap:var(--gap);margin-bottom:var(--gap)}
 
   .row{display:flex;align-items:center;gap:var(--gutter);padding:var(--gap) 0;min-width:0}
   .row+.row,.display+.display{border-top:.5px solid var(--hairline)}
@@ -169,17 +165,11 @@
   <div class="head">
     <button id="about" class="mark" type="button" aria-label="About dz">dz</button>
     <div id="about-inline" hidden></div>
-    <nav class="tabs" role="tablist" aria-label="dz">
-      <button role="tab" data-tab="agents" aria-selected="true">Agents</button>
-      <button role="tab" data-tab="remote" aria-selected="false">Remote</button>
-      <button role="tab" data-tab="settings" aria-selected="false">Settings</button>
-    </nav>
+    <div id="actions" class="actions"></div>
     <button id="quit" class="quit" type="button" title="Quit dz">Quit</button>
   </div>
-<section class="panel" id="perms"></section>
-  <section class="panel" id="panel-agents" role="tabpanel"></section>
-  <section class="panel" id="panel-remote" role="tabpanel" hidden></section>
-  <section class="panel" id="panel-settings" role="tabpanel" hidden></section>
+  <section class="panel" id="perms"></section>
+  <section class="panel" id="panel-main"></section>
 </main>
 <script>
 // dz/ui/ui.js - the whole behaviour: everything that used to sit in the page's script block.
@@ -195,7 +185,6 @@ let sliderHeld = null;
 let lastHeight = 0;
 let inFlight = false;
 let pendingRefresh = false;
-let tab = "agents";
 let shareDisplays = [];
 let editor = null;
 let deleting = null;
@@ -336,23 +325,12 @@ function sendPermRect(show, rect){
 // where the card used to be.
 let permIcon = null;
 function postPermRect(){ sendPermRect(!!permIcon, permIcon ? permIcon.getBoundingClientRect() : null); }
-// Four panels, and one place that decides which is visible: while permissions
-// are missing the permission card is the panel, and it comes back by itself when
-// they return - re-enabling the tabs alone left nothing under the head.
-const PANELS = {perms:'perms', agents:'panel-agents', remote:'panel-remote', settings:'panel-settings'};
+// Two panels, and one place that decides which is visible: while permissions are
+// missing the permission card is the panel, and it comes back by itself when they
+// return. There are no tabs: the head row is the controls, and the panel below is
+// whatever the current state is.
+const PANELS = {perms:'perms', main:'panel-main'};
 const showPanel = name => { for (const k in PANELS) $(PANELS[k]).hidden = k !== name; };
-function switchTab(name){
-  tab = name;
-  for (const b of document.querySelectorAll('.tabs [data-tab]')) b.setAttribute('aria-selected', String(b.dataset.tab === name));
-  showPanel(name);
-  if (state) {
-    render(state);
-    // What was just painted belongs to this tab. Without this the signature kept
-    // naming the tab it replaced, so the first refresh after a tab switch rebuilt
-    // the whole panel - which is the refresh that used to land in a fresh drag.
-    lastSig = signature(state);
-  }
-}
 
 function renderPerms(s){
   const P = $('perms');
@@ -503,10 +481,10 @@ function settleInto(node, from){
     node.style.transform = 'none';
   });
 }
-// The chrome goes with the wordmark: fading the tabs in after the flight had
+// The chrome goes with the wordmark: fading the controls in after the flight had
 // finished read as two separate events.
 function fadeChrome(show){
-  for (const node of [document.querySelector('.tabs'), $('quit')]) {
+  for (const node of [document.querySelector('.actions'), $('quit')]) {
     if (!node) continue;
     if (show) {
       // They are display:none in about mode, so they have to be laid out again
@@ -573,7 +551,7 @@ function toggleAbout(){
   fadeChrome(true);
   fadeAboutContent(false, 180);
   render(state);
-  const incoming = $('panel-' + tab);
+  const incoming = $('panel-main');
   if (incoming) {
     incoming.style.opacity = '0';
     requestAnimationFrame(() => {
@@ -607,50 +585,48 @@ function toggleAbout(){
   }
 }
 
-// The prompt a person hands their agent so it can finish the job itself.
-function setupPrompt(s){
-  const url = s.url || ('http://127.0.0.1:' + portInForce(s) + '/mcp');
-  return '<dz>This is the setup prompt copied from dz, a computer use tool with MCP available at ' + url
-    + '. Help the user set it up the way they want. You can ask questions if available and if additional'
-    + " context isn't given, like what their harness of choice is (this harness, others, their own loop?)"
-    + ' or how they prefer agents to access this tool (MCP, skill, http?).</dz>';
-}
+// The head row is the whole set of controls: what used to be the actions row of
+// the Remote tab, beside the wordmark and Quit. No tabs - the panel below is
+// whatever the current state is, and the three buttons here say what can be
+// done to it.
+function renderActions(s){
+  const A = $('actions'); A.replaceChildren();
+  const sess = s.session || {role:'idle'};
+  const remote = s.remote || {expose:false};
+  const sharing = !!remote.expose;
+  const hosting = sess.role === 'host';
+  const remoting = sess.role === 'client';
 
-function renderAgents(s){
-  const P = $('panel-agents'); P.replaceChildren();
-  const leases = s.sessions || [];
-  if (!leases.length) {
-    // Nothing held is also the moment to hand someone what they need to get an
-    // agent connected. One line: the state, a slash, and the way out of it.
-    const line = el('div','empty center');
-    line.append(document.createTextNode('No apps owned / '));
-    line.append(copyable('copy setup prompt','prompt', setupPrompt(s)));
-    P.append(line);
-  }
-  // One entry per lease, not per app: two agents can hold two windows of the
-  // same app, and each is its own thing to stop.
-  for (const lease of leases) {
-    const glyph = el('div','glyph');
-    if (lease.icon) glyph.append(iconImg(lease.icon));
-    else glyph.textContent = lease.app ? lease.app.charAt(0).toUpperCase() : '?';
-    const actions = el('div','row-actions');
-    const target = lease.scope === 'window' ? {pid: lease.pid, wid: lease.wid} : {pid: lease.pid};
-    actions.append(button('Stop','small',()=>postJSON('/api/free', target).then(refresh)));
-    // An app lease covers whatever the app opens; a window lease names the one
-    // window, which is the only case where a title is true.
-    P.append(listRow(glyph, [el('span','app', lease.app || 'App'), separator(), copyable(lease.token || '', 'token')],
-      lease.scope === 'window' ? lease.windowTitle : '', actions));
-  }
-  const fg = s.foreground || {mode:'idle'};
-  if (fg.mode === 'pending') {
-    const actions = el('div','perm-actions');
-    actions.append(button('Deny','small',()=>postJSON('/api/foreground',{action:'deny',requestId:fg.requestId}).then(refresh)),
-                   button('End Background & Allow','small primary',()=>postJSON('/api/foreground',{action:'approve',requestId:fg.requestId}).then(refresh)));
-    P.append(asCard(el('div','note',(fg.agent||'An agent')+' wants full control of this Mac.'), actions));
-  } else if (fg.mode === 'active') {
-    P.append(asCard(el('div','note',(fg.agent||'An agent')+' is controlling this Mac.'),
-                    button('Stop','small destructive',()=>postJSON('/api/foreground',{action:'stop'}).then(refresh))));
-  }
+  const post = (path, body) => async ev => { ev.target.disabled = true; await postJSON(path, body); await refresh(true); };
+  const stopSession = () => postJSON('/api/session',{action:'stop'}).then(()=>refresh(true));
+  // Picking a display is a mode of its own: the list is a question, and the
+  // button that asked it is the way to withdraw it.
+  const choosing = shareDisplays.length > 0;
+  const thisMac = choosing
+    ? button('Cancel','small', () => { shareDisplays = []; render(state); })
+    : hosting
+      ? button('Stop Sharing','small destructive', stopSession)
+      : button('This Mac','small primary', async (ev) => {
+          ev.target.disabled = true;
+          const r = await postJSON('/api/session',{action:'host'});
+          ev.target.disabled = false;
+          if (!r.ok) return;
+          const body = await r.json();
+          if (body.needsDisplaySelection) { shareDisplays = body.displays || []; render(state); }
+          else await refresh(true);
+        });
+  const computer = sharing ? button('Stop MCP','small destructive', post('/api/remote',{expose:false}))
+                           : button('Computer','small', post('/api/remote',{expose:true}));
+  const addHost = remoting ? button('Stop Remote','small destructive', stopSession)
+                           : button('Add Host','small', () => { editor = {host:null}; render(state); });
+  // Hosting and remoting are exclusive; serving MCP is not a session at all and
+  // runs alongside either. A foreground grant takes the pointer, so the session
+  // buttons stand aside while one is pending or held.
+  const foregroundBusy = (s.foreground && s.foreground.mode !== 'idle');
+  if (!hosting) thisMac.disabled = remoting || choosing || foregroundBusy;
+  if (!remoting) addHost.disabled = hosting || choosing || foregroundBusy;
+  if (choosing) thisMac.disabled = false;
+  A.append(thisMac, computer, addHost);
 }
 
 function hostEditor(host){
@@ -683,49 +659,39 @@ function hostEditor(host){
   return box;
 }
 
-function renderRemote(s){
-  const P = $('panel-remote'); P.replaceChildren();
+function renderMain(s){
+  const P = $('panel-main'); P.replaceChildren();
   const sess = s.session || {role:'idle'};
   const remote = s.remote || {expose:false};
   const sharing = !!remote.expose;
   const hosting = sess.role === 'host';
   const remoting = sess.role === 'client';
 
-  // One row, always the same three slots. Whichever mode is active turns the
-  // button that started it into the way out of it.
-  const row = el('div','actions-row');
-  const post = (path, body) => async ev => { ev.target.disabled = true; await postJSON(path, body); await refresh(true); };
-  const stopSession = () => postJSON('/api/session',{action:'stop'}).then(()=>refresh(true));
-  // Picking a display is a mode of its own: the list is a question, and the
-  // button that asked it is the way to withdraw it.
-  const choosing = shareDisplays.length > 0;
-  const thisMac = choosing
-    ? button('Cancel','', () => { shareDisplays = []; render(state); })
-    : hosting
-      ? button('Stop Sharing','destructive', stopSession)
-      : button('This Mac','primary', async (ev) => {
-          ev.target.disabled = true;
-          const r = await postJSON('/api/session',{action:'host'});
-          ev.target.disabled = false;
-          if (!r.ok) return;
-          const body = await r.json();
-          if (body.needsDisplaySelection) { shareDisplays = body.displays || []; render(state); }
-          else await refresh(true);
-        });
-  const computer = sharing ? button('Stop MCP','destructive', post('/api/remote',{expose:false}))
-                           : button('Computer','', post('/api/remote',{expose:true}));
-  const addHost = remoting ? button('Stop Remote','destructive', stopSession)
-                           : button('Add Host','', () => { editor = {host:null}; render(state); });
+  // A foreground request is the one thing a person has to answer: it comes
+  // first while it is pending or held.
+  const fg = s.foreground || {mode:'idle'};
+  if (fg.mode === 'pending') {
+    const actions = el('div','perm-actions');
+    actions.append(button('Deny','small',()=>postJSON('/api/foreground',{action:'deny',requestId:fg.requestId}).then(refresh)),
+                   button('End Background & Allow','small primary',()=>postJSON('/api/foreground',{action:'approve',requestId:fg.requestId}).then(refresh)));
+    P.append(asCard(el('div','note',(fg.agent||'An agent')+' wants full control of this Mac.'), actions));
+  } else if (fg.mode === 'active') {
+    P.append(asCard(el('div','note',(fg.agent||'An agent')+' is controlling this Mac.'),
+                    button('Stop','small destructive',()=>postJSON('/api/foreground',{action:'stop'}).then(refresh))));
+  }
 
-  // Hosting and remoting are exclusive; serving MCP is not a session at all and
-  // runs alongside either. A foreground grant takes the pointer, so the session
-  // buttons stand aside while one is pending or held.
-  const foregroundBusy = (s.foreground && s.foreground.mode !== 'idle');
-  if (!hosting) thisMac.disabled = remoting || choosing || foregroundBusy;
-  if (!remoting) addHost.disabled = hosting || choosing || foregroundBusy;
-  if (choosing) thisMac.disabled = false;
-  row.append(thisMac, computer, addHost);
-  P.append(row);
+  // One entry per lease, not per app: two agents can hold two windows of the
+  // same app, and each is its own thing to stop.
+  for (const lease of (s.sessions || [])) {
+    const glyph = el('div','glyph');
+    if (lease.icon) glyph.append(iconImg(lease.icon));
+    else glyph.textContent = lease.app ? lease.app.charAt(0).toUpperCase() : '?';
+    const actions = el('div','row-actions');
+    const target = lease.scope === 'window' ? {pid: lease.pid, wid: lease.wid} : {pid: lease.pid};
+    actions.append(button('Stop','small',()=>postJSON('/api/free', target).then(refresh)));
+    P.append(listRow(glyph, [el('span','app', lease.app || 'App'), separator(), copyable(lease.token || '', 'token')],
+      lease.scope === 'window' ? lease.windowTitle : '', actions));
+  }
 
   if (sharing) {
     const line = el('div','mcp-line');
@@ -739,9 +705,9 @@ function renderRemote(s){
     P.append(asCard(line));
   }
 
-  // The saved list is only relevant when nothing is running: while a session is
-  // live the panel is about that session.
-  if (!hosting && !remoting && !sharing) {
+  // The saved list is only relevant when no session is running: while one is
+  // live the panel is about that session. Serving MCP is not a session.
+  if (!hosting && !remoting) {
     const list = s.hosts || [];
     for (const h of list) {
       if (editor && editor.host && editor.host.id === h.id) { P.append(hostEditor(h)); continue; }
@@ -781,9 +747,10 @@ function renderRemote(s){
     }));
   } else if (hosting && localDisplays.length > 1) {
     P.append(displaysCard(localDisplays, activeId, (id) => postJSON('/api/display',{id}).then(refresh)));
-  } else if (remoting) {
+  } else if (remoting && remoteDisplays.length > 1) {
     // Read-only, and from the host's own report: the row follows the host if
-    // it switches, and there is nothing here to press.
+    // it switches, and there is nothing here to press. One display is not a
+    // list, so it is not shown at all.
     const showing = remoteDisplays.find(d => d.id === activeId) || remoteDisplays[0] || null;
     if (showing) P.append(viewingRow(showing));
   }
@@ -804,6 +771,10 @@ function renderRemote(s){
     }
     if (sess.error) P.append(el('div','hint error', sess.error));
   }
+
+  // The settings live in the same panel now, where they apply: the session's rows
+  // while remoting, the MCP port while the computer is exposed. Idle is the row.
+  if (remoting || sharing) renderSettings(s, P);
 }
 
 function lossPercent(sess){
@@ -936,8 +907,7 @@ const bitrateStop = () => draft.settings.bitrate !== undefined
   ? Number(draft.settings.bitrate)
   : (draft.adaptive ? 0 : draft.cap);
 
-function renderSettings(s){
-  const P = $('panel-settings'); P.replaceChildren();
+function renderSettings(s, P){
   const sess = s.session || {role:'idle'};
   const client = sess.role === 'client';
   // Nothing is connected: the next session seeds the bitrate control afresh.
@@ -1102,14 +1072,14 @@ function updateStats(s){
 
 function signature(s){
   return JSON.stringify({
-    ax:s.ax, scr:s.scr, port:s.port, tab,
+    ax:s.ax, scr:s.scr, port:s.port,
     hosts:(s.hosts||[]).map(h=>[h.id,h.alias,h.address]),
     displays:(s.displays||[]).map(d=>[d.id,d.width,d.height,d.name,d.scale]),
     remote:s.remote?[s.remote.expose, s.remote.address]:null,
     session:s.session?{role:s.session.role,hostId:s.session.hostId,profileName:s.session.profileName,
                        settings:s.session.settings,configured:s.session.configured,
                        hostState:s.session.hostState,error:s.session.error}:null,
-    // The rows, cards and tabs are painted from the leases, so a repaint is keyed
+    // The rows and cards are painted from the leases, so a repaint is keyed
     // on the leases. Keying on apps instead flipped the signature once a second
     // on lastActivity alone, rebuilding every row under the pointer while a real
     // change of leases could go unpainted.
@@ -1120,10 +1090,10 @@ function signature(s){
 function render(s){
   // On the way in the panel is the animation; rebuilding it underneath loses the
   // element that is moving. On the way out the element that moves is in the head,
-  // so the tab underneath is laid out immediately - which is what lets the
+  // so the panel underneath is laid out immediately - which is what lets the
   // popover resize while the wordmark travels, the same way it does going in.
   if (aboutAnimating) return;
-  // The about panel is a mode, not a tab: while it is open nothing else is
+  // The about panel is a mode, not a panel: while it is open nothing else is
   // laid out, so the morph has a stable target to land on.
   if (aboutOpen) {
     renderAbout(s);
@@ -1133,14 +1103,15 @@ function render(s){
   }
   if (!aboutClosing) $('about-inline').hidden = true;
   renderPerms(s);
-  // Without permissions there is nothing any tab could show, so the tabs are
-  // greyed and no tab content is built: the panel is the permission card.
+  renderActions(s);
+  // Without permissions there is nothing to do, so the actions are greyed and
+  // no content is built: the panel is the permission card.
   const permsOk = !!(s.ax && s.scr);
-  for (const b of document.querySelectorAll('.tabs button')) b.disabled = !permsOk;
+  if (!permsOk) for (const b of document.querySelectorAll('#actions button')) b.disabled = true;
   // Laid out on every paint: while permissions are missing the card is the panel.
-  showPanel(permsOk ? tab : 'perms');
+  showPanel(permsOk ? 'main' : 'perms');
   if (!permsOk) { requestAnimationFrame(postHeight); return; }
-  ({agents:renderAgents, remote:renderRemote, settings:renderSettings})[tab](s);
+  renderMain(s);
   requestAnimationFrame(postHeight);
 }
 async function refresh(force){
@@ -1182,12 +1153,10 @@ async function refresh(force){
   if (pendingRefresh) { pendingRefresh = false; refresh(); }
 }
 
-for (const b of document.querySelectorAll('.tabs [data-tab]')) b.onclick = () => switchTab(b.dataset.tab);
 $('about').onclick = () => toggleAbout();
 $('quit').onclick = () => postJSON('/api/quit', {});
 window.addEventListener('focus', () => refresh(true));
 window.addEventListener('scroll', () => { postPermRect(); postAboutIcon(); }, {passive:true});
 document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(true); });
-switchTab('agents');
 refresh(true);
 </script></body></html>

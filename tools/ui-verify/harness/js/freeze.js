@@ -67,7 +67,7 @@ R.nameRect = n ? (() => { const r = n.getBoundingClientRect(); return { x: Math.
 R.markVisibility = mark ? getComputedStyle(mark).visibility : null;
 R.markInnerHTML = mark ? mark.innerHTML : null;
 R.chrome = {
-  tabs: (() => { const t = document.querySelector('.tabs'); return t ? getComputedStyle(t).opacity : null; })(),
+  actions: (() => { const a = document.querySelector('#actions'); return a ? getComputedStyle(a).opacity : null; })(),
   quit: (() => { const q = document.querySelector('#quit'); return q ? getComputedStyle(q).opacity : null; })(),
   icon: (() => { const i = document.querySelector('#about-inline .about-icon'); return i ? getComputedStyle(i).opacity : null; })(),
   meta: (() => { const m = document.querySelector('#about-inline .about-meta'); return m ? getComputedStyle(m).opacity : null; })()

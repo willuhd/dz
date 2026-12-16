@@ -23,7 +23,7 @@ const inventory = () => document.getAnimations().map(a => ({
 }));
 const pick = () => {
   const n = document.getElementById('about-name');
-  const t = document.querySelector('.tabs');
+  const a = document.querySelector('#actions');
   const i = document.querySelector('#about-inline .about-icon');
   const m = document.querySelector('#about-inline .about-meta');
   const r = n ? n.getBoundingClientRect() : null;
@@ -33,7 +33,7 @@ const pick = () => {
     name: n ? norm(getComputedStyle(n).transform) : null,
     nameRect: r ? { x: Math.round(r.left * 100) / 100, y: Math.round(r.top * 100) / 100,
                     w: Math.round(r.width * 100) / 100, h: Math.round(r.height * 100) / 100 } : null,
-    tabs: t ? getComputedStyle(t).opacity : null,
+    actions: a ? getComputedStyle(a).opacity : null,
     quit: (() => { const q = document.querySelector('#quit'); return q ? getComputedStyle(q).opacity : null; })(),
     icon: i ? getComputedStyle(i).opacity : null,
     meta: m ? getComputedStyle(m).opacity : null,

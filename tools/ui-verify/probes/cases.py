@@ -38,8 +38,9 @@ const holdShortTimers = () => { const real = window.setTimeout; window.__realST 
     if (typeof ms === 'number' && ms <= 400) return 0;
     return real.apply(window, [fn, ms].concat(rest)); }; };
 const dbg = () => ({ bodyClass: document.body.className,
-  panels: ['agents','remote','settings'].map(n => [document.getElementById('panel-'+n).hidden,
-    document.getElementById('panel-'+n).childElementCount]),
+  panels: ['perms','panel-main'].map(n => [document.getElementById(n).hidden,
+    document.getElementById(n).childElementCount]),
+  tabs: document.querySelectorAll('.tabs').length,
   errors: (window.__PROBE_ERRORS || []).slice(0, 6) });
 """
 
@@ -64,13 +65,13 @@ def case(name, fixture, stages_list, queue=None, size=(380, 700), note=""):
 # 1. ---------- the shell, a lease row, tokens, hover rules, idle traffic -----
 case("shell", "02-one-app-lease", [
     js(r"""
-await waitFor(() => document.querySelectorAll('#panel-agents .row').length === 1);
-const row = document.querySelector('#panel-agents .row');
-const name = document.querySelector('#panel-agents .title .app');
+await waitFor(() => document.querySelectorAll('#panel-main .row').length === 1);
+const row = document.querySelector('#panel-main .row');
+const name = document.querySelector('#panel-main .title .app');
 const glyph = row ? row.querySelector('.glyph') : null;
 const token = row ? row.querySelector('.title .copyable') : null;
 return JSON.stringify({
-  rows: document.querySelectorAll('#panel-agents .row').length,
+  rows: document.querySelectorAll('#panel-main .row').length,
   rowRect: R(row), rowStyle: sty(row, ['padding','gap','display','align-items','min-width']),
   nameRect: R(name),
   nameStyle: sty(name, ['padding','width','box-sizing','height','font-size','white-space','overflow','text-overflow','display']),
@@ -85,15 +86,20 @@ return JSON.stringify({
   headStyle: sty(document.querySelector('.head'), ['display','align-items','gap','min-height','position']),
   markRect: R(document.getElementById('about')),
   markStyle: sty(document.getElementById('about'), ['height','min-width','padding','font-family','font-size','font-weight','line-height','letter-spacing','margin-right','border-radius','background-color','color']),
-  tabsStyle: sty(document.querySelector('.tabs'), ['display','gap','padding','border-radius','background-color','height','transition']),
-  tabStyle: sty(document.querySelector('.tabs [data-tab="agents"]'), ['height','padding','font-size','font-weight','border-radius','background-color','color','transition']),
-  tabSelStyle: sty(document.querySelector('.tabs [aria-selected="true"]'), ['background-color','color']),
+  actionsStyle: sty(document.getElementById('actions'), ['display','align-items','gap','transition','opacity']),
+  actionStyle: sty(document.querySelectorAll('#actions button')[1], ['height','padding','font-size','border-radius','background-color','color']),
+  headButtons: Array.from(document.querySelectorAll('#actions button')).map(b => [b.textContent, b.className, b.disabled]),
+  structure: { tabs: document.querySelectorAll('.tabs').length,
+    tabButtons: document.querySelectorAll('.tabs [data-tab]').length,
+    oldPanels: ['panel-agents','panel-remote','panel-settings'].filter(id => !!document.getElementById(id)),
+    panelMain: document.querySelectorAll('#panel-main').length,
+    sections: document.querySelectorAll('section.panel').length },
   quitStyle: sty(document.getElementById('quit'), ['height','padding','font-size','border-radius','background-color','color','transition']),
   stopStyle: sty(row ? row.querySelector('button') : null, ['height','padding','border-radius','font-size','font-weight','background-color','color']),
   dbg: dbg()
 });"""),
     js(r"""
-const cp = document.querySelector('#panel-agents .copyable');
+const cp = document.querySelector('#panel-main .copyable');
 const before = R(cp);
 const cpStyle = sty(cp, ['transition']);
 cp.click();
@@ -106,19 +112,19 @@ const gone = await waitFor(() => !cp.querySelector('.overlay'), 3000);
 return JSON.stringify({ shown: shown, after: after, cpStyle: cpStyle,
   reset: { cls: cp.className, overlay: !!cp.querySelector('.overlay') } });"""),
     js(r"""
-const tab = document.querySelector('.tabs [data-tab="agents"]');
+const action = document.querySelectorAll('#actions button')[1];
 const quit = document.getElementById('quit');
 const mark = document.getElementById('about');
 const display = document.querySelector('.display');
 const copyable = document.querySelector('.copyable');
 const linkish = document.querySelector('.linkish');
-const rules = { tabs: hoverRules(tab), quit: hoverRules(quit), mark: hoverRules(mark),
+const rules = { actions: hoverRules(action), quit: hoverRules(quit), mark: hoverRules(mark),
   display: hoverRules(display), copyable: hoverRules(copyable), linkish: hoverRules(linkish) };
 const hoverRuleCount = countHover();
 const before = (window.__PROBE_ERR || []).length;
 await sleep(1200);
 return JSON.stringify({ rules: rules, hoverRuleCount: hoverRuleCount, idleMs: 1200,
-  idleChanges: document.querySelectorAll('#panel-agents .row').length });"""),
+  idleChanges: document.querySelectorAll('#panel-main .row').length });"""),
 ], note="shell + lease row + copy + hover rules + 1.2 s of idle")
 
 # 2. ---------- permissions lost then regained -------------------------------
@@ -136,16 +142,17 @@ return JSON.stringify({
   rowText: Array.from(document.querySelectorAll('.perm-row')).map(r => r.textContent),
   marks: Array.from(document.querySelectorAll('.perm-row .ok, .perm-row .bad')).map(e => [e.className, e.textContent]),
   buttons: Array.from(document.querySelectorAll('#perms button')).map(b => [b.textContent, b.className, b.disabled]),
-  tabsDisabled: Array.from(document.querySelectorAll('.tabs button')).map(b => b.disabled),
-  panelsHidden: ['agents','remote','settings'].map(n => document.getElementById('panel-' + n).hidden),
+  actionsDisabled: Array.from(document.querySelectorAll('#actions button')).map(b => b.disabled),
+  panelMainHidden: document.getElementById('panel-main').hidden,
+  panelMainChildren: document.getElementById('panel-main').childElementCount,
   headRect: R(document.querySelector('.head')),
   permsBox: { tag: document.getElementById('perms').tagName,
     cls: document.getElementById('perms').className,
     style: sty(document.getElementById('perms'), ['margin-top','margin-bottom','padding-bottom','display']),
     rect: R(document.getElementById('perms')) },
-  agentsBox: { cls: document.getElementById('panel-agents').className,
-    style: sty(document.getElementById('panel-agents'), ['margin-top','padding-bottom']),
-    rect: R(document.getElementById('panel-agents')) },
+  mainPanelBox: { cls: document.getElementById('panel-main').className,
+    style: sty(document.getElementById('panel-main'), ['margin-top','padding-bottom']),
+    rect: R(document.getElementById('panel-main')) },
   appContent: (() => { const app = document.querySelector('.app');
     const cs = getComputedStyle(app); const ar = app.getBoundingClientRect();
     return { x: Math.round((ar.left + parseFloat(cs.paddingLeft)) * 10) / 10,
@@ -155,24 +162,24 @@ return JSON.stringify({
     js(r"""
 await fetch('/api/promote', { method: 'POST' });
 await refresh(true);
-const asked = await waitFor(() => !document.getElementById('panel-agents').hidden, 3000);
+const asked = await waitFor(() => !document.getElementById('panel-main').hidden, 3000);
 await sleep(150);
-const P = document.getElementById('panel-agents');
+const P = document.getElementById('panel-main');
 return JSON.stringify({
-  agentsHidden: P.hidden, agentsChildren: P.childElementCount,
-  agentsText: (P.textContent || '').slice(0, 48),
+  panelHidden: P.hidden, panelChildren: P.childElementCount,
+  panelRows: P.querySelectorAll('.row').length,
+  panelText: (P.textContent || '').slice(0, 48),
   permsChildren: document.getElementById('perms').childElementCount,
-  tabsDisabled: Array.from(document.querySelectorAll('.tabs button')).map(b => b.disabled),
-  panelsHidden: ['agents','remote','settings'].map(n => document.getElementById('panel-' + n).hidden),
+  actionsDisabled: Array.from(document.querySelectorAll('#actions button')).map(b => b.disabled),
   appRect: R(document.querySelector('.app')),
   madeVisibleWithin3s: asked, dbg: dbg()
 });"""),
-], queue=["01-no-leases"], note="no permissions, then a permitted push")
+], queue=["02-one-app-lease"], note="no permissions, then a permitted push with one lease")
 
 # 3. ---------- about: open, then a close frozen just before it lands --------
 case("about", "02-one-app-lease", [
     js(r"""
-await waitFor(() => document.querySelector('#panel-agents .row'), 5000);
+await waitFor(() => document.querySelector('#panel-main .row'), 5000);
 const before = { mark: R(document.getElementById('about')), text: textRect(document.getElementById('about')),
   appRect: R(document.querySelector('.app')), headRect: R(document.querySelector('.head')) };
 document.getElementById('about').click();
@@ -201,7 +208,9 @@ return JSON.stringify({ before: before, sync: sync, after: {
   metaText: meta ? meta.textContent : null,
   metaStyle: sty(meta, ['font-size','color','display','gap']),
   link: sty(document.querySelector('#about-inline .linkish'), ['height','padding','font-size','color','border-bottom-width','border-radius','background-color']),
-  tabsOpacity: sty(document.querySelector('.tabs'), ['opacity','display']),
+  chrome: { actions: sty(document.getElementById('actions'), ['display','opacity']),
+    quit: sty(document.getElementById('quit'), ['display','opacity']),
+    panel: sty(document.getElementById('panel-main'), ['display','opacity']) },
   markHTML: document.getElementById('about').innerHTML.slice(0, 40),
   appRect: R(document.querySelector('.app'))
 }, dbg: dbg() });"""),
@@ -225,7 +234,7 @@ mark.innerHTML = saved;
 return JSON.stringify({ end: end, endText: endText, target: target, nameTransition: trans,
   bodyClass: document.body.className,
   inlineHidden: document.getElementById('about-inline').hidden,
-  tabsStyle: sty(document.querySelector('.tabs'), ['opacity','display','transition']),
+  actionsStyle: sty(document.getElementById('actions'), ['opacity','display','transition']),
   quitStyle: sty(document.getElementById('quit'), ['opacity','display']),
   frozen: document.getAnimations().length, dbg: dbg() });"""),
 ], note="about opens; a close frozen at 238 of 240 ms")
@@ -233,7 +242,7 @@ return JSON.stringify({ end: end, endText: endText, target: target, nameTransiti
 # 4. ---------- about: a normal close, and a rapid close->open ----------------
 case("about-rapid", "02-one-app-lease", [
     js(r"""
-await waitFor(() => document.querySelector('#panel-agents .row'), 5000);
+await waitFor(() => document.querySelector('#panel-main .row'), 5000);
 document.getElementById('about').click();
 await sleep(600);
 const openMark = R(document.getElementById('about-name'));
@@ -286,10 +295,8 @@ return JSON.stringify({
 # 6. ---------- settings on a client --------------------------------------
 case("settings-client", "11-settings-client", [
     js(r"""
-await waitFor(() => document.querySelector('.tabs [data-tab="settings"]'), 5000);
-document.querySelector('.tabs [data-tab="settings"]').click();
-await waitFor(() => document.querySelectorAll('#panel-settings .field').length >= 4, 5000);
-const fields = Array.from(document.querySelectorAll('#panel-settings .field'));
+await waitFor(() => document.querySelectorAll('#panel-main .field').length >= 6, 5000);
+const fields = Array.from(document.querySelectorAll('#panel-main .field'));
 const parity = fields.find(f => (f.querySelector('.label') || {}).textContent === 'Parity');
 const sub = parity ? parity.querySelector('.sub') : null;
 const bitrate = fields.find(f => (f.querySelector('.label') || {}).textContent === 'Bitrate');
@@ -321,15 +328,15 @@ return JSON.stringify({
   audio: (() => { const f = fields.find(x => (x.querySelector('.label') || {}).textContent === 'Audio rate');
     return f ? f.querySelector('.value').textContent : null; })(),
   typed: typed,
-  inputStyle: sty(document.querySelector('#panel-settings input[type=number]'), ['height','padding','border-radius','border-width','font-size','text-align']),
+  inputStyle: sty(document.querySelector('#panel-main input[type=number]'), ['height','padding','border-radius','border-width','font-size','text-align']),
   dbg: dbg() });"""),
     js(r"""
-const applyBtn = () => Array.from(document.querySelectorAll('#panel-settings button')).find(b => ['Apply','Applying','Applied','Failed'].indexOf(b.textContent) >= 0);
+const applyBtn = () => Array.from(document.querySelectorAll('#panel-main button')).find(b => ['Apply','Applying','Applied','Failed'].indexOf(b.textContent) >= 0);
 const b = applyBtn();
 b.click();
 const at0 = { text: b.textContent, disabled: b.disabled, cls: b.className };
 await sleep(500);
-const panel = document.getElementById('panel-settings');
+const panel = document.getElementById('panel-main');
 const at500 = { panelText: (panel.textContent || '').replace(/\s+/g, ' ').slice(0, 120),
   buttonTexts: Array.from(panel.querySelectorAll('button')).map(x => x.textContent) };
 await sleep(2600);
@@ -337,48 +344,42 @@ const b2 = applyBtn();
 return JSON.stringify({ at0: at0, at500: at500,
   settled: b2 ? { text: b2.textContent, disabled: b2.disabled, cls: b2.className } : 'no button',
   requests: null, dbg: dbg() });"""),
-], note="settings on a client: parity line, typed range, Apply")
+], note="remoting client: six settings rows, parity line, typed range, Apply")
 
 # 7. ---------- settings with no session -----------------------------------
 case("settings-idle", "10-settings-idle", [
     js(r"""
-await waitFor(() => document.querySelector('.tabs [data-tab="settings"]'), 5000);
-document.querySelector('.tabs [data-tab="settings"]').click();
-await waitFor(() => document.querySelectorAll('#panel-settings .field').length === 1, 5000);
-const f = document.querySelector('#panel-settings .field');
-const port = document.querySelector('#panel-settings input[type=number]');
+await waitFor(() => Array.from(document.querySelectorAll('#actions button')).map(b => b.textContent).join('/') === 'This Mac/Computer/Add Host', 5000);
+const panel = document.getElementById('panel-main');
+const fields = Array.from(panel.querySelectorAll('.field'));
 return JSON.stringify({
-  fieldCount: document.querySelectorAll('#panel-settings .field').length,
-  label: f.querySelector('.label').textContent,
-  port: { value: port.value, min: port.min, max: port.max },
-  buttons: Array.from(document.querySelectorAll('#panel-settings button')).map(b => [b.textContent, b.className]),
-  inputStyle: sty(port, ['height','padding','border-radius','border-width','border-color','background-color','font-size','text-align','font-variant-numeric']),
+  fieldCount: fields.length,
+  labels: fields.map(f => (f.querySelector('.label') || {}).textContent),
+  inputCount: panel.querySelectorAll('input').length,
+  panelChildren: panel.childElementCount,
+  panelText: (panel.textContent || '').slice(0, 80),
+  buttons: Array.from(document.querySelectorAll('#actions button')).map(b => [b.textContent, b.className, b.disabled]),
   appRect: R(document.querySelector('.app')), dbg: dbg() });"""),
-], note="settings with no session")
+], note="idle with no session: no settings rows at all")
 
 # 8. ---------- remote: tabs, delete confirm, editor ----------------------
 case("remote-idle", "07-remote-idle-hosts", [
     js(r"""
-await waitFor(() => document.querySelector('.tabs [data-tab="remote"]'), 5000);
-const sel0 = Array.from(document.querySelectorAll('.tabs [data-tab]')).map(b => [b.dataset.tab, b.getAttribute('aria-selected')]);
-const hid0 = ['agents','remote','settings'].map(n => document.getElementById('panel-' + n).hidden);
-document.querySelector('.tabs [data-tab="remote"]').click();
-await waitFor(() => document.querySelectorAll('#panel-remote .row').length === 2, 4000);
+await waitFor(() => document.querySelectorAll('#panel-main .row').length === 2, 4000);
+const panel = document.getElementById('panel-main');
 return JSON.stringify({
-  before: { selected: sel0, hidden: hid0 },
-  after: { selected: Array.from(document.querySelectorAll('.tabs [data-tab]')).map(b => [b.dataset.tab, b.getAttribute('aria-selected')]),
-    hidden: ['agents','remote','settings'].map(n => document.getElementById('panel-' + n).hidden),
-    rows: Array.from(document.querySelectorAll('#panel-remote .row')).map(r => r.textContent.slice(0, 24)) },
-  actionsRow: sty(document.querySelector('#panel-remote .actions-row'), ['display','grid-template-columns','gap','margin-bottom']),
-  buttons: Array.from(document.querySelectorAll('#panel-remote .actions-row button')).map(b => [b.textContent, b.className, b.disabled]),
-  rowButtons: Array.from(document.querySelectorAll('#panel-remote .row')).map(r => Array.from(r.querySelectorAll('button')).map(b => b.textContent)),
-  smallBtn: sty(document.querySelector('#panel-remote .row button:nth-child(3)'), ['height','padding','font-size','border-radius','background-color','color']),
+  rows: Array.from(panel.querySelectorAll('.row')).map(r => r.textContent.slice(0, 24)),
+  actionsRow: sty(document.getElementById('actions'), ['display','align-items','gap']),
+  headButtons: Array.from(document.querySelectorAll('#actions button')).map(b => [b.textContent, b.className, b.disabled]),
+  buttons: Array.from(document.querySelectorAll('#actions button')).map(b => [b.textContent, b.className, b.disabled]),
+  rowButtons: Array.from(panel.querySelectorAll('.row')).map(r => Array.from(r.querySelectorAll('button')).map(b => b.textContent)),
+  smallBtn: sty(panel.querySelector('.row button:nth-child(3)'), ['height','padding','font-size','border-radius','background-color','color']),
   appRect: R(document.querySelector('.app')), dbg: dbg() });"""),
     js(r"""
-const del = document.querySelectorAll('#panel-remote .row')[0].querySelectorAll('button')[1];
+const del = document.querySelectorAll('#panel-main .row')[0].querySelectorAll('button')[1];
 del.click();
 await sleep(80);
-const rows = Array.from(document.querySelectorAll('#panel-remote .row'));
+const rows = Array.from(document.querySelectorAll('#panel-main .row'));
 const row = rows.find(r => r.classList.contains('confirming'));
 const btns = row ? Array.from(row.querySelectorAll('button')) : [];
 return JSON.stringify({
@@ -390,51 +391,49 @@ return JSON.stringify({
   copyOpacity: row ? getComputedStyle(row.querySelector('.copy')).opacity : null,
   dbg: dbg() });"""),
     js(r"""
-const cancel = Array.from(document.querySelectorAll('#panel-remote .row button')).find(b => b.textContent === 'Cancel');
+const cancel = Array.from(document.querySelectorAll('#panel-main .row button')).find(b => b.textContent === 'Cancel');
 if (cancel) cancel.click();
 await sleep(80);
-const addHost = Array.from(document.querySelectorAll('#panel-remote .actions-row button')).find(b => b.textContent === 'Add Host');
-const midEditor = () => { const e = document.querySelector('#panel-remote .editor');
+const addHost = Array.from(document.querySelectorAll('#actions button')).find(b => b.textContent === 'Add Host');
+const midEditor = () => { const e = document.querySelector('#panel-main .editor');
   return e ? { padding: sty(e, ['padding']).padding, isLast: e === e.parentElement.lastElementChild,
     index: Array.from(e.parentElement.children).indexOf(e), total: e.parentElement.childElementCount,
     rect: R(e), buttons: Array.from(e.querySelectorAll('button')).map(b => [b.textContent, b.disabled]) } : null; };
 // mid-list: edit the first saved host through the row's ...
-const dots = document.querySelectorAll('#panel-remote .row')[0].querySelectorAll('button')[0];
+const dots = document.querySelectorAll('#panel-main .row')[0].querySelectorAll('button')[0];
 dots.click();
 await sleep(80);
 const mid = midEditor();
-const inputs = mid ? Array.from(document.querySelectorAll('#panel-remote .editor input')) : [];
+const inputs = mid ? Array.from(document.querySelectorAll('#panel-main .editor input')) : [];
 if (inputs.length) { inputs[0].dispatchEvent(new Event('input')); }
-const saveStates = inputs.length ? Array.from(document.querySelectorAll('#panel-remote .editor button')).map(b => [b.textContent, b.disabled]) : null;
-const c2 = Array.from(document.querySelectorAll('#panel-remote .editor button')).find(b => b.textContent === 'Cancel');
+const saveStates = inputs.length ? Array.from(document.querySelectorAll('#panel-main .editor button')).map(b => [b.textContent, b.disabled]) : null;
+const c2 = Array.from(document.querySelectorAll('#panel-main .editor button')).find(b => b.textContent === 'Cancel');
 if (c2) c2.click();
 await sleep(80);
-const a2 = Array.from(document.querySelectorAll('#panel-remote .actions-row button')).find(b => b.textContent === 'Add Host');
+const a2 = Array.from(document.querySelectorAll('#actions button')).find(b => b.textContent === 'Add Host');
 a2.click();
 await sleep(80);
 const last = midEditor();
-const ins = last ? Array.from(document.querySelectorAll('#panel-remote .editor input')) : [];
+const ins = last ? Array.from(document.querySelectorAll('#panel-main .editor input')) : [];
 let validation = null;
 if (ins.length === 2) {
   ins[0].value = 'Home'; ins[0].dispatchEvent(new Event('input'));
-  const one = Array.from(document.querySelectorAll('#panel-remote .editor button')).map(b => [b.textContent, b.disabled]);
+  const one = Array.from(document.querySelectorAll('#panel-main .editor button')).map(b => [b.textContent, b.disabled]);
   ins[1].value = '100.64.0.11'; ins[1].dispatchEvent(new Event('input'));
-  const two = Array.from(document.querySelectorAll('#panel-remote .editor button')).map(b => [b.textContent, b.disabled]);
+  const two = Array.from(document.querySelectorAll('#panel-main .editor button')).map(b => [b.textContent, b.disabled]);
   validation = { one: one, two: two };
 }
 return JSON.stringify({ mid: mid, last: last, saveStates: saveStates, validation: validation,
   appRect: R(document.querySelector('.app')), dbg: dbg() });"""),
-], note="remote idle: tabs, delete confirm, editor in both positions")
+], note="remote idle: saved hosts, delete confirm, editor in both positions")
 
 # 9. ---------- remote hosting -------------------------------------------
 case("hosting", "08-hosting", [
     js(r"""
-await waitFor(() => document.querySelector('.tabs [data-tab="remote"]'), 5000);
-document.querySelector('.tabs [data-tab="remote"]').click();
-await waitFor(() => document.querySelectorAll('#panel-remote .stat').length === 4, 4000);
-const stats = Array.from(document.querySelectorAll('#panel-remote .stat'));
+await waitFor(() => document.querySelectorAll('#panel-main .stat').length === 4, 4000);
+const stats = Array.from(document.querySelectorAll('#panel-main .stat'));
 return JSON.stringify({
-  buttons: Array.from(document.querySelectorAll('#panel-remote .actions-row button')).map(b => [b.textContent, b.className, b.disabled]),
+  buttons: Array.from(document.querySelectorAll('#actions button')).map(b => [b.textContent, b.className, b.disabled]),
   stats: stats.map(s => [s.querySelector('.k').textContent, s.querySelector('.v').textContent, s.querySelector('.v').id,
     R(s.querySelector('.v'))[0]]),
   statStyle: sty(stats[0], ['display','grid-template-columns','gap','font-size','padding']),
@@ -446,64 +445,101 @@ return JSON.stringify({
     return g ? { role: g.getAttribute('role'), label: g.getAttribute('aria-label'),
       border: sty(g, ['border-top-width','border-top-color','border-radius','overflow','display']).border } : null; })(),
   appRect: R(document.querySelector('.app')), dbg: dbg() });"""),
-], note="hosting")
+], note="hosting: Stop Sharing in the head, the display picker, four stat rows")
 
 # 10. ---------- remote: connected as a client ----------------------------
 case("remoting", "09-remoting", [
     js(r"""
-await waitFor(() => document.querySelector('.tabs [data-tab="remote"]'), 5000);
-document.querySelector('.tabs [data-tab="remote"]').click();
-await waitFor(() => document.querySelectorAll('#panel-remote .stat').length === 4, 4000);
-const card = document.querySelector('#panel-remote .card.live');
-const stats = Array.from(document.querySelectorAll('#panel-remote .stat'));
+await waitFor(() => document.querySelectorAll('#panel-main .stat').length === 4, 4000);
+const card = document.querySelector('#panel-main .card.live');
+const stats = Array.from(document.querySelectorAll('#panel-main .stat'));
+const rows = Array.from(document.querySelectorAll('#panel-main .row'));
 return JSON.stringify({
-  buttons: Array.from(document.querySelectorAll('#panel-remote .actions-row button')).map(b => [b.textContent, b.className, b.disabled]),
+  buttons: Array.from(document.querySelectorAll('#actions button')).map(b => [b.textContent, b.className, b.disabled]),
   card: card ? { cls: card.className, text: card.textContent,
     title: (card.querySelector('.title') || {}).textContent,
     sub: (card.querySelector('.sub') || {}).textContent,
     style: sty(card, ['display','align-items','gap','background-color','padding','border-radius']) } : null,
   stats: stats.map(s => [s.querySelector('.k').textContent, s.querySelector('.v').textContent, s.querySelector('.v').id]),
-  displays: Array.from(document.querySelectorAll('.displays .display')).map(d => d.getAttribute('aria-checked')),
+  rowCount: rows.length,
+  viewing: rows.filter(r => ((r.querySelector('.sub') || {}).textContent || '').startsWith('Viewing')).map(r => ({
+    text: (r.textContent || '').slice(0, 80),
+    name: (r.querySelector('.name') || {}).textContent || null,
+    sub: (r.querySelector('.sub') || {}).textContent || null,
+    buttons: r.querySelectorAll('button').length,
+    role: r.getAttribute('role') })),
+  displays: document.querySelectorAll('#panel-main .displays .display').length,
+  fieldCount: document.querySelectorAll('#panel-main .field').length,
+  fieldLabels: Array.from(document.querySelectorAll('#panel-main .field .label')).map(l => l.textContent),
   appRect: R(document.querySelector('.app')), dbg: dbg() });"""),
-], note="connected as a client")
+], note="remoting client: identity card, Stop Remote in the head, Viewing row, four stats, six fields")
+
+# 10b. ---------- remoting with a single host display: no Viewing row -----
+def _remoting_single():
+    import probes
+    state = probes.fx("09-remoting")
+    host = state["session"]["hostState"]
+    host["displays"] = [d for d in host["displays"] if d.get("id") == host.get("displayID")]
+    return state
+
+
+case("remoting-single", _remoting_single, [
+    js(r"""
+await waitFor(() => document.querySelectorAll('#panel-main .stat').length === 4, 4000);
+const panel = document.getElementById('panel-main');
+const rows = Array.from(panel.querySelectorAll('.row'));
+return JSON.stringify({
+  rowCount: rows.length,
+  viewing: rows.filter(r => ((r.querySelector('.sub') || {}).textContent || '').startsWith('Viewing')).map(r => ({
+    text: (r.textContent || '').slice(0, 80),
+    name: (r.querySelector('.name') || {}).textContent || null,
+    sub: (r.querySelector('.sub') || {}).textContent || null,
+    buttons: r.querySelectorAll('button').length })),
+  displays: document.querySelectorAll('#panel-main .displays .display').length,
+  fieldCount: document.querySelectorAll('#panel-main .field').length,
+  fieldLabels: Array.from(document.querySelectorAll('#panel-main .field .label')).map(l => l.textContent),
+  statCount: panel.querySelectorAll('.stat').length,
+  card: !!panel.querySelector('.card.live'),
+  dbg: dbg() });"""),
+], note="remoting with a single host display: no Viewing row")
 
 # 11. ---------- a /api/state that never answers -------------------------
-case("hang", "01-no-leases", [
+case("hang", "02-one-app-lease", [
     js(r"""
-await waitFor(() => document.querySelector('#panel-agents .empty'), 5000);
-const before = { html: document.getElementById('panel-agents').innerHTML,
+await waitFor(() => document.querySelectorAll('#panel-main .row').length === 1, 5000);
+const before = { html: document.getElementById('panel-main').innerHTML,
   appH: Math.round(document.querySelector('.app').getBoundingClientRect().height * 10) / 10 };
 await fetch('/api/hang', { method: 'POST' });
 refresh(true);
 await sleep(700);
 return JSON.stringify({ before: before, inFlight: inFlight,
-  sameHTML: document.getElementById('panel-agents').innerHTML === before.html,
+  sameHTML: document.getElementById('panel-main').innerHTML === before.html,
   appH: Math.round(document.querySelector('.app').getBoundingClientRect().height * 10) / 10 });"""),
     js(r"""
 // Well past the page's own 4 s deadline: the invariant is that the deadline
 // releases inFlight, not that it does so within a few hundred ms of firing.
 await sleep(6200);
 return JSON.stringify({ inFlight: inFlight,
-  text: (document.getElementById('panel-agents').textContent || '').slice(0, 40),
+  text: (document.getElementById('panel-main').textContent || '').slice(0, 40),
   appH: Math.round(document.querySelector('.app').getBoundingClientRect().height * 10) / 10 });"""),
     js(r"""
 await fetch('/api/unhang', { method: 'POST' });
 await fetch('/api/promote', { method: 'POST' });
 await refresh(true);
-const came = await waitFor(() => document.querySelectorAll('#panel-agents .row').length === 1, 4000);
+const came = await waitFor(() => document.querySelectorAll('#panel-main .row').length === 2, 4000);
 return JSON.stringify({ inFlight: inFlight, recoveredWithin4s: came,
-  rows: document.querySelectorAll('#panel-agents .row').length,
-  text: (document.getElementById('panel-agents').textContent || '').slice(0, 40),
+  rows: document.querySelectorAll('#panel-main .row').length,
+  text: (document.getElementById('panel-main').textContent || '').slice(0, 40),
   appH: Math.round(document.querySelector('.app').getBoundingClientRect().height * 10) / 10,
   error: (window.__PROBE_ERRORS || []).slice(0, 3) });"""),
-], queue=["02-one-app-lease"], note="a state request that never answers, then recovery")
+], queue=["03-two-window-leases"], note="a state request that never answers, then recovery to two leases")
 
 # 12. ---------- signature(): foreground.agent ---------------------------
 case("sig-agent", "05-foreground-pending", [
     js(r"""
-await waitFor(() => document.querySelector('#panel-agents .card .sub'), 5000);
-const card = document.querySelector('#panel-agents .card');
-const text = () => (document.querySelector('#panel-agents .card') || document.getElementById('panel-agents')).textContent;
+await waitFor(() => document.querySelector('#panel-main .card .note'), 5000);
+const card = document.querySelector('#panel-main .card');
+const text = () => (document.querySelector('#panel-main .card') || document.getElementById('panel-main')).textContent;
 const before = text();
 const buttons = Array.from(card.querySelectorAll('button')).map(b => [b.textContent, b.className, b.disabled]);
 await fetch('/api/promote', { method: 'POST' });
@@ -523,11 +559,9 @@ return JSON.stringify({ before: before, after: after, changed: before !== after,
 # 13. ---------- signature(): displays[].name / scale -------------------
 case("sig-displays", "08-hosting", [
     js(r"""
-await waitFor(() => document.querySelector('.tabs [data-tab="remote"]'), 5000);
-document.querySelector('.tabs [data-tab="remote"]').click();
 await waitFor(() => document.querySelectorAll('.displays .display').length === 2, 4000);
-const names = () => Array.from(document.querySelectorAll('.displays .display .title')).map(t => t.textContent);
-const subs = () => Array.from(document.querySelectorAll('.displays .display .sub')).map(t => t.textContent);
+const names = () => Array.from(document.querySelectorAll('#panel-main .displays .display .title')).map(t => t.textContent);
+const subs = () => Array.from(document.querySelectorAll('#panel-main .displays .display .sub')).map(t => t.textContent);
 const before = { names: names(), subs: subs() };
 await fetch('/api/promote', { method: 'POST' });
 await refresh(true);
@@ -541,7 +575,7 @@ return JSON.stringify({ before: before, after: { names: names(), subs: subs() } 
 # 14. ---------- a page taller than a clamped window --------------------
 case("clamped", "04-long-list-12", [
     js(r"""
-await waitFor(() => document.querySelectorAll('#panel-agents .row').length === 12, 5000);
+await waitFor(() => document.querySelectorAll('#panel-main .row').length === 12, 5000);
 const app = document.querySelector('.app').getBoundingClientRect();
 const de = document.documentElement;
 const before = window.scrollY;
@@ -553,13 +587,13 @@ return JSON.stringify({
   scrollHeight: de.scrollHeight, clientHeight: de.clientHeight,
   htmlOverflow: [getComputedStyle(de).overflowY, getComputedStyle(document.body).overflowY],
   scrolledTo: window.scrollY, before: before,
-  rows: document.querySelectorAll('#panel-agents .row').length });"""),
+  rows: document.querySelectorAll('#panel-main .row').length });"""),
 ], size=(380, 420), note="12 leases in a 420pt window")
 
 # 99. ---------- instrument self-check: is the real bridge wired? ----------
 case("bridge", "01-no-leases", [
     js(r"""
-await waitFor(() => document.querySelector('#panel-agents .empty'), 5000);
+await waitFor(() => Array.from(document.querySelectorAll('#actions button')).map(b => b.textContent).join('/') === 'This Mac/Computer/Add Host', 5000);
 const handlers = window.webkit && window.webkit.messageHandlers
   ? Object.keys(window.webkit.messageHandlers).join(',') : 'none';
 let posted = null;
@@ -576,8 +610,8 @@ return JSON.stringify({ handlers: handlers, posted: posted,
 # 15. ---------- two window leases: the row itself ----------------------
 case("leases", "03-two-window-leases", [
     js(r"""
-await waitFor(() => document.querySelectorAll('#panel-agents .row').length === 2, 5000);
-const rows = Array.from(document.querySelectorAll('#panel-agents .row'));
+await waitFor(() => document.querySelectorAll('#panel-main .row').length === 2, 5000);
+const rows = Array.from(document.querySelectorAll('#panel-main .row'));
 const first = rows[0];
 const name = first.querySelector('.title .app');
 const glyph = first.querySelector('.glyph');
@@ -601,8 +635,8 @@ return JSON.stringify({
 # 16. ---------- a held foreground grant --------------------------------
 case("foreground", "06-foreground-active", [
     js(r"""
-await waitFor(() => document.querySelector('#panel-agents .card'), 5000);
-const card = document.querySelector('#panel-agents .card');
+await waitFor(() => document.querySelector('#panel-main .card'), 5000);
+const card = document.querySelector('#panel-main .card');
 // The sentence is whatever element in the card carries it, not a class name:
 // a rewrite may rename .sub, and the probe must still see the line.
 const sentence = Array.from(card.querySelectorAll('div,span,p'))
@@ -630,8 +664,8 @@ def _app_leases():
 
 case("app-leases", _app_leases, [
     js(r"""
-await waitFor(() => document.querySelectorAll('#panel-agents .row').length === 2, 5000);
-const rows = Array.from(document.querySelectorAll('#panel-agents .row'));
+await waitFor(() => document.querySelectorAll('#panel-main .row').length === 2, 5000);
+const rows = Array.from(document.querySelectorAll('#panel-main .row'));
 const first = rows[0];
 const name = first.querySelector('.title .app');
 const copy = first.querySelector('.copy');
@@ -651,7 +685,7 @@ return JSON.stringify({
 # 18. ---------- about: one plain close, no reopen ---------------------
 case("close", "02-one-app-lease", [
     js(r"""
-await waitFor(() => document.querySelector('#panel-agents .row'), 5000);
+await waitFor(() => document.querySelector('#panel-main .row'), 5000);
 document.getElementById('about').click();
 await sleep(600);
 return JSON.stringify({ opened: R(document.getElementById('about-name')),
@@ -680,14 +714,12 @@ return JSON.stringify({
 # 19. ---------- Apply against a server that refuses -------------------
 case("apply-fail", "11-settings-client", [
     js(r"""
-await waitFor(() => document.querySelector('.tabs [data-tab="settings"]'), 5000);
-document.querySelector('.tabs [data-tab="settings"]').click();
-await waitFor(() => document.querySelectorAll('#panel-settings .field').length >= 4, 5000);
+await waitFor(() => document.querySelectorAll('#panel-main .field').length >= 6, 5000);
 await fetch('/api/fail-settings', { method: 'POST' });
-const b = Array.from(document.querySelectorAll('#panel-settings button')).find(x => x.textContent === 'Apply');
+const b = Array.from(document.querySelectorAll('#panel-main button')).find(x => x.textContent === 'Apply');
 b.click();
 await sleep(500);
-const panel = document.getElementById('panel-settings');
+const panel = document.getElementById('panel-main');
 const colours = Array.from(panel.querySelectorAll('*')).map(n => ({
   cls: String(n.className || ''), tag: n.tagName,
   text: (n.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 60),
@@ -700,7 +732,7 @@ return JSON.stringify({
     js(r"""
 await fetch('/api/unfail-settings', { method: 'POST' });
 await sleep(1400);
-const panel = document.getElementById('panel-settings');
+const panel = document.getElementById('panel-main');
 const b = Array.from(panel.querySelectorAll('button')).find(x => x.textContent === 'Apply');
 return JSON.stringify({
   buttons: Array.from(panel.querySelectorAll('button')).map(x => [x.textContent, x.className, x.disabled]),
@@ -712,17 +744,25 @@ return JSON.stringify({
 case("sharing", {"fixture": "01-no-leases",
                  "over": {"remote": {"expose": True, "address": "100.64.0.2", "token": "tok-xyz"}}}, [
     js(r"""
-await waitFor(() => document.querySelector('.tabs [data-tab="remote"]'), 5000);
-document.querySelector('.tabs [data-tab="remote"]').click();
-await waitFor(() => document.querySelector('#panel-remote .mcp-line'), 4000);
-const line = document.querySelector('#panel-remote .mcp-line');
+await waitFor(() => document.querySelector('#panel-main .mcp-line'), 4000);
+const panel = document.getElementById('panel-main');
+const line = panel.querySelector('.mcp-line');
 const seps = Array.from(line.querySelectorAll('*'))
   .filter(n => (n.textContent || '').trim().length === 1 && !n.querySelector('*'));
+const fields = Array.from(panel.querySelectorAll('.field'));
+const port = panel.querySelector('input[type=number]');
 return JSON.stringify({
   mcpLine: (line.textContent || ''),
   separators: seps.map(n => ({ cls: String(n.className || ''), text: n.textContent,
     code: n.textContent.charCodeAt(0) })),
   pairs: Array.from(line.querySelectorAll('.copyable .text')).map(t => t.textContent),
+  fieldCount: fields.length,
+  labels: fields.map(f => (f.querySelector('.label') || {}).textContent),
+  port: port ? { value: port.value, min: port.min, max: port.max } : null,
+  inputStyle: sty(port, ['height','padding','border-radius','border-width','border-color','background-color','font-size','text-align','font-variant-numeric']),
+  apply: (() => { const b = document.getElementById('apply-settings'); return b ? [b.textContent, b.className, b.disabled] : null; })(),
+  buttons: Array.from(document.querySelectorAll('#actions button')).map(b => [b.textContent, b.className, b.disabled]),
+  panelChildren: panel.childElementCount,
   dbg: dbg() });"""),
-], note="the MCP line and its separator")
+], note="sharing only: Stop MCP in the head, the MCP line, the MCP port field and Apply")
 

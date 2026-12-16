@@ -117,11 +117,11 @@ def k2(env):
 
 def k3(env):
     v = S(env, "perms", 1)
-    if v["agentsHidden"]:
-        return False, ("after permissions return the tabs re-enable but #panel-agents stays "
+    if v["panelHidden"]:
+        return False, ("after permissions return the actions re-enable but #panel-main stays "
                        "hidden: .app is %spt of head with nothing under it" % v["appRect"][3])
-    if v["agentsChildren"] < 1:
-        return False, "#panel-agents is visible but empty"
+    if v["panelRows"] < 1:
+        return False, "#panel-main is visible but no lease row was built"
     return True, ""
 
 
@@ -239,10 +239,10 @@ def k11(env):
 
 def k12(env):
     rules = S(env, "shell", 2)["rules"]
-    missing = [name for name in ("tabs", "quit") if not rules.get(name)]
+    missing = [name for name in ("actions", "quit") if not rules.get(name)]
     if missing:
         return False, ("no :hover rule matches %s (the sheet has %d hover rules, none for %s)"
-                       % (" or ".join("#quit" if m == "quit" else ".tabs button" for m in missing),
+                       % (" or ".join("#quit" if m == "quit" else "#actions button" for m in missing),
                           S(env, "shell", 2)["hoverRuleCount"], " or ".join(missing)))
     return True, ""
 
@@ -329,13 +329,15 @@ def a5(env):
 
 def a6(env):
     v = S(env, "shell", 0)
-    tabs, tab = v["tabsStyle"], v["tabStyle"]
-    if tabs["gap"] != "1px" or tabs["padding"] != "2px" or tabs["border-radius"] != "7px":
-        return False, "the tab strip is gap %s padding %s radius %s" % (
-            tabs["gap"], tabs["padding"], tabs["border-radius"])
-    if tab["height"] != "23px" or tab["font-size"] != "12px" or tab["padding"] != "0px 10px":
-        return False, "a tab is %s tall, %s type, padding %s" % (
-            tab["height"], tab["font-size"], tab["padding"])
+    actions, action = v["actionsStyle"], v["actionStyle"]
+    if actions["display"] != "flex" or actions["align-items"] != "center" or actions["gap"] != "6px":
+        return False, "the actions row is %s/%s gap %s, not flex/center gap 6px" % (
+            actions["display"], actions["align-items"], actions["gap"])
+    if action["height"] != "23px" or action["font-size"] != "12px" or action["padding"] != "0px 9px":
+        return False, "an actions button is %s tall, %s type, padding %s" % (
+            action["height"], action["font-size"], action["padding"])
+    if action["border-radius"] != "6px":
+        return False, "an actions button's radius is %s, not 6px" % action["border-radius"]
     return True, ""
 
 
@@ -359,7 +361,7 @@ def a8(env):
 
 
 def a9(env):
-    v = S(env, "settings-idle", 0)["inputStyle"]
+    v = S(env, "sharing", 0)["inputStyle"]
     want = {"height": "25px", "padding": "0px 7px", "border-radius": "6px",
             "border-width": "1px", "font-size": "12px", "text-align": "right",
             "font-variant-numeric": "tabular-nums"}
@@ -399,19 +401,12 @@ def a12(env):
     return True, ""
 
 
-def a14(env):
-    v = S(env, "perms", 1)
-    if not v["agentsText"].startswith("No apps owned / copy setup prompt"):
-        return False, "the empty state reads %r" % v["agentsText"]
-    return True, ""
-
-
 # --------------------------------------------------------------------------
 # B: motion
 # --------------------------------------------------------------------------
 def b1(env):
     v = S(env, "shell", 0)
-    for name, style in ((".tabs", v["tabsStyle"]), ("#quit", v["quitStyle"])):
+    for name, style in (("#actions", v["actionsStyle"]), ("#quit", v["quitStyle"])):
         if "opacity 0.16s ease-out" not in style["transition"]:
             return False, "%s transition is %r, not opacity 0.16s ease-out" % (name, style["transition"])
     return True, ""
@@ -427,11 +422,11 @@ def b2(env):
 
 def b3(env):
     v = S(env, "about", 1)
-    tabs = v["tabsStyle"]
-    if tabs["display"] == "none":
-        return False, "the tabs are still display:none during the close, so they cannot fade in"
-    if float(tabs["opacity"]) < 0.5:
-        return False, "the tabs are at opacity %s 238ms into the close" % tabs["opacity"]
+    actions = v["actionsStyle"]
+    if actions["display"] == "none":
+        return False, "the actions row is still display:none during the close, so it cannot fade in"
+    if float(actions["opacity"]) < 0.5:
+        return False, "the actions row is at opacity %s 238ms into the close" % actions["opacity"]
     return True, ""
 
 
@@ -557,16 +552,6 @@ def c7(env):
 # --------------------------------------------------------------------------
 # D: interactions
 # --------------------------------------------------------------------------
-def d1(env):
-    v = S(env, "remote-idle", 0)
-    selected = [row[0] for row in v["after"]["selected"] if row[1] == "true"]
-    if selected != ["remote"]:
-        return False, "clicking Remote leaves %s selected" % (selected or "nothing")
-    if v["after"]["hidden"] != [True, False, True]:
-        return False, "clicking Remote leaves the panels %s" % (v["after"]["hidden"],)
-    return True, ""
-
-
 def d2(env):
     v = S(env, "remote-idle", 1)
     if v["confirming"] != 1:
@@ -615,8 +600,9 @@ def d5(env):
     mid = v.get("mid") or {}
     if mid.get("isLast"):
         return False, "editing a saved host appends the editor after the list"
-    if mid.get("index") != 1:
-        return False, "the editor is at index %s of the panel, not in the host's place" % mid.get("index")
+    if mid.get("index") != 0:
+        return False, ("the editor is at index %s of #panel-main, not in the first host's place"
+                       % mid.get("index"))
     return True, ""
 
 
@@ -664,10 +650,13 @@ def d8(env):
 # --------------------------------------------------------------------------
 def e1(env):
     v = S(env, "perms", 0)
-    if v["tabsDisabled"] != [True, True, True]:
-        return False, "the tabs are not all disabled without permissions (%s)" % (v["tabsDisabled"],)
-    if v["panelsHidden"] != [True, True, True]:
-        return False, "a panel is still built without permissions"
+    if v["actionsDisabled"] != [True, True, True]:
+        return False, ("the head actions are not all disabled without permissions (%s)"
+                       % (v["actionsDisabled"],))
+    if not v["panelMainHidden"]:
+        return False, "#panel-main is still shown without permissions"
+    if v.get("panelMainChildren"):
+        return False, "a content panel is still built without permissions"
     marks = dict((m[0], m[1]) for m in v["marks"])
     if marks.get("bad") != "\u2715" or "ok" in marks:
         return False, "the permission rows read %s" % (v["marks"],)
@@ -679,8 +668,9 @@ def e1(env):
 
 def e2(env):
     v = S(env, "perms", 1)
-    if v["tabsDisabled"] != [False, False, False]:
-        return False, "the tabs are still disabled after permissions return (%s)" % (v["tabsDisabled"],)
+    if v["actionsDisabled"] != [False, False, False]:
+        return False, ("the head actions are still disabled after permissions return (%s)"
+                       % (v["actionsDisabled"],))
     if v["permsChildren"] != 0:
         return False, "the permission card is still in the panel after permissions return"
     return True, ""
@@ -730,18 +720,20 @@ def e5(env):
 
 def e6(env):
     v = S(env, "settings-idle", 0)
-    if v["fieldCount"] != 1 or v["label"] != "MCP port":
-        return False, "settings with no session shows %d rows: %r" % (v["fieldCount"], v["label"])
-    if (v["port"]["value"], v["port"]["min"], v["port"]["max"]) != ("3060", "1024", "65535"):
-        return False, "the port field reads %s" % (v["port"],)
+    if v["fieldCount"] != 0 or v.get("inputCount") != 0:
+        return False, ("idle with no session shows %d .field rows and %d inputs: idle has no "
+                       "settings rows at all" % (v["fieldCount"], v.get("inputCount", -1)))
+    if v.get("panelChildren") != 0:
+        return False, ("idle with no hosts or session still builds %d element(s) in #panel-main"
+                       % v.get("panelChildren"))
     return True, ""
 
 
 def e7(env):
     v = S(env, "settings-client", 0)
     want = ["Resolution", "Bitrate", "Frame rate", "Audio rate", "Parity", "MCP port"]
-    if v["labels"] != want:
-        return False, "the client's settings rows are %s" % (v["labels"],)
+    if v.get("fieldCount") != 6 or v["labels"] != want:
+        return False, "the client's settings rows are %s (count %s)" % (v["labels"], v.get("fieldCount"))
     if (v.get("resolution") or {}).get("value") != "1920 \u00d7 1080":
         return False, "the resolution reads %r" % (v.get("resolution") or {}).get("value")
     if v.get("audio") != "96 kbps":
@@ -758,8 +750,13 @@ def e8(env):
     meta = v.get("metaText") or ""
     if "0.1.9" not in meta or "GitHub" not in meta:
         return False, "the About meta reads %r" % meta
-    if v["tabsOpacity"]["display"] != "none":
-        return False, "the tabs are still laid out while About is open"
+    chrome = v.get("chrome") or {}
+    for key, what in (("actions", "actions row"), ("quit", "Quit button"),
+                      ("panel", "#panel-main")):
+        style = chrome.get(key) or {}
+        if style.get("display") != "none":
+            return False, ("the %s is still laid out while About is open (display %r)"
+                           % (what, style.get("display")))
     return True, ""
 
 
@@ -786,6 +783,96 @@ def e10(env):
                     bad.append("%s stage %d: %s" % (case, index, errors[0]))
     if bad:
         return False, "the page threw: %s" % "; ".join(bad[:3])
+    return True, ""
+
+
+def _head_buttons(env, case):
+    v = S(env, case, 0)
+    rows = v.get("headButtons", v.get("buttons"))
+    if rows is None:
+        raise Missing("%s measured no #actions buttons" % case)
+    return rows
+
+
+def e11(env):
+    """The head row is the whole set of actions, in order, with their styles."""
+    want = [
+        ("shell", ["This Mac", "Computer", "Add Host"], [False, False, False],
+         [{"small", "primary"}, {"small"}, {"small"}]),
+        ("hosting", ["Stop Sharing", "Computer", "Add Host"], [False, False, True],
+         [{"small", "destructive"}, {"small"}, {"small"}]),
+        ("remoting", ["This Mac", "Computer", "Stop Remote"], [True, False, False],
+         [{"small", "primary"}, {"small"}, {"small", "destructive"}]),
+        ("sharing", ["This Mac", "Stop MCP", "Add Host"], [False, False, False],
+         [{"small", "primary"}, {"small", "destructive"}, {"small"}]),
+    ]
+    for case, labels, disabled, classes in want:
+        rows = _head_buttons(env, case)
+        if len(rows) != 3:
+            return False, ("%s: #actions has %d buttons (%s), expected exactly 3"
+                           % (case, len(rows), [r[0] for r in rows]))
+        got = [r[0] for r in rows]
+        if got != labels:
+            return False, "%s: #actions shows %s, expected %s in that order" % (case, got, labels)
+        got_disabled = [bool(r[2]) for r in rows]
+        if got_disabled != disabled:
+            return False, "%s: #actions disabled states are %s, expected %s" % (
+                case, got_disabled, disabled)
+        for row, tokens in zip(rows, classes):
+            actual = set(str(row[1] or "").split())
+            if actual != tokens:
+                return False, "%s: %r has classes %s, expected %s" % (
+                    case, row[0], sorted(actual), sorted(tokens))
+    return True, ""
+
+
+def e12(env):
+    """Sharing without a session: the MCP port is the only settings row."""
+    v = S(env, "sharing", 0)
+    if v.get("fieldCount") != 1 or v.get("labels") != ["MCP port"]:
+        return False, "sharing with no session shows %s rows: %r" % (
+            v.get("fieldCount"), v.get("labels"))
+    port = v.get("port") or {}
+    if (port.get("value"), port.get("min"), port.get("max")) != ("3060", "1024", "65535"):
+        return False, "the MCP port field reads %s" % (port,)
+    apply = v.get("apply")
+    if not apply or apply[0] != "Apply":
+        return False, "the sharing-only settings have no Apply button (%r)" % (apply,)
+    return True, ""
+
+
+def e13(env):
+    """The read-only Viewing row is for more than one remote display, and only then."""
+    two = S(env, "remoting", 0)
+    one = S(env, "remoting-single", 0)
+    viewing = two.get("viewing") or []
+    if len(viewing) != 1:
+        return False, "the two-display remoting state shows %d Viewing rows, expected 1" % len(viewing)
+    row = viewing[0]
+    if not str(row.get("sub") or "").startswith("Viewing \u00b7 "):
+        return False, "the Viewing row reads %r" % row.get("sub")
+    if row.get("name") != "Studio Display":
+        return False, "the Viewing row names %r, expected the active Studio Display" % row.get("name")
+    if row.get("buttons"):
+        return False, "the Viewing row offers %d button(s); it is read-only" % row.get("buttons")
+    single = one.get("viewing") or []
+    if single:
+        return False, "a single-display remoting state still renders a Viewing row (%r)" % (
+            single[0].get("sub"),)
+    if one.get("rowCount"):
+        return False, "a single-display remoting state still renders %d .row element(s)" % (
+            one.get("rowCount"),)
+    return True, ""
+
+
+def e14(env):
+    """Remoting shows all six settings rows without any tab click."""
+    want = ["Resolution", "Bitrate", "Frame rate", "Audio rate", "Parity", "MCP port"]
+    for case in ("remoting", "remoting-single"):
+        v = S(env, case, 0)
+        if v.get("fieldCount") != 6 or v.get("fieldLabels") != want:
+            return False, "%s shows %s .field rows: %r" % (
+                case, v.get("fieldCount"), v.get("fieldLabels"))
     return True, ""
 
 
@@ -886,6 +973,22 @@ def a13(env):
     return True, ""
 
 
+def a15(env):
+    """The tabs and the three old panels are gone; #panel-main is the one content section."""
+    v = S(env, "shell", 0)["structure"]
+    if v["tabs"] or v["tabButtons"]:
+        return False, ("the page still has a tab strip (%d .tabs, %d [data-tab] buttons)"
+                       % (v["tabs"], v["tabButtons"]))
+    if v["oldPanels"]:
+        return False, "the page still has %s" % ", ".join("#" + i for i in v["oldPanels"])
+    if v["panelMain"] != 1:
+        return False, "the page has %d #panel-main sections, expected 1" % v["panelMain"]
+    if v["sections"] != 2:
+        return False, ("the page has %d section.panel elements, expected #perms and #panel-main"
+                       % v["sections"])
+    return True, ""
+
+
 def b108(env):
     """D13: the foreground-request sentence wraps because it is an ask, not a label."""
     card = S(env, "foreground", 0)
@@ -963,17 +1066,17 @@ def b106(env):
     """D5: the permission card is a panel and inherits the panels' margins."""
     v = S(env, "perms", 0)
     box = v.get("permsBox") or {}
-    agents = v.get("agentsBox") or {}
+    main = v.get("mainPanelBox") or {}
     style = box.get("style") or {}
     if "panel" not in (box.get("cls") or "").split() or box.get("tag") != "SECTION":
         return False, ("#perms is <%s class=%r>, not a .panel section: it cannot inherit the "
                        "panel's margins" % (box.get("tag"), box.get("cls")))
-    if style.get("margin-top") != (agents.get("style") or {}).get("margin-top"):
-        return False, ("#perms margin-top is %r but a panel's is %r"
-                       % (style.get("margin-top"), (agents.get("style") or {}).get("margin-top")))
-    if style.get("padding-bottom") != (agents.get("style") or {}).get("padding-bottom"):
-        return False, ("#perms padding-bottom is %r but a panel's is %r"
-                       % (style.get("padding-bottom"), (agents.get("style") or {}).get("padding-bottom")))
+    if style.get("margin-top") != (main.get("style") or {}).get("margin-top"):
+        return False, ("#perms margin-top is %r but #panel-main's is %r"
+                       % (style.get("margin-top"), (main.get("style") or {}).get("margin-top")))
+    if style.get("padding-bottom") != (main.get("style") or {}).get("padding-bottom"):
+        return False, ("#perms padding-bottom is %r but #panel-main's is %r"
+                       % (style.get("padding-bottom"), (main.get("style") or {}).get("padding-bottom")))
     content = v.get("appContent") or {}
     if box.get("rect") and content:
         if (not near(box["rect"][0], content.get("x", -999))
@@ -1029,7 +1132,7 @@ PROBES = [
     dict(id="A11", cls="I", check=a11),
     dict(id="A12", cls="I", check=a12),
     dict(id="A13", cls="I", check=a13),
-    dict(id="A14", cls="I", check=a14),
+    dict(id="A15", cls="I", check=a15),
     dict(id="B1", cls="I", check=b1),
     dict(id="B2", cls="I", check=b2),
     dict(id="B3", cls="I", check=b3),
@@ -1044,7 +1147,6 @@ PROBES = [
     dict(id="C6", cls="I", check=c6),
     dict(id="C7", cls="I", check=c7),
     dict(id="C8", cls="B", check=c8),
-    dict(id="D1", cls="I", check=d1),
     dict(id="D2", cls="I", check=d2),
     dict(id="D3", cls="I", check=d3),
     dict(id="D4", cls="I", check=d4),
@@ -1062,6 +1164,10 @@ PROBES = [
     dict(id="E8", cls="I", check=e8),
     dict(id="E9", cls="I", check=e9),
     dict(id="E10", cls="I", check=e10),
+    dict(id="E11", cls="I", check=e11),
+    dict(id="E12", cls="I", check=e12),
+    dict(id="E13", cls="I", check=e13),
+    dict(id="E14", cls="I", check=e14),
     dict(id="B101", cls="B", check=b101),
     dict(id="B102", cls="B", check=b102),
     dict(id="B103", cls="B", check=b103),

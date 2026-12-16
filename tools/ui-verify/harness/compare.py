@@ -126,7 +126,7 @@ def flatten(state):
         for sub, value in (state.get(key) or {}).items():
             if sub in ("measuredAppHeight", "innerHeight", "innerWidth", "nativeClampedHeight",
                        "nativeClampDelta", "clamped", "reportedToNative", "activePanelId",
-                       "bodyClass", "tabSelected", "docScrollHeight", "dpr", "colorScheme"):
+                       "bodyClass", "actionLabels", "docScrollHeight", "dpr", "colorScheme"):
                 flat["%s.%s" % (key, sub)] = value
     flat["note"] = state.get("note")
     for name, element in (state.get("elements") or {}).items():

@@ -1,6 +1,6 @@
 // The fallback: set the found number input's value and fire the one event the
 // page listens for. Recorded as a fallback, never as a keystroke.
-window.__DZPANEL = window.__DZPANEL || '#panel-settings';
+window.__DZPANEL = window.__DZPANEL || '#panel-main';
 const key = String(window.__DZKEY || '');
 const want = key.toLowerCase().replace(/[^a-z]/g, '');
 const panel = document.querySelector(window.__DZPANEL);

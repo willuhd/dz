@@ -19,9 +19,9 @@ const STYLES = ['display','visibility','opacity','color','background-color','fon
   'padding-bottom','padding-left','margin-top','margin-bottom','border-radius',
   'transform','transition-property','transition-duration','transition-timing-function'];
 
-// The active panel is the one that is actually laid out: in about mode all three
-// are display:none through body.about, so the honest answer there is "none".
-const PANEL_IDS = ['panel-agents', 'panel-remote', 'panel-settings'];
+// The active panel is the one that is actually laid out: in about mode #panel-main
+// is display:none through body.about, so the honest answer there is "none".
+const PANEL_IDS = ['panel-main'];
 const panel = PANEL_IDS.map(id => document.getElementById(id))
   .find(n => n && !n.hidden && getComputedStyle(n).display !== 'none') || null;
 const within = sel => (panel ? panel.querySelector(sel) : null);
@@ -32,14 +32,12 @@ const ABSOLUTE = [
   ['app', '.app'],
   ['head', '.head'],
   ['mark', '#about'],
-  ['tabs', '.tabs'],
+  ['actions', '#actions'],
   ['quit', '#quit'],
   ['permsCard', '#perms .perm'],
   ['permsIcon', '#perms .perm img'],
   ['permsActions', '#perms .perm-actions'],
-  ['panelAgents', '#panel-agents'],
-  ['panelRemote', '#panel-remote'],
-  ['panelSettings', '#panel-settings'],
+  ['panelMain', '#panel-main'],
   ['aboutInline', '#about-inline'],
   ['aboutRow', '#about-inline .about-row'],
   ['aboutIcon', '#about-icon'],
@@ -48,7 +46,6 @@ const ABSOLUTE = [
 ];
 // [name, selector inside the active panel] slots
 const INSIDE = [
-  ['actionsRow', '.actions-row'],
   ['firstRow', '.row'],
   ['empty', '.empty'],
   ['card', '.card'],
@@ -115,7 +112,8 @@ const anims = document.getAnimations().map(a => ({
   easing: a.effect ? a.effect.getTiming().easing : null,
   playState: a.playState
 }));
-const selectedTab = document.querySelector('.tabs [aria-selected="true"]');
+const actionLabels = [...document.querySelectorAll('#actions button')]
+  .map(b => (b.textContent || '').trim());
 return JSON.stringify({
   innerWidth: innerWidth,
   innerHeight: innerHeight,
@@ -126,7 +124,7 @@ return JSON.stringify({
   docScrollHeight: document.documentElement.scrollHeight,
   activePanelId: panel ? panel.id : null,
   bodyClass: document.body.className,
-  tabSelected: selectedTab ? selectedTab.getAttribute('data-tab') : null,
+  actionLabels: actionLabels,
   rowCount: rows().length,
   elements: elements,
   animationsAtCapture: anims,

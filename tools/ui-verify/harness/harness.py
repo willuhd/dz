@@ -14,7 +14,7 @@ into the checkout.
 
 What it does, per state:
   1. points /api/state at that state's fixture and loads a fresh document,
-  2. optionally drives the page (tab, click, freeze) the way a person would,
+  2. optionally drives the page (click, freeze) the way a person would,
   3. resizes the browser viewport to exactly 380 x content height,
   4. reads every named element's rect + computed style, writes the JSON,
   5. screenshots the viewport into <out>/<state>.png.
@@ -754,10 +754,10 @@ def focus_reachability(drv):
             " label: a ? (a.textContent || '').trim().slice(0, 24) : null,"
             " focus: a && a.matches ? a.matches(':focus') : null,"
             " focusVisible: a && a.matches ? a.matches(':focus-visible') : null})"))
-    drv.ev("const e = document.querySelector('.tabs [data-tab]'); if (e) e.focus(); return 1")
+    drv.ev("const e = document.querySelector('#actions button'); if (e) e.focus(); return 1")
     time.sleep(0.1)
     facts["programmaticFocus"] = drv.ev(
-        "const e = document.querySelector('.tabs [data-tab]');"
+        "const e = document.querySelector('#actions button');"
         " return JSON.stringify({focus: e ? e.matches(':focus') : null,"
         " focusVisible: e ? e.matches(':focus-visible') : null,"
         " outline: e ? getComputedStyle(e).outlineStyle : null,"
@@ -848,8 +848,8 @@ def press_capture(drv, selector, resting_styles):
 def drive_inputs(drv, st, fresh, fx, rec, focus_facts=None):
     """The input states: one control at a time, in its own fresh document.
 
-    A press is destructive - it runs the control's own handler, which can switch
-    a tab or stop a lease - so each control gets a document of its own and the
+    A press is destructive - it runs the control's own handler, which can stop
+    a session or stop a lease - so each control gets a document of its own and the
     order of measurement inside it is: at rest, hovered, parked, focused,
     pressed. The side effect of the press is recorded, so a reader can see what
     the click did rather than having to trust that it did nothing.
@@ -912,15 +912,15 @@ def drive_typed(drv, st, fresh, fx, rec):
     spec = st["typed"]
     key = spec["field"]
     value = spec["value"]
-    # the tab, but not the typing the main capture already did: this drive wants
+    # the state, but not the typing the main capture already did: this drive wants
     # the page before and after the keystrokes.
-    fresh("typed", kinds=("tab",))
+    fresh("typed", kinds=())
     before = read_field(drv, key)
     typed = type_field(drv, key, value)
     settle_transitions(drv)
     after = read_field(drv, key)
     fx.posts.clear()
-    drv.ev("const b = [...document.querySelectorAll('#panel-settings button')]"
+    drv.ev("const b = [...document.querySelectorAll('#panel-main button')]"
            ".find(b => b.textContent.trim() === 'Apply'); if (!b) return 0; b.click(); return 1")
     post = wait_for_post(fx, "/api/settings", 6.0)
     wire = None
@@ -958,7 +958,7 @@ def drive_editor(drv, st, fresh, rec):
     button = spec["button"]
     # the state's own actions open the editor, so the drive sees the same page
     # the picture shows.
-    fresh("editor", kinds=("tab", "clickText"))
+    fresh("editor", kinds=("clickText",))
     uids = editable_uids(drv, box)
     fill = spec.get("fill") or []
     phases = []
@@ -1008,7 +1008,7 @@ def drive_confirm(drv, st, fresh, rec):
     """D7, confirm half: which of Delete and Cancel carries the stronger fill."""
     spec = st["confirm"]
     # the state's own actions click the ×, so the row is already asking.
-    fresh("confirm", kinds=("tab", "clickText"))
+    fresh("confirm", kinds=("clickText",))
     rows = drv.ev("return document.querySelectorAll(%s + '.confirming').length"
                   % json.dumps(spec["row"]))
 
@@ -1307,8 +1307,8 @@ def probes_for(state):
                "propertiesChanged": changed},
               bool(matched) and bool(changed), note)
 
-    hover_probe("D8.tab-hover", "D8",
-                "an unselected tab gains the same quiet hover as everything else", "tab",
+    hover_probe("D8.action-hover", "D8",
+                "a head action button gains the same quiet hover as everything else", "actionButton",
                 "the pointer has to be over it and something has to change")
     hover_probe("D8.quit-hover", "D8", "Quit gains the same quiet hover as everything else",
                 "quit", "the pointer has to be over it and something has to change")
@@ -1519,15 +1519,11 @@ def run_wk2x(tool, job, outdir):
 def steps_2x(st):
     """The same driving the Safari path does, as the page's own clicks.
 
-    Everything reachable without a pointer: a tab, the wordmark, a button found
-    by its label, and the freeze. What needs a real pointer or a real keystroke
-    is not here and is said so in the record.
+    Everything reachable without a pointer: the wordmark, a button found by its
+    label, and the freeze. What needs a real pointer or a real keystroke is not
+    here and is said so in the record.
     """
     steps = []
-    if st.get("tab"):
-        sel = '.tabs [data-tab="%s"]' % st["tab"]
-        steps.append({"js": "document.querySelector(%s).click(); return 1" % json.dumps(sel),
-                      "waitMs": 250})
     for act in st.get("actions", []):
         if "click" in act:
             steps.append({"js": "const e = document.querySelector(%s); if (!e) return 0;"
@@ -1598,7 +1594,7 @@ def capture_state_2x(fx, st, order, outdir, clamp, port, tool, scale):
             "docScrollHeight": collect.get("docScrollHeight"),
             "activePanelId": collect.get("activePanelId"),
             "bodyClass": collect.get("bodyClass"),
-            "tabSelected": collect.get("tabSelected"),
+            "actionLabels": collect.get("actionLabels"),
             "rowCount": collect.get("rowCount"),
         },
         "height": {
@@ -1682,7 +1678,7 @@ def scroll_report_2x(collect, ceiling):
     }
 
 
-def type_field(drv, key, value, panel="#panel-settings"):
+def type_field(drv, key, value, panel="#panel-main"):
     """Type a value into a field the way a person would.
 
     Real keystrokes through the WebDriver typing action into the node the page
@@ -1720,21 +1716,15 @@ def type_field(drv, key, value, panel="#panel-settings"):
             "foundBy": found.get("foundBy")}
 
 
-def apply_driving(drv, st, rec, kinds=("tab", "click", "clickText", "freeze", "wait",
+def apply_driving(drv, st, rec, kinds=("click", "clickText", "freeze", "wait",
                                        "typeField")):
     """The clicks and waits a state needs, applied to a fresh document.
 
-    A drive that reloads the page has to put it back in the same state, and the
-    tab is part of the document, not of the fixture: without this the editor
-    drive would look for #panel-remote in a page showing the Agents tab.
+    A drive that reloads the page has to put it back in the state the fixture
+    asks for; there is no tab to click in the new panel - the fixture itself is
+    the whole state, and the state's own actions are the clicks a person makes.
     """
     actions = []
-    if st.get("tab") and "tab" in kinds:
-        sel = '.tabs [data-tab="%s"]' % st["tab"]
-        drv.ev("document.querySelector(%s).click(); return 1" % json.dumps(sel))
-        actions.append("click " + sel)
-        frames(drv, 2)
-        time.sleep(0.1)
     for act in st.get("actions", []):
         if "click" in act and "click" in kinds:
             drv.ev("document.querySelector(%s).click(); return 1" % json.dumps(act["click"]))
@@ -1876,7 +1866,7 @@ def capture_state(drv, fx, st, order, outdir, state_dir, args, chrome, clamp, fo
     if st.get("windowClamped"):
         measure_scroll(drv, collect["innerHeight"], extra)
     if st.get("inputs") or st.get("typed") or st.get("editor") or st.get("confirm"):
-        def fresh(tag, kinds=("tab", "click", "clickText", "wait")):
+        def fresh(tag, kinds=("click", "clickText", "wait")):
             """A fresh document, driven to the state the fixture asks for.
 
             Every drive gets its own document: a press runs the control's own
@@ -1913,7 +1903,7 @@ def capture_state(drv, fx, st, order, outdir, state_dir, args, chrome, clamp, fo
             "docScrollHeight": collect["docScrollHeight"],
             "activePanelId": collect["activePanelId"],
             "bodyClass": collect["bodyClass"],
-            "tabSelected": collect["tabSelected"],
+            "actionLabels": collect["actionLabels"],
             "rowCount": collect["rowCount"],
         },
         "height": {

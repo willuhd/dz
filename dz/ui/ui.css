@@ -36,9 +36,9 @@
         margin:0 auto 0 0;border-radius:var(--tile-radius);background:transparent;color:CanvasText}
   .mark.back{color:var(--muted)}
   .mark .chev{width:9px;height:9px;border-left:1.6px solid currentColor;border-bottom:1.6px solid currentColor;transform:rotate(45deg);margin:2px 0 0 3px}
-  .tabs,#quit{transition:opacity .16s ease-out}
-  body.about .panel,body.about .tabs,body.about #quit{display:none}
-  .mark:hover,.tabs button:hover,.quit:hover,.display:hover{background:var(--field)}
+  .actions,#quit{transition:opacity .16s ease-out}
+  body.about .panel,body.about .actions,body.about #quit{display:none}
+  .mark:hover,.quit:hover,.display:hover{background:var(--field)}
   /* The row centres on the head: its own axis, and the one box whose height a
      panel coming or going cannot move. */
   /* The about row is centred across the head, so the wordmark's auto right
@@ -56,9 +56,8 @@
   .linkish{height:auto;padding:0;background:transparent;font-size:11.5px;font-weight:400;color:var(--muted);border-bottom:.5px solid transparent;border-radius:0}
   .linkish:hover{color:CanvasText;border-bottom-color:var(--hairline)}
   .about-name{transform-origin:0 0}
-  .tabs{display:flex;gap:1px;padding:2px;border-radius:var(--tile-radius);background:var(--fill)}
-  .tabs button{height:var(--control-height);padding:0 10px;font-size:var(--font-small);border-radius:5px;background:transparent;color:var(--muted)}
-  .tabs button[aria-selected="true"]{background:Canvas;color:CanvasText}
+  .actions{display:flex;align-items:center;gap:var(--gap)}
+  .actions button:not(.primary):hover{background:var(--fill-strong)}
   .quit{height:var(--control-height);padding:0 var(--gutter);font-size:var(--font-small);border-radius:var(--control-radius);background:transparent;color:var(--danger)}
 
   button{-webkit-appearance:none;appearance:none;border:0;height:27px;padding:0 11px;border-radius:var(--control-radius);font:500 13px/1 -apple-system,BlinkMacSystemFont,"SF Pro Text",sans-serif;color:CanvasText;cursor:default;white-space:nowrap;background:var(--fill)}
@@ -86,7 +85,7 @@
           (a card, an editor), whose padding is the inside of that box, not a foot
      Rule 3 is the one that was missing: a list row ends with 6 points of padding,
      a form row 3, a centred paragraph 8, an actions grid a 6 point margin. Three
-     tabs, three different feet, and the difference showed up as a hairline that
+     views, three different feet, and the difference showed up as a hairline that
      moved every time a panel's last element changed shape. */
   .panel{margin-top:var(--pad);padding-bottom:var(--pad);overflow:visible}
   /* The panel owns its foot; a box with padding of its own keeps it. */
@@ -94,11 +93,8 @@
   .panel > :last-child:not(.editor):not(.card){padding-bottom:0}
   .hint{font-size:11px;color:var(--muted);line-height:1.35;margin:2px 0 0}
   .hint.error{color:var(--danger)}
-  .empty{font-size:var(--font-small);color:var(--muted);padding:4px 0 2px}
-  .empty.center{text-align:center;padding:10px 0 var(--pad)}
-  .empty .copyable:hover,.mcp-line .value:hover{color:CanvasText}
+  .mcp-line .value:hover{color:CanvasText}
 
-  .actions-row{display:grid;grid-template-columns:1fr 1fr 1fr;gap:var(--gap);margin-bottom:var(--gap)}
 
   .row{display:flex;align-items:center;gap:var(--gutter);padding:var(--gap) 0;min-width:0}
   .row+.row,.display+.display{border-top:.5px solid var(--hairline)}
