@@ -305,10 +305,15 @@ final class Pacer {
     }
 
     /// Drops the rest of the frame on the wire. Called when the session goes
-    /// away, so a departed client is not sent a keyframe it cannot receive.
+    /// away or a new stream replaces the old one, so a departed client is not
+    /// sent a keyframe it cannot receive and an old resolution's frame does not
+    /// delay the new stream's first keyframe.
     func cancel() {
         lock.lock()
         cancelled = true
+        // The wire is about to be idle; without this a new stream's first
+        // frame would wait behind the abandoned frame's deadline.
+        freeNanos = DispatchTime.now().uptimeNanoseconds
         lock.unlock()
     }
 

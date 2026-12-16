@@ -27,9 +27,10 @@ final class TerminalSession {
     private var stdinPipe: Pipe?
     private var stdoutPipe: Pipe?
     private var output = Data()
+    /// Bytes ever written, so a cursor stays meaningful after the ring trims
+    /// the oldest output instead of collapsing to the current size.
+    private var totalWritten = 0
     private let lock = NSLock()
-    /// Session ids in the order they were opened.
-    private var order: [String] = []
     private static let maxScrollback = 512 * 1024
     private var reader: DispatchSourceRead?
 
@@ -98,36 +99,46 @@ final class TerminalSession {
     private func append(_ data: Data) {
         lock.lock()
         output.append(data)
+        totalWritten += data.count
         if output.count > Self.maxScrollback {
             output.removeFirst(output.count - Self.maxScrollback)
         }
         lock.unlock()
+    }
+
+    /// The master descriptor under the same lock that guards closing it, so a
+    /// reader and close cannot see two different answers and close it twice.
+    private func currentMaster() -> Int32 {
+        lock.lock(); defer { lock.unlock() }
+        return master
+    }
+
+    private func closeMaster() {
+        lock.lock()
+        let fd = master
+        master = -1
+        lock.unlock()
+        if fd >= 0 { Darwin.close(fd) }
     }
 
     private func startReading() {
         let source = DispatchSource.makeReadSource(fileDescriptor: master, queue: DispatchQueue(label: "dz.term"))
         source.setEventHandler { [weak self] in self?.drain() }
-        source.setCancelHandler { [weak self] in
-            guard let self else { return }
-            if self.master >= 0 { Darwin.close(self.master); self.master = -1 }
-        }
+        source.setCancelHandler { [weak self] in self?.closeMaster() }
         source.resume()
         reader = source
     }
 
     private func drain() {
+        let fd = currentMaster()
+        guard fd >= 0 else { return }
         var chunk = [UInt8](repeating: 0, count: 16 * 1024)
-        let n = Darwin.read(master, &chunk, chunk.count)
+        let n = Darwin.read(fd, &chunk, chunk.count)
         guard n > 0 else {
             if n == 0 || (errno != EINTR && errno != EAGAIN) { reader?.cancel() }
             return
         }
-        lock.lock()
-        output.append(contentsOf: chunk[0..<n])
-        if output.count > Self.maxScrollback {
-            output.removeFirst(output.count - Self.maxScrollback)
-        }
-        lock.unlock()
+        append(Data(chunk[0..<n]))
     }
 
     func write(_ text: String) {
@@ -136,11 +147,12 @@ final class TerminalSession {
             try? stdinPipe.fileHandleForWriting.write(contentsOf: data)
             return
         }
-        guard master >= 0 else { return }
+        let fd = currentMaster()
+        guard fd >= 0 else { return }
         var sent = 0
         let bytes = [UInt8](data)
         while sent < bytes.count {
-            let n = bytes.withUnsafeBufferPointer { Darwin.write(master, $0.baseAddress! + sent, bytes.count - sent) }
+            let n = bytes.withUnsafeBufferPointer { Darwin.write(fd, $0.baseAddress! + sent, bytes.count - sent) }
             if n > 0 { sent += n; continue }
             if n < 0 && errno == EINTR { continue }
             break
@@ -148,23 +160,29 @@ final class TerminalSession {
     }
 
     func resize(columns: Int, rows: Int) {
-        guard master >= 0 else { return }  // a pipe has no window size
+        let fd = currentMaster()
+        guard fd >= 0 else { return }  // a pipe has no window size
         var window = winsize(ws_row: UInt16(max(2, rows)), ws_col: UInt16(max(20, columns)),
                              ws_xpixel: 0, ws_ypixel: 0)
-        _ = ioctl(master, TIOCSWINSZ, &window)
+        _ = ioctl(fd, TIOCSWINSZ, &window)
     }
 
-    /// Output since a cursor, plus the cursor to pass next time.
+    /// Output since a cursor, plus the cursor to pass next time. Cursors are
+    /// absolute byte counts, so trimming the oldest scrollback only means the
+    /// earliest available byte moves forward; it does not make the cursor walk
+    /// backwards or swallow the next read.
     func readSince(_ cursor: Int) -> (text: String, cursor: Int) {
         lock.lock(); defer { lock.unlock() }
-        let start = max(0, min(cursor, output.count))
-        let slice = output.subdata(in: start..<output.count)
-        return (String(decoding: slice, as: UTF8.self), output.count)
+        let earliest = totalWritten - output.count
+        let wanted = max(0, min(cursor, totalWritten))
+        let from = max(wanted, earliest)
+        let slice = output.subdata(in: (from - earliest)..<output.count)
+        return (String(decoding: slice, as: UTF8.self), totalWritten)
     }
 
     var isRunning: Bool {
         if let process { return process.isRunning }
-        return pid > 0 && master >= 0
+        return pid > 0 && currentMaster() >= 0
     }
 
     func close() {
@@ -190,7 +208,7 @@ final class TerminalSession {
                 usleep(10_000)
             }
         }
-        if master >= 0 { Darwin.close(master); master = -1 }
+        closeMaster()
     }
 }
 
@@ -232,11 +250,14 @@ final class TerminalStore {
     /// The most recently opened session, so a caller can omit the id.
     func anySession() -> TerminalSession? {
         lock.lock(); defer { lock.unlock() }
-        return sessions.values.first
+        return order.last.flatMap { sessions[$0] }
     }
 
     func close(_ id: String) {
-        lock.lock(); let session = sessions.removeValue(forKey: id); lock.unlock()
+        lock.lock()
+        let session = sessions.removeValue(forKey: id)
+        order.removeAll { $0 == id }
+        lock.unlock()
         session?.close()
     }
 
@@ -245,7 +266,11 @@ final class TerminalStore {
     static let maxSessions = 8
 
     func closeAll() {
-        lock.lock(); let all = sessions.values; sessions.removeAll(); lock.unlock()
+        lock.lock()
+        let all = sessions.values
+        sessions.removeAll()
+        order.removeAll()
+        lock.unlock()
         for session in all { session.close() }
     }
 }

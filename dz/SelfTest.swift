@@ -50,6 +50,8 @@ enum SelfTest {
         if !qualityTest() { failures += 1 }
         if !displaySwitchTest() { failures += 1 }
         if !displayOwnershipTest() { failures += 1 }
+        if !filesContainmentTest() { failures += 1 }
+        if !windowModeTest() { failures += 1 }
         // The frame clock is opt-in: it opens a window and runs a real session
         // for five seconds, which is not something a gate should do while it
         // judges. DZ_FRAME_TRACE=1 runs it and prints the trace.
@@ -4303,16 +4305,34 @@ enum SelfTest {
                                             clipboardPort: try Ports.free())
             let sizes = SizeLog()
             // The wiring under test, exactly as SessionController.finishConnect
-            // sets it: a hostState that changes the shape lands on the main
-            // queue and goes through applyStreamSize.
-            session.onVideoSizeChange = { size in
+            // sets it: decoded frames carry the shape of the picture, and the
+            // view asks the controller to fit the window before it draws them.
+            session.view.onStreamSizeChange = { size in
                 sizes.record(size)
-                SessionController.shared.applyStreamSize(size)
+                return SessionController.shared.applyStreamSize(size)
             }
             SessionController.shared.showWindow(for: session.view,
                                                 size: NSSize(width: panelPixels.0, height: panelPixels.1))
             session.start()
             Thread.sleep(forTimeInterval: 0.35)
+            // A decoded frame of the given pixel size, on the main thread, the
+            // way ClientSession hands one to the view. Its content does not
+            // matter here: only the shape and the resize it triggers do.
+            func deliverFrame(_ pixels: (Int, Int)) {
+                let attributes: [String: Any] = [
+                    kCVPixelBufferIOSurfacePropertiesKey as String: [:],
+                    kCVPixelBufferMetalCompatibilityKey as String: true,
+                ]
+                var buffer: CVPixelBuffer?
+                guard CVPixelBufferCreate(kCFAllocatorDefault, pixels.0, pixels.1,
+                                          kCVPixelFormatType_32BGRA,
+                                          attributes as CFDictionary, &buffer) == kCVReturnSuccess,
+                      let buffer else {
+                    fail("could not make a \(pixels.0)x\(pixels.1) frame")
+                    return
+                }
+                session.view.display(buffer)
+            }
 
             let withPanel = HostSessionState(hostName: "switch instrument",
                                              displays: [panelDisplay, monitorDisplay],
@@ -4320,6 +4340,7 @@ enum SelfTest {
                                              configured: true, error: nil)
             _ = listener.send(hostState: withPanel)
             pump(0.4)
+            deliverFrame(panelPixels)
             guard let opened = snapshot() else {
                 say("  FAIL: the client window did not come up")
                 return false
@@ -4332,16 +4353,10 @@ enum SelfTest {
             withMonitor.settings.height = monitorPixels.1
             _ = listener.send(hostState: withMonitor)
             pump(0.5)
+            deliverFrame(monitorPixels)
             let sawMonitor = sizes.all.contains { $0.width == CGFloat(monitorPixels.0) }
             if !sawMonitor {
-                // The run loop above is a hand pump; the application's own run
-                // loop is what services the main queue in a shipped session.
-                // Said rather than counted as a failure: the geometry below is
-                // still measured through the same method the hop calls.
-                note("the main queue was not serviced by this process's run loop: the "
-                     + "hostState->main hop was not observed")
-                SessionController.shared.applyStreamSize(NSSize(width: monitorPixels.0,
-                                                                height: monitorPixels.1))
+                fail("the new frame's shape did not reach the window")
             }
             guard let switched = snapshot() else {
                 say("  FAIL: the client window went away")
@@ -4377,10 +4392,7 @@ enum SelfTest {
             // Back, and again: a switch is not a one-way trip.
             _ = listener.send(hostState: withPanel)
             pump(0.4)
-            if !sawMonitor {
-                SessionController.shared.applyStreamSize(NSSize(width: panelPixels.0,
-                                                                height: panelPixels.1))
-            }
+            deliverFrame(panelPixels)
             guard let back = snapshot() else { return false }
             say("  back,   sharing \(panelPixels.0)x\(panelPixels.1): " + back.text)
             if abs(back.content.height - opened.content.height) > 2
@@ -4390,8 +4402,10 @@ enum SelfTest {
             for _ in 0..<2 {
                 _ = listener.send(hostState: withMonitor)
                 pump(0.25)
+                deliverFrame(monitorPixels)
                 _ = listener.send(hostState: withPanel)
                 pump(0.25)
+                deliverFrame(panelPixels)
             }
             guard let again = snapshot() else { return false }
             if abs(again.content.height - opened.content.height) > 2 {
@@ -4401,7 +4415,7 @@ enum SelfTest {
             session.stop()
             SessionController.shared.stop()
             listener.close()
-            say("  hostState -> window: " + String(sizes.all.count) + " size change(s) seen ("
+            say("  frame shape -> window: " + String(sizes.all.count) + " size change(s) seen ("
                 + sizes.all.map { String(format: "%.0fx%.0f", $0.width, $0.height) }
                     .joined(separator: ", ") + ")")
         } catch {
@@ -4638,6 +4652,141 @@ enum SelfTest {
             ok = false
         }
         say(ok ? "  PASS" : "  FAIL: the display had more than one owner")
+        return ok
+    }
+
+    /// The remote file tool's one boundary: nothing it resolves may leave the
+    /// shared folder. A symlink inside the folder is the case a lexical check
+    /// misses, including when the final component does not exist yet.
+    private static func filesContainmentTest() -> Bool {
+        say("remote files containment")
+        var ok = true
+        func fail(_ message: String) {
+            say("  FAIL: " + message)
+            ok = false
+        }
+        func expectEscaped(_ label: String, _ body: () throws -> Void) {
+            do {
+                try body()
+                fail(label + " was allowed")
+            } catch let error as Files.Failure {
+                if case .escaped = error { return }
+                fail(label + " failed with the wrong error: \(error)")
+            } catch {
+                fail(label + " failed with \(error)")
+            }
+        }
+
+        let previous = MCPServer.shareFolder
+        let base = FileManager.default.temporaryDirectory
+            .appendingPathComponent("dz-files-test-" + UUID().uuidString)
+        let root = base.appendingPathComponent("root")
+        let outside = base.appendingPathComponent("outside")
+        defer {
+            MCPServer.shareFolder = previous
+            try? FileManager.default.removeItem(at: base)
+        }
+        do {
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: outside, withIntermediateDirectories: true)
+            MCPServer.shareFolder = root.path
+
+            try Files.write("inside/new.txt", data: Data("hello".utf8))
+            let read = try Files.read("inside/new.txt")
+            if String(data: read, encoding: .utf8) != "hello" {
+                fail("a plain write/read round trip changed the contents")
+            }
+
+            // A directory symlink to outside, with the target file not yet in
+            // existence: the case resolvingSymlinksInPath left unresolved.
+            try FileManager.default.createSymbolicLink(
+                at: root.appendingPathComponent("escape"), withDestinationURL: outside)
+            expectEscaped("resolve through a directory symlink") {
+                _ = try Files.resolve("escape/new.txt")
+            }
+            expectEscaped("write through a directory symlink") {
+                try Files.write("escape/new.txt", data: Data("bad".utf8))
+            }
+            expectEscaped("mkdir through a directory symlink") {
+                try Files.makeDirectory("escape/sub")
+            }
+            if FileManager.default.fileExists(atPath: outside.appendingPathComponent("new.txt").path) {
+                fail("write created a file outside the shared folder")
+            }
+
+            // A dangling link, which fileExists does not see as existing.
+            try FileManager.default.createSymbolicLink(
+                atPath: root.appendingPathComponent("dangling").path,
+                withDestinationPath: outside.appendingPathComponent("missing").path)
+            expectEscaped("write through a dangling symlink") {
+                try Files.write("dangling/x", data: Data("x".utf8))
+            }
+            // Lexical climb, which never reaches the filesystem.
+            expectEscaped("resolve with .. escaping the root") {
+                _ = try Files.resolve("../outside/new.txt")
+            }
+            say("  write/read inside, all four escapes refused")
+        } catch {
+            fail("setup: \(error)")
+        }
+        say(ok ? "  PASS" : "  FAIL: remote files escaped the shared folder")
+        return ok
+    }
+
+    /// The client window's fullscreen is a borderless frame on the display, not
+    /// a separate Space with a titlebar, and leaving it puts the window and the
+    /// system chrome back. The title stays the app's own word.
+    private static func windowModeTest() -> Bool {
+        say("client window modes")
+        var ok = true
+        func fail(_ message: String) {
+            say("  FAIL: " + message)
+            ok = false
+        }
+        let app = NSApplication.shared
+        app.setActivationPolicy(.accessory)
+        let originalOptions = NSApp.presentationOptions
+        let view = StreamView(frame: NSRect(x: 0, y: 0, width: 320, height: 200))
+        SessionController.shared.showWindow(for: view, size: NSSize(width: 320, height: 200))
+        guard let window = SessionController.shared.window else {
+            say("  FAIL: the client window was not created")
+            return false
+        }
+        let savedFrame = window.frame
+        if window.title != "dz" { fail("the window title is \(window.title), not dz") }
+
+        SessionController.shared.toggleFullScreen()
+        if !SessionController.shared.isFullScreen { fail("fullscreen did not engage") }
+        if !window.styleMask.contains(.borderless) || window.styleMask.contains(.titled) {
+            fail("fullscreen kept a titled style: \(window.styleMask)")
+        }
+        if let screen = window.screen ?? NSScreen.main {
+            if abs(window.frame.width - screen.frame.width) > 1
+                || abs(window.frame.height - screen.frame.height) > 1 {
+                fail("fullscreen frame \(window.frame) is not the display's \(screen.frame)")
+            }
+            say("  fullscreen: \(Int(window.frame.width))x\(Int(window.frame.height)) borderless on \(screen.localizedName)")
+        }
+        if !NSApp.presentationOptions.contains(.autoHideMenuBar)
+            || !NSApp.presentationOptions.contains(.autoHideDock) {
+            fail("fullscreen did not hand the display to the picture: \(NSApp.presentationOptions)")
+        }
+
+        SessionController.shared.toggleFullScreen()
+        if SessionController.shared.isFullScreen { fail("leaving fullscreen left it fullscreen") }
+        if !window.styleMask.contains(.titled) { fail("leaving fullscreen did not restore the titled frame") }
+        if abs(window.frame.width - savedFrame.width) > 2
+            || abs(window.frame.height - savedFrame.height) > 2
+            || abs(window.frame.minX - savedFrame.minX) > 2
+            || abs(window.frame.minY - savedFrame.minY) > 2 {
+            fail("leaving fullscreen moved the window: \(window.frame) vs \(savedFrame)")
+        }
+        if NSApp.presentationOptions != originalOptions {
+            fail("leaving fullscreen left the presentation options changed")
+        }
+        if window.title != "dz" { fail("the title changed during the window's life: \(window.title)") }
+        SessionController.shared.stop()
+        say(ok ? "  PASS" : "  FAIL: the client window mode did not restore")
         return ok
     }
 

@@ -1157,7 +1157,9 @@ final class DzEngine {
         let op = (pString(params, "op") ?? "read").lowercased()
 
         func session() -> TerminalSession? {
-            if let id = pString(params, "session"), let found = TerminalStore.shared.session(id) { return found }
+            if let id = pString(params, "session"), !id.isEmpty {
+                return TerminalStore.shared.session(id)
+            }
             return TerminalStore.shared.anySession()
         }
 

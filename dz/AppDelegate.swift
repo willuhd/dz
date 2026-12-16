@@ -81,10 +81,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     /// Left click opens the lease popover; right click opens session control.
+    /// As a client it also brings the session window forward when that window
+    /// is on the Space the user is looking at - the menubar icon is the only
+    /// piece of dz they can see when the window is behind something else.
     @objc func statusClicked() {
         if NSApp.currentEvent?.type == .rightMouseUp {
             showSessionMenu()
         } else {
+            SessionController.shared.focusClientWindowIfOnCurrentSpace()
             togglePopover()
         }
     }

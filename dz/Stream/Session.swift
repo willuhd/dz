@@ -127,9 +127,6 @@ final class HostSession {
     private(set) var measuredMbps: Double = 0
     var onInput: ((InputEvent) -> Void)?
     var onStateChange: (() -> Void)?
-    /// Called on the main queue when the stream's shape changes, which is what
-    /// a display switch looks like from here.
-    var onVideoSizeChange: ((NSSize) -> Void)?
 
     private var lastEncodeMicros: UInt64 = 0
     /// Shapes a frame's bytes into the link. One for the life of the session
@@ -911,6 +908,10 @@ final class HostSession {
         configured = true
         stateLock.unlock()
 
+        // A frame of the old shape already being spread on the wire must not
+        // delay the new keyframe or arrive after it. The next send clears the
+        // cancellation, so the pacer itself stays in place for the new stream.
+        pacer?.cancel()
         source?.stop()
         source = nil
         encoder = nil
@@ -1354,6 +1355,13 @@ final class ClientSession {
     /// The frame waiting for the main thread, and whether a dispatch is out.
     private var pendingDisplay: PendingDisplay?
     private var displayDispatchPending = false
+    /// The picture size the host last reported. Frames of another size are
+    /// still in flight from before a switch for a moment; dropping them avoids
+    /// resizing the window back to the old shape. If a mismatch persists past
+    /// the switch window, the frames themselves are the new truth (a host that
+    /// changed shape without reporting it) and are adopted.
+    private var expectedVideoSize: (width: Int, height: Int)?
+    private var expectedSizeSetAt = Date.distantPast
     /// The per-frame clock: the newest 256 frames, by `seq`. A ring rather than
     /// a growing array, because a session runs for hours and this is an
     /// instrument, not a log. Written from the decode queue and from the
@@ -1370,15 +1378,13 @@ final class ClientSession {
     /// Frames decoded in the last second: what arrived, not what was drawn.
     private(set) var receivedFps: Double = 0
     private var framesAtLastSecond = 0
-    /// Frames the display actually showed in the last second. The title names
-    /// this number as presented, because it is the one the eye sees.
+    /// Frames the display actually showed in the last second: the one the eye
+    /// sees, as distinct from the decoded rate beside it.
     private(set) var presentedFps: Double = 0
     /// How many of the last second's decoded frames were coalesced away.
     private(set) var coalescedFps: Double = 0
     private var presentedAtLastSecond = 0
     private var coalescedAtLastSecond = 0
-    /// True between deciding the video path is silent and a frame arriving.
-    private(set) var videoStalled = false
     /// Frames discarded because the picture they reference never arrived.
     private(set) var gatedFrames = 0
     /// Last gap count seen from the assembler, so a new gap arms the gate.
@@ -1421,9 +1427,6 @@ final class ClientSession {
     private(set) var hostStats: SessionStats?
     private(set) var hostState: HostSessionState?
     var onStateChange: (() -> Void)?
-    /// Called on the main queue when the stream's shape changes, which is what
-    /// a display switch looks like from here.
-    var onVideoSizeChange: ((NSSize) -> Void)?
 
     var currentSettings: StreamSettings {
         stateLock.lock(); defer { stateLock.unlock() }
@@ -1695,16 +1698,21 @@ final class ClientSession {
             || effectiveSettings?.height != state.settings.height
         hostState = state
         effectiveSettings = state.settings
-        stateLock.unlock()
+        if changedSize || expectedVideoSize == nil
+            || expectedVideoSize!.width != state.settings.width
+            || expectedVideoSize!.height != state.settings.height {
+            expectedVideoSize = (state.settings.width, state.settings.height)
+            expectedSizeSetAt = Date()
+            // A frame already waiting for the main thread belongs to the old
+            // stream and must not paint over the switch.
+            pendingDisplay = nil
+        }
         if changedSize {
             // The receive loop owns the assembler and never returns, so a block
             // queued behind it would never run. It asks for the rebuild instead.
-            stateLock.lock()
             pendingAssemblerAge = Self.age(for: state.settings)
-            stateLock.unlock()
-            let size = NSSize(width: state.settings.width, height: state.settings.height)
-            DispatchQueue.main.async { [weak self] in self?.onVideoSizeChange?(size) }
         }
+        stateLock.unlock()
         if let error = state.error {
             DispatchQueue.main.async { [weak view] in view?.setStatus(error) }
         }
@@ -1856,8 +1864,8 @@ final class ClientSession {
     /// Called once a second so the readouts report rates rather than totals.
     ///
     /// Two of them, and they are different numbers: what the decoder produced
-    /// and what the display showed. The title used to print the first as if it
-    /// were the second.
+    /// and what the display showed. The readout used to report the first as if
+    /// it were the second.
     func noteSecond() {
         stateLock.lock()
         let decoded = framesDecoded
@@ -1964,7 +1972,6 @@ final class ClientSession {
         guard silent, due, producing else { return }
         // A blank slate, not another patch on a broken sequence: forget the
         // frames that never arrived and take the next one as the start.
-        stateLock.lock(); videoStalled = true; stateLock.unlock()
         DispatchQueue.main.async { [weak self] in
             self?.view.setStatus("Reconnecting video…")
         }
@@ -2045,7 +2052,25 @@ final class ClientSession {
                 // it. Queueing a block per frame let a slow renderer build an
                 // unbounded backlog of 8 MB buffers and keep the view alive
                 // after the session stopped.
+                let frameWidth = CVPixelBufferGetWidth(bgra)
+                let frameHeight = CVPixelBufferGetHeight(bgra)
                 stateLock.lock()
+                if let expected = expectedVideoSize,
+                   expected.width != frameWidth || expected.height != frameHeight {
+                    // Frames from the stream before a switch can still be on
+                    // the wire. They are dropped while the switch settles; if
+                    // the host really changed shape without saying so, the
+                    // frames become the new truth after the settle window.
+                    if Date().timeIntervalSince(expectedSizeSetAt) < 1.5 {
+                        stateLock.unlock()
+                        return
+                    }
+                    expectedVideoSize = (frameWidth, frameHeight)
+                    expectedSizeSetAt = Date()
+                } else if expectedVideoSize == nil {
+                    expectedVideoSize = (frameWidth, frameHeight)
+                    expectedSizeSetAt = Date()
+                }
                 traceSeq &+= 1
                 var trace = FrameTrace()
                 trace.seq = traceSeq
@@ -2072,7 +2097,6 @@ final class ClientSession {
                 // A frame that can actually be decoded arrived.
                 recoveryBackoff = 0.4
                 nextRecoveryAt = .distantPast
-                videoStalled = false
                 stateLock.unlock()
                 if needsDispatch {
                     DispatchQueue.main.async { [weak self] in
@@ -2085,13 +2109,18 @@ final class ClientSession {
                         self.pendingDisplay = nil
                         self.displayDispatchPending = false
                         var trace = FrameTrace()
+                        var staleShape = false
                         if let next {
                             self.updateTrace(next.seq) { $0.mainRan = mainRan }
                             let index = Int(next.seq % UInt64(self.traceRing.count))
                             if self.traceRing[index].seq == next.seq { trace = self.traceRing[index] }
+                            if let expected = self.expectedVideoSize {
+                                staleShape = CVPixelBufferGetWidth(next.buffer) != expected.width
+                                    || CVPixelBufferGetHeight(next.buffer) != expected.height
+                            }
                         }
                         self.stateLock.unlock()
-                        if let next { self.view.display(next.buffer, trace: trace) }
+                        if let next, !staleShape { self.view.display(next.buffer, trace: trace) }
                     }
                 }
             } else {

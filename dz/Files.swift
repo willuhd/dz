@@ -68,8 +68,38 @@ enum Files {
         guard let root else { throw Failure.noRoot }
         let trimmed = relative.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         guard !trimmed.isEmpty else { return root }
-        let candidate = root.appendingPathComponent(trimmed)
-        let real = candidate.resolvingSymlinksInPath().standardizedFileURL
+        // Lexical containment first: `..` may not climb out even before the
+        // filesystem is consulted.
+        let lexical = root.appendingPathComponent(trimmed).standardizedFileURL
+        guard lexical.path == root.path || lexical.path.hasPrefix(root.path + "/") else {
+            throw Failure.escaped(relative)
+        }
+        // Resolve the deepest part of the path that exists. Foundation's
+        // resolvingSymlinksInPath leaves a symlinked ancestor unresolved when
+        // the final component does not exist yet, which let a write or mkdir
+        // through such a link escape the shared folder. The existing prefix is
+        // resolved completely, so a link pointing outside is caught before
+        // anything is created under it.
+        var existing = lexical
+        var missing: [String] = []
+        while existing.path != root.path && !FileManager.default.fileExists(atPath: existing.path) {
+            missing.insert(existing.lastPathComponent, at: 0)
+            existing.deleteLastPathComponent()
+        }
+        // A dangling symlink makes fileExists false but still exists as a
+        // directory entry: refuse it rather than creating through it.
+        var probe = existing
+        for part in missing {
+            probe.appendPathComponent(part)
+            var info = Darwin.stat()
+            if lstat(probe.path, &info) == 0 { throw Failure.escaped(relative) }
+        }
+        var real = existing.resolvingSymlinksInPath().standardizedFileURL
+        guard real.path == root.path || real.path.hasPrefix(root.path + "/") else {
+            throw Failure.escaped(relative)
+        }
+        for part in missing { real.appendPathComponent(part) }
+        real = real.standardizedFileURL
         guard real.path == root.path || real.path.hasPrefix(root.path + "/") else {
             throw Failure.escaped(relative)
         }

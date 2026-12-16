@@ -10,6 +10,36 @@
 
 import Cocoa
 
+/// The client's session window.
+///
+/// Fullscreen is this window's own borderless frame on the display, not a
+/// separate Space with a titlebar. The green button and the controller's
+/// shortcut both go through `toggleFullScreen(_:)`, so intercepting it here is
+/// what keeps one fullscreen behaviour however it was asked for; a real native
+/// fullscreen that somehow started is still allowed to leave through `super`.
+final class SessionWindow: NSWindow {
+    var onToggleFullScreen: (() -> Void)?
+    /// True while the window is the borderless full-display frame, which is
+    /// allowed to cover the menu bar's strip of the screen.
+    var coversDisplay = false
+
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { true }
+
+    override func toggleFullScreen(_ sender: Any?) {
+        if styleMask.contains(.fullScreen) {
+            super.toggleFullScreen(sender)
+            return
+        }
+        if let onToggleFullScreen { onToggleFullScreen() }
+        else { super.toggleFullScreen(sender) }
+    }
+
+    override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
+        coversDisplay ? frameRect : super.constrainFrameRect(frameRect, to: screen)
+    }
+}
+
 final class SessionController: NSObject {
     static let shared = SessionController()
 
@@ -29,9 +59,16 @@ final class SessionController: NSObject {
     /// Held separately so closing never has to message a window that AppKit
     /// has already taken apart.
     private(set) var streamView: StreamView?
-    private var stallTimer: DispatchSourceTimer?
-    private var lastFrameCount = -1
-    private var stalledTicks = 0
+    private var statsTimer: DispatchSourceTimer?
+    /// Borderless fullscreen, with what it replaced kept so leaving restores
+    /// the window exactly where and how it was.
+    private var customFullScreen = false
+    private var savedWindowFrame: NSRect?
+    private var savedWindowStyleMask: NSWindow.StyleMask?
+    private var savedPresentationOptions: NSApplication.PresentationOptions?
+    /// The last shape the stream reported or a frame carried, so leaving
+    /// fullscreen can re-fit the restored window to the current picture.
+    private var currentStreamSize = NSSize(width: 16, height: 16)
     private(set) var activeHostID: String?
     private(set) var activeProfileName: String?
     private(set) var hostState: HostSessionState?
@@ -120,7 +157,6 @@ final class SessionController: NSObject {
                 out["skipped"] = stats.framesSkipped
                 out["targetFps"] = stats.targetFps
                 out["effectiveFec"] = stats.fecOverhead ?? 0
-                out["sent"] = stats.packetsSent
                 out["received"] = client?.packetsReceived ?? 0
             }
         case .none:
@@ -226,16 +262,16 @@ final class SessionController: NSObject {
                     self?.onChange?()
                 }
             }
-            session.onVideoSizeChange = { [weak self] size in
-                // A display switch changes the shape of the stream, so the
-                // window follows it. `contentAspectRatio` alone does not: it
-                // constrains the next resize and performs none, which is why
-                // the shape only changed once the user dragged an edge.
-                self?.applyStreamSize(size)
+            // A display switch or a resolution change changes the shape of
+            // the picture. The view sees the decoded frames themselves, so the
+            // window follows the resolution that actually arrived rather than
+            // only the size last announced on the control channel.
+            session.view.onStreamSizeChange = { [weak self] size in
+                self?.applyStreamSize(size) ?? false
             }
             client = session
             role = .client
-            startStallWatch()
+            startStatsWatch()
             showWindow(for: session.view, size: NSSize(width: settings.width, height: settings.height))
             session.start()
             onChange?()
@@ -281,18 +317,89 @@ final class SessionController: NSObject {
         onChange?()
     }
 
-    /// Real fullscreen, which is a window state rather than a zoomed window.
-    var isFullScreen: Bool { window?.styleMask.contains(.fullScreen) ?? false }
+    /// Fullscreen, whether it is the borderless frame this controller owns or a
+    /// native fullscreen Space left over from an older build.
+    var isFullScreen: Bool {
+        customFullScreen || (window?.styleMask.contains(.fullScreen) ?? false)
+    }
 
     func toggleFullScreen() {
-        window?.toggleFullScreen(nil)
+        guard let window else { return }
+        if customFullScreen {
+            leaveCustomFullScreen()
+            return
+        }
+        if window.styleMask.contains(.fullScreen) {
+            window.toggleFullScreen(nil)
+            return
+        }
+        enterCustomFullScreen(window)
+    }
+
+    /// Brings the client window forward when the menubar icon is clicked and
+    /// the window is on the Space the user is looking at. A window on another
+    /// Space is left there: clicking the icon must not change desktops.
+    func focusClientWindowIfOnCurrentSpace() {
+        guard role == .client, let window,
+              window.isVisible, !window.isMiniaturized, window.isOnActiveSpace else { return }
+        NSApp.activate(ignoringOtherApps: true)
+        window.makeKeyAndOrderFront(nil)
+        window.orderFrontRegardless()
+        if let view = streamView { window.makeFirstResponder(view) }
+    }
+
+    private func enterCustomFullScreen(_ window: NSWindow) {
+        guard let screen = window.screen ?? NSScreen.main ?? NSScreen.screens.first else { return }
+        savedWindowFrame = window.frame
+        savedWindowStyleMask = window.styleMask
+        savedPresentationOptions = NSApp.presentationOptions
+        customFullScreen = true
+        window.styleMask = [.borderless]
+        window.hasShadow = false
+        window.isMovable = false
+        (window as? SessionWindow)?.coversDisplay = true
+        window.setFrame(screen.frame, display: true)
+        NSApp.activate(ignoringOtherApps: true)
+        window.makeKeyAndOrderFront(nil)
+        if let view = streamView { window.makeFirstResponder(view) }
+        // The menu bar and Dock still belong to the user: they slide away so the
+        // picture gets the whole display, and come back when the pointer reaches
+        // the edge. There is no titlebar to reveal instead.
+        NSApp.presentationOptions = [.autoHideMenuBar, .autoHideDock]
+    }
+
+    private func leaveCustomFullScreen() {
+        guard customFullScreen, let window else { return }
+        restoreCustomFullScreen(window, restoreFrame: true, refocus: true)
+    }
+
+    private func restoreCustomFullScreen(_ window: NSWindow, restoreFrame: Bool, refocus: Bool) {
+        guard customFullScreen else { return }
+        customFullScreen = false
+        (window as? SessionWindow)?.coversDisplay = false
+        if let mask = savedWindowStyleMask { window.styleMask = mask }
+        window.hasShadow = true
+        window.isMovable = true
+        if let options = savedPresentationOptions { NSApp.presentationOptions = options }
+        if restoreFrame, let frame = savedWindowFrame {
+            window.setFrame(frame, display: true)
+        }
+        savedWindowFrame = nil
+        savedWindowStyleMask = nil
+        savedPresentationOptions = nil
+        if refocus {
+            _ = applyStreamSize(currentStreamSize)
+            NSApp.activate(ignoringOtherApps: true)
+            window.makeKeyAndOrderFront(nil)
+            if let view = streamView { window.makeFirstResponder(view) }
+        }
     }
 
     /// Releases whatever the pointer is doing and leaves fullscreen, for the
     /// case where the session has captured the pointer and the user needs out.
     func escapeSessionWindow() {
         guard let client else { return }
-        if isFullScreen { window?.toggleFullScreen(nil) }
+        if isFullScreen { toggleFullScreen() }
         client.releasePointer()
     }
 
@@ -319,22 +426,28 @@ final class SessionController: NSObject {
 
     /// Gives the window the shape of the stream that is arriving.
     ///
-    /// Called when the host reports a change of geometry, which is what a
-    /// display switch looks like from this end. The window's width is the
-    /// viewer's choice - it is how large they wanted the picture - so it is
+    /// Called when the host reports a change of geometry and again when a
+    /// decoded frame actually carries a new resolution. The window's width is
+    /// the viewer's choice - it is how large they wanted the picture - so it is
     /// kept and the height is derived from the new shape; only a shape that
     /// does not fit the screen is scaled down, and the window stays where it
     /// was centred. In fullscreen the window is the screen's shape already: the
     /// view letterboxes inside it and the aspect below is the whole job.
-    func applyStreamSize(_ size: NSSize) {
-        guard size.width > 1, size.height > 1 else { return }
-        guard let window else { return }
+    ///
+    /// Returns whether the window was resized, because a resize draws the
+    /// current frame itself. The view's frame-size callback uses that to avoid
+    /// presenting the same frame twice, and to draw once when only the aspect
+    /// changed (fullscreen).
+    @discardableResult
+    func applyStreamSize(_ size: NSSize) -> Bool {
+        guard size.width > 1, size.height > 1 else { return false }
+        currentStreamSize = size
+        guard let window else { return false }
         window.contentAspectRatio = size
-        streamView?.setStreamSize(size)
-        guard !window.styleMask.contains(.fullScreen) else { return }
+        guard !isFullScreen else { return false }
 
         let content = window.contentLayoutRect.size
-        guard content.width > 1, content.height > 1 else { return }
+        guard content.width > 1, content.height > 1 else { return false }
         var target = NSSize(width: content.width,
                             height: (content.width * size.height / size.width).rounded())
         if let room = (window.screen ?? NSScreen.main)?.visibleFrame.size {
@@ -358,15 +471,22 @@ final class SessionController: NSObject {
             frame.origin.y = min(max(frame.origin.y, visible.minY),
                                  max(visible.minY, visible.maxY - frame.height))
         }
+        let old = window.frame
+        guard abs(frame.width - old.width) > 0.5 || abs(frame.height - old.height) > 0.5 else {
+            return false
+        }
         window.setFrame(frame, display: true)
+        return true
     }
 
     func showWindow(for view: StreamView, size streamSize: NSSize) {
         let size = fitted(streamSize)
-        let window = NSWindow(contentRect: NSRect(origin: .zero, size: size),
-                              styleMask: [.titled, .closable, .resizable, .miniaturizable],
-                              backing: .buffered, defer: false)
+        currentStreamSize = streamSize
+        let window = SessionWindow(contentRect: NSRect(origin: .zero, size: size),
+                                   styleMask: [.titled, .closable, .resizable, .miniaturizable],
+                                   backing: .buffered, defer: false)
         window.title = "dz"
+        window.onToggleFullScreen = { [weak self] in self?.toggleFullScreen() }
         // A window created in code is released when closed by default, which
         // is a release on top of the one ARC owns. Releasing it again while the
         // close is being handled is what faulted inside objc_release.
@@ -374,6 +494,8 @@ final class SessionController: NSObject {
         // Resizing keeps the stream's shape; the renderer letterboxes if the
         // window is ever made a different shape, such as in fullscreen.
         window.contentAspectRatio = streamSize
+        // The green button routes through toggleFullScreen(_:) too, which the
+        // window subclass intercepts; fullscreen is dz's own borderless frame.
         window.collectionBehavior.insert(.fullScreenPrimary)
         // AppKit animates a close with a transform animation whose teardown is
         // what crashed: the window was freed while that animation was still
@@ -381,15 +503,15 @@ final class SessionController: NSObject {
         window.animationBehavior = .none
         window.contentView = view
         streamView = view
-        // Control-Option-F toggles a real fullscreen space, Control-Option-Esc
-        // releases the pointer. Both are handled here, so the host never sees
+        // Control-Option-F toggles fullscreen, Control-Option-R releases the
+        // pointer and leaves it. Both are handled here, so the host never sees
         // them and the user always has a way out of a captured session.
         // Escape is deliberately not one of these: Command-Option-Escape is
         // force quit and Escape itself belongs to whatever is running.
         view.onLocalShortcut = { [weak self] code in
             guard let self else { return false }
             switch code {
-            case 3:  // F: toggle a real fullscreen space
+            case 3:  // F: toggle fullscreen
                 self.toggleFullScreen()
                 return true
             case 15:  // R: release the pointer and leave fullscreen
@@ -425,44 +547,28 @@ final class SessionController: NSObject {
 
     // MARK: - Stop
 
-    /// Says so in the window title when frames stop arriving, rather than
-    /// leaving a frozen picture that looks like a frozen Mac.
-    private func startStallWatch() {
-        stallTimer?.cancel()
-        lastFrameCount = -1
-        stalledTicks = 0
-        let timer = DispatchSource.makeTimerSource(queue: DispatchQueue(label: "dz.stall"))
+    /// Turns the client's cumulative counters into the once-a-second rates
+    /// the panel reads. The window title is left as the app's own "dz": the
+    /// profile name and rates it used to draw there were debug output, not a
+    /// title, and rewriting it every second was work nobody needed.
+    private func startStatsWatch() {
+        statsTimer?.cancel()
+        let timer = DispatchSource.makeTimerSource(queue: DispatchQueue(label: "dz.stats"))
         timer.schedule(deadline: .now() + 1, repeating: 1)
         timer.setEventHandler { [weak self] in
             guard let self, let client = self.client else { return }
-            // Whatever the video path decides is what the title says. Counting
-            // frames here as well meant two opinions about whether the picture
-            // was stalled, and this one lagged by three seconds.
             client.noteSecond()
-            let stalled = client.videoStalled
-            let name = self.activeProfileName ?? "Remote"
-            let mbps = client.hostStats?.mbps ?? 0
-            // The title used to print the decoded rate and call it the frame
-            // rate. Both numbers are printed now, named: the display's and the
-            // decoder's, with the coalesced share when there is one.
-            let presented = client.presentedFps
-            let decoded = client.receivedFps
-            let coalesced = client.coalescedFps
-            let fps = String(format: "%.0f presented / %.0f decoded fps", presented, decoded)
-            let loss = coalesced > 0.5 ? String(format: " — %.0f coalesced", coalesced) : ""
-            DispatchQueue.main.async {
-                self.window?.title = stalled
-                    ? name + " — reconnecting…"
-                    : name + " — " + String(format: "%.1f", mbps) + " Mbps — " + fps + loss
-            }
         }
         timer.resume()
-        stallTimer = timer
+        statsTimer = timer
     }
 
     func stop() {
-        stallTimer?.cancel()
-        stallTimer = nil
+        statsTimer?.cancel()
+        statsTimer = nil
+        if customFullScreen, let window {
+            restoreCustomFullScreen(window, restoreFrame: false, refocus: false)
+        }
         host?.stop()
         client?.stop()
         host = nil
@@ -497,6 +603,15 @@ extension SessionController: NSWindowDelegate {
         // inside its own close notification frees it while AppKit is still
         // unwinding the close, which is what was taking the process down.
         windowIsClosing = true
+        // The window is being taken apart by AppKit: restore the system chrome
+        // this fullscreen took away, but do not message the dying window.
+        if customFullScreen {
+            if let options = savedPresentationOptions { NSApp.presentationOptions = options }
+            customFullScreen = false
+            savedPresentationOptions = nil
+            savedWindowFrame = nil
+            savedWindowStyleMask = nil
+        }
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             // Nothing here messages the window. It is already being taken

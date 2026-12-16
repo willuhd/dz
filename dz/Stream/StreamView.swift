@@ -103,6 +103,12 @@ final class StreamView: NSView {
     /// A frame that was handed over and never drawn, because a newer one took
     /// its place.
     var onSuperseded: ((FrameTrace) -> Void)?
+    /// The decoded picture changed its pixel dimensions. The handler is asked
+    /// to fit the window to the new shape and answers whether it resized the
+    /// view; when it did, the resize has already drawn the new frame. This is
+    /// what makes the window follow the picture the host is actually sending,
+    /// not only the size the host last reported in its state message.
+    var onStreamSizeChange: ((NSSize) -> Bool)?
 
     /// The two counters above, for a reader that is not the main thread.
     var presentedCount: Int {
@@ -222,25 +228,6 @@ final class StreamView: NSView {
                                    width: bounds.width, height: 20)
     }
 
-    /// The shape of the stream that is arriving, before its first frame does.
-    ///
-    /// `frameAspect` is otherwise taken from each decoded frame, so between a
-    /// display switch and the first new picture the window already has the new
-    /// shape while the old frame would be letterboxed against the old one - a
-    /// visible jump for the fraction of a second the switch takes. Main thread,
-    /// because it is the aspect the drawing reads.
-    func setStreamSize(_ size: NSSize) {
-        guard size.width > 1, size.height > 1 else { return }
-        guard Thread.isMainThread else {
-            DispatchQueue.main.async { [weak self] in self?.setStreamSize(size) }
-            return
-        }
-        let aspect = Double(size.width) / Double(size.height)
-        guard abs(aspect - frameAspect) > 0.0005 else { return }
-        frameAspect = aspect
-        renderNow()
-    }
-
     /// A CAMetalLayer renders into whatever its drawable size says. Left at
     /// zero, which is the default, every nextDrawable returns nil and the view
     /// stays blank however many frames arrive.
@@ -310,6 +297,7 @@ final class StreamView: NSView {
         pendingTrace = trace
         currentFrame = buffer
         let w = CVPixelBufferGetWidth(buffer), h = CVPixelBufferGetHeight(buffer)
+        var frameSizeChanged = false
         if w > 0, h > 0 { frameAspect = Double(w) / Double(h) }
         // A texture cache keeps the images it made, and those images belong to
         // the pool they came from. After a resolution change the old pool is
@@ -317,6 +305,7 @@ final class StreamView: NSView {
         if w > 0, h > 0, w != lastFrameWidth || h != lastFrameHeight {
             lastFrameWidth = w
             lastFrameHeight = h
+            frameSizeChanged = true
             if let cache = textureCache { CVMetalTextureCacheFlush(cache, 0) }
         }
         framesSeen += 1
@@ -345,7 +334,26 @@ final class StreamView: NSView {
         // with the hop gone. renderNow() takes the hop itself when it is called
         // off the main thread, so this stays safe from anywhere else - it just
         // takes one hop instead of two.
-        renderNow()
+        //
+        // When the picture's shape changes, the window follows the frame that
+        // has just been installed above. The handler resizes the window, and
+        // that resize already draws this frame; drawing it again here would
+        // present the same picture twice. A stable picture goes straight to
+        // renderNow, exactly as before.
+        var renderedByResize = false
+        if frameSizeChanged, let onStreamSizeChange {
+            let size = NSSize(width: w, height: h)
+            if Thread.isMainThread {
+                renderedByResize = onStreamSizeChange(size)
+            } else {
+                DispatchQueue.main.async { [weak self] in
+                    guard let self else { return }
+                    if !onStreamSizeChange(size) { self.renderNow() }
+                }
+                return
+            }
+        }
+        if !renderedByResize { renderNow() }
     }
 
     private func buildPipeline(device: MTLDevice, pixelFormat: MTLPixelFormat) {
