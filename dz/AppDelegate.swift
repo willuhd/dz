@@ -1,6 +1,6 @@
 import Cocoa
 
-final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     var statusItem: NSStatusItem!
     var popover: NSPopover!
     var popVC: PopoverVC!
@@ -27,7 +27,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         statusItem.button?.action = #selector(statusClicked)
         statusItem.button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
 
-        installEditMenu()
+        installMenus()
         popVC = PopoverVC()
         popover = NSPopover()
         popover.contentViewController = popVC
@@ -55,11 +55,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         SessionController.shared.updateShare()
         clog("launched, MCP on 127.0.0.1:\(MCPServer.shared.port)")
     }
-    /// A menubar app has no menu bar, but key equivalents still route through
-    /// the main menu. Without an Edit menu, Command-A, Command-C and Command-V
-    /// have nowhere to go and text fields in the panel cannot be edited.
-    private func installEditMenu() {
+    /// The main menu exists so key equivalents work, and so the client window
+    /// can be a regular app: a native fullscreen Space reveals the menu bar of
+    /// the active app at the top edge, and an accessory app has none to reveal.
+    private func installMenus() {
         let main = NSMenu()
+
+        let appItem = NSMenuItem()
+        let appMenu = NSMenu()
+        let about = NSMenuItem(title: "About dz", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
+        about.target = NSApp
+        appMenu.addItem(about)
+        appMenu.addItem(.separator())
+        let hide = NSMenuItem(title: "Hide dz", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
+        hide.target = NSApp
+        appMenu.addItem(hide)
+        let hideOthers = NSMenuItem(title: "Hide Others", action: #selector(NSApplication.hideOtherApplications(_:)), keyEquivalent: "h")
+        hideOthers.keyEquivalentModifierMask = [.command, .option]
+        hideOthers.target = NSApp
+        appMenu.addItem(hideOthers)
+        let showAll = NSMenuItem(title: "Show All", action: #selector(NSApplication.unhideAllApplications(_:)), keyEquivalent: "")
+        showAll.target = NSApp
+        appMenu.addItem(showAll)
+        appMenu.addItem(.separator())
+        let quit = NSMenuItem(title: "Quit dz", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        quit.target = NSApp
+        appMenu.addItem(quit)
+        appItem.submenu = appMenu
+        main.addItem(appItem)
+
         let edit = NSMenu(title: "Edit")
         let items: [(String, Selector, String)] = [
             ("Undo", Selector(("undo:")), "z"),
@@ -74,10 +98,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             item.target = nil
             edit.addItem(item)
         }
-        let holder = NSMenuItem()
-        holder.submenu = edit
-        main.addItem(holder)
+        let editItem = NSMenuItem()
+        editItem.submenu = edit
+        main.addItem(editItem)
+
+        let view = NSMenu(title: "View")
+        let full = NSMenuItem(title: "Enter Full Screen", action: #selector(toggleFullScreenFromMenu),
+                              keyEquivalent: "f")
+        full.keyEquivalentModifierMask = [.control, .command]
+        full.target = self
+        view.addItem(full)
+        let viewItem = NSMenuItem()
+        viewItem.submenu = view
+        main.addItem(viewItem)
+
         NSApp.mainMenu = main
+    }
+
+    @objc private func toggleFullScreenFromMenu() {
+        SessionController.shared.toggleFullScreen()
+    }
+
+    func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        guard menuItem.action == #selector(toggleFullScreenFromMenu) else { return true }
+        menuItem.title = SessionController.shared.isFullScreen ? "Exit Full Screen" : "Enter Full Screen"
+        return SessionController.shared.window != nil
     }
 
     /// Left click opens the lease popover; right click opens session control.
@@ -161,6 +206,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        // Leaving through the app menu or the Dock takes the same teardown path
+        // as the panel's Quit: stop the session, release capture/audio, then
+        // close shells and the server.
+        SessionController.shared.stop()
         // Shells outlive the app otherwise, holding a pty and a thread with no
         // one left to read it.
         TerminalStore.shared.closeAll()

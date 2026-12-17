@@ -4733,9 +4733,11 @@ enum SelfTest {
         return ok
     }
 
-    /// The client window's fullscreen is a borderless frame on the display, not
-    /// a separate Space with a titlebar, and leaving it puts the window and the
-    /// system chrome back. The title stays the app's own word.
+    /// The client window is a normal titled resizable window eligible for a
+    /// native fullscreen Space, and the app is a regular app for its lifetime
+    /// so that Space has a menu bar to reveal at the top edge. Closing the
+    /// window returns dz to the menubar-only accessory app. The title stays the
+    /// app's own word.
     private static func windowModeTest() -> Bool {
         say("client window modes")
         var ok = true
@@ -4745,47 +4747,28 @@ enum SelfTest {
         }
         let app = NSApplication.shared
         app.setActivationPolicy(.accessory)
-        let originalOptions = NSApp.presentationOptions
         let view = StreamView(frame: NSRect(x: 0, y: 0, width: 320, height: 200))
         SessionController.shared.showWindow(for: view, size: NSSize(width: 320, height: 200))
         guard let window = SessionController.shared.window else {
             say("  FAIL: the client window was not created")
             return false
         }
-        let savedFrame = window.frame
+        if app.activationPolicy() != .regular {
+            fail("the client window is not a regular app: \(app.activationPolicy().rawValue)")
+        }
         if window.title != "dz" { fail("the window title is \(window.title), not dz") }
-
-        SessionController.shared.toggleFullScreen()
-        if !SessionController.shared.isFullScreen { fail("fullscreen did not engage") }
-        if !window.styleMask.contains(.borderless) || window.styleMask.contains(.titled) {
-            fail("fullscreen kept a titled style: \(window.styleMask)")
+        if !window.styleMask.contains(.titled) || !window.styleMask.contains(.resizable) {
+            fail("the client window is not a normal titled resizable window: \(window.styleMask)")
         }
-        if let screen = window.screen ?? NSScreen.main {
-            if abs(window.frame.width - screen.frame.width) > 1
-                || abs(window.frame.height - screen.frame.height) > 1 {
-                fail("fullscreen frame \(window.frame) is not the display's \(screen.frame)")
-            }
-            say("  fullscreen: \(Int(window.frame.width))x\(Int(window.frame.height)) borderless on \(screen.localizedName)")
+        if !window.collectionBehavior.contains(.fullScreenPrimary) {
+            fail("the client window cannot enter a native fullscreen Space")
         }
-        if !NSApp.presentationOptions.contains(.autoHideMenuBar)
-            || !NSApp.presentationOptions.contains(.autoHideDock) {
-            fail("fullscreen did not hand the display to the picture: \(NSApp.presentationOptions)")
-        }
-
-        SessionController.shared.toggleFullScreen()
-        if SessionController.shared.isFullScreen { fail("leaving fullscreen left it fullscreen") }
-        if !window.styleMask.contains(.titled) { fail("leaving fullscreen did not restore the titled frame") }
-        if abs(window.frame.width - savedFrame.width) > 2
-            || abs(window.frame.height - savedFrame.height) > 2
-            || abs(window.frame.minX - savedFrame.minX) > 2
-            || abs(window.frame.minY - savedFrame.minY) > 2 {
-            fail("leaving fullscreen moved the window: \(window.frame) vs \(savedFrame)")
-        }
-        if NSApp.presentationOptions != originalOptions {
-            fail("leaving fullscreen left the presentation options changed")
-        }
-        if window.title != "dz" { fail("the title changed during the window's life: \(window.title)") }
+        if SessionController.shared.isFullScreen { fail("a new window started fullscreen") }
+        say("  regular app, titled resizable window, fullScreenPrimary")
         SessionController.shared.stop()
+        if app.activationPolicy() != .accessory {
+            fail("closing the client window left dz a regular app: \(app.activationPolicy().rawValue)")
+        }
         say(ok ? "  PASS" : "  FAIL: the client window mode did not restore")
         return ok
     }
