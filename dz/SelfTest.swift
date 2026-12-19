@@ -3444,37 +3444,7 @@ enum SelfTest {
             }
         }
 
-        // 3. Automatic clipboard handoff is opt-in on each end. A default
-        //    instance must not start a pasteboard poller; an explicit opt-in
-        //    may. The negative instance never calls apply, which would write
-        //    the real general pasteboard.
-        do {
-            let environmentOptIn = ProcessInfo.processInfo.environment["DZ_CLIPBOARD_SYNC"] == "1"
-            let byDefault = ClipboardSync()
-            let optedOut = ClipboardSync(automatic: false)
-            let optedIn = ClipboardSync(automatic: true)
-            byDefault.start()
-            optedOut.start()
-            optedIn.start()
-            say("  clipboard automatic: default=" + (byDefault.automatic ? "on" : "off")
-                + " (environment " + (environmentOptIn ? "opts in" : "does not opt in")
-                + "), polling default=" + (byDefault.isPolling ? "YES" : "no")
-                + ", explicit off=" + (optedOut.isPolling ? "POLLING" : "not polling")
-                + ", explicit on=" + (optedIn.isPolling ? "polling" : "NOT POLLING"))
-            let defaultCorrect = byDefault.automatic == environmentOptIn
-                && byDefault.isPolling == environmentOptIn
-            let controlsCorrect = !optedOut.automatic && !optedOut.isPolling
-                && optedIn.automatic && optedIn.isPolling
-            byDefault.stop()
-            optedOut.stop()
-            optedIn.stop()
-            if !defaultCorrect || !controlsCorrect {
-                say("  FAIL: clipboard automatic: opt-in controls do not decide who polls the pasteboard")
-                ok = false
-            }
-        }
-
-        // 3b. The echo guard, which is the identity and not the stream.
+        // 3. The echo guard, which is the identity and not the stream.
         do {
             let sync = ClipboardSync()
             let clip = ClipboardPayload(text: "copy, then echo", imagePNG: nil, stamp: 3)

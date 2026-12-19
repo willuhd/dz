@@ -9,21 +9,13 @@
 //  tenth of a second and the cost is an integer read, so it is not a busy loop
 //  in any meaningful sense. It also only runs while a session is live.
 //
-//  Automatic sync is OFF by default. On a local network Apple's Universal
-//  Clipboard/Handoff already synchronises these Macs; running a second poller
-//  on the same general pasteboard raced it, rewrote its rich/image types with
-//  plain text or PNG, and made dz send native Handoff arrivals back again.
-//  Opt in explicitly with DZ_CLIPBOARD_SYNC=1 on BOTH ends. A disabled side
-//  neither polls nor applies remote clips, so one end cannot overwrite the
-//  other's pasteboard by itself. This is a stopgap until clipboard has an
-//  explicit UI control and one owner alongside Handoff.
-//
-//  Identity is the content, not the counter. Even for explicit opt-in,
-//  Universal Clipboard shares the pasteboard between nearby Macs and rewrites
-//  it whenever the other side copies anything, so the same bytes come back
-//  with a new count; a counter-based echo guard would send them straight out
-//  again. A digest of what was last sent or applied is the existing within-
-//  process guard, not a synchronization protocol.
+//  Identity is the content, not that counter. Universal Control shares the
+//  pasteboard between nearby Macs and rewrites it whenever the other side
+//  copies anything, so the same bytes come back with a new count; a
+//  counter-based echo guard sends them straight out again and the two machines
+//  copy the same thing at each other for ever. A digest of what was last sent
+//  or applied recognises them instead, and writing nothing when the board
+//  already holds the clip keeps this side from being a third writer.
 //
 //  What travels is text or an image. A file copy is a promise on the
 //  pasteboard rather than data, so it cannot cross the wire, and replacing it
@@ -185,19 +177,6 @@ final class ClipboardSync {
     /// Called when the local pasteboard changed for a reason we did not cause.
     var onCopy: ((ClipboardPayload) -> Void)?
 
-    /// Both exporting local copies and applying remote ones require this to be
-    /// true. Default is off so dz does not compete with native paste/Handoff;
-    /// the environment flag is the interim opt-in until there is a visible
-    /// setting. Both Macs must set it for a session to exchange clips.
-    let automatic: Bool
-    static var defaultAutomatic: Bool {
-        ProcessInfo.processInfo.environment["DZ_CLIPBOARD_SYNC"] == "1"
-    }
-
-    init(automatic: Bool = ClipboardSync.defaultAutomatic) {
-        self.automatic = automatic
-    }
-
     private let pasteboard = NSPasteboard.general
     private var timer: DispatchSourceTimer?
     private var lastSeenChange = -1
@@ -213,13 +192,7 @@ final class ClipboardSync {
     ]
     private let queue = DispatchQueue(label: "dz.clipboard")
 
-    var isPolling: Bool { timer != nil }
-
     func start(interval: TimeInterval = 0.1) {
-        guard automatic else {
-            NSLog("dz: automatic clipboard sync is off (set DZ_CLIPBOARD_SYNC=1 on both ends to opt in)")
-            return
-        }
         guard timer == nil else { return }
         lastSeenChange = pasteboard.changeCount
         let timer = DispatchSource.makeTimerSource(queue: queue)
@@ -282,11 +255,8 @@ final class ClipboardSync {
         return png.isEmpty ? nil : png
     }
 
-    /// Writes a remote clip without sending it back out again. A disabled side
-    /// ignores it completely: consent to have one's pasteboard overwritten is
-    /// local, not the sender's.
+    /// Writes a remote clip without sending it back out again.
     func apply(_ payload: ClipboardPayload) {
-        guard automatic else { return }
         queue.async { [weak self] in
             guard let self else { return }
             let item = self.read()
