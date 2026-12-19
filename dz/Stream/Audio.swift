@@ -35,8 +35,11 @@ import AVFoundation
 enum AudioSettings {
     static let sampleRate: Int32 = 48_000
     static let channels: Int32 = 2
-    /// 20 ms at 48 kHz.
-    static let frameSamples = 960
+    /// 5 ms at 48 kHz. Sunshine's default Opus packet duration is 5 ms;
+    /// 20 ms frames made dz's four-frame parity block span 80 ms and held the
+    /// first three frames for the fourth. At 5 ms the same block spans 20 ms,
+    /// matching the reference latency while keeping four data shards.
+    static let frameSamples = 240
     static let bitrate = 96_000
 }
 
@@ -122,14 +125,15 @@ final class AudioPipe {
     /// about -54 dBFS, below anything a speaker, a call or a player produces.
     private static let silencePeak: Int16 = 64
     /// How long sound has to be absent before sending stops, so the tail of a
-    /// phrase is not cut off. Frames are 20 ms.
-    private static let silenceHold = 25
+    /// phrase is not cut off. Frames are 5 ms: 100 frames is the same 500 ms
+    /// hold the old 25 twenty-millisecond frames gave.
+    private static let silenceHold = 100
     private var quietFrames = 0
     private var sending = true
 
     init(bitrate: Int) throws { encoder = try OpusEncoder(bitrate: bitrate) }
 
-    /// Returns one packet for every complete 20 ms frame that is now available.
+    /// Returns one packet for every complete 5 ms frame that is now available.
     ///
     /// ScreenCaptureKit delivers audio continuously whether or not anything is
     /// playing, so silence would otherwise be encoded and carried at fifty
@@ -160,7 +164,7 @@ final class AudioPipe {
             }
         }
         // A stream that has stalled should not replay stale audio later.
-        if pending.count > perFrame * 20 { pending.removeAll() }
+        if pending.count > perFrame * 80 { pending.removeAll() }
         return packets
     }
 }
@@ -222,7 +226,7 @@ final class AudioPlayer {
                 self.queuedFrames -= Int(frames)
             }
         }
-        if queuedFrames > Int(AudioSettings.frameSamples) * 20 {
+        if queuedFrames > Int(AudioSettings.frameSamples) * 80 {
             queuedFrames = 0
             player.stop()
             player.play()
@@ -355,12 +359,10 @@ enum AudioWire {
     ///
     /// The block is the price parity charges: all of a block's parity leaves as
     /// the block closes, so the first frame of a block can be rebuilt no sooner
-    /// than its last. Four 20 ms frames is an 80 ms span. The references run
-    /// 5 ms frames through a 4 + 2 block - a 20 ms span - because they set the
-    /// frame size themselves; 20 ms frames are what this app's Opus settings
-    /// are, and those are not this change's to move. Four data shards is also
-    /// the reference block's data count, so one shard of parity is the same 25%
-    /// step.
+    /// than its last. Four 5 ms frames is a 20 ms span, matching the reference
+    /// client's 5 ms Opus frames and four data shards. The first frames still
+    /// wait for the block close (~15 ms), not the 60 ms a 20 ms frame size
+    /// charged; parity is still a minimum one shard per block when FEC is on.
     static let blockFrames = 4
     /// A datagram no larger than this never depends on IP fragmentation. An Opus
     /// frame at even the profile's 512 kbit/s ceiling (1.3 kB) fits.
