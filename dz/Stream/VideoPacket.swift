@@ -367,7 +367,31 @@ final class FrameAssembler {
         return frame
     }
 
+    /// Upper bound on Reed-Solomon elimination work per receive thread per
+    /// second, counted as missing^3 (the dominant Gauss-Jordan term). The wire
+    /// controls `missing`: 256 fragment declarations with one data shard and
+    /// 255 tiny parity datagrams used to force a full 255^3 inversion on every
+    /// such frame. Normal loss repairs have small missing counts and cost
+    /// almost nothing; one maximum-size repair still fits in the budget.
+    private static let recoveryWorkBudget = 32_000_000
+    private var recoveryWorkWindow: UInt64 = 0
+    private var recoveryWorkUsed = 0
+
+    private func recoveryBudgetAllows(_ missing: Int, now: UInt64) -> Bool {
+        if recoveryWorkWindow == 0 || now &- recoveryWorkWindow >= 1_000_000_000 {
+            recoveryWorkWindow = now
+            recoveryWorkUsed = 0
+        }
+        let m = min(missing, 256)
+        let work = m * m * m
+        guard recoveryWorkUsed + work <= Self.recoveryWorkBudget else { return false }
+        recoveryWorkUsed += work
+        return true
+    }
+
     private func recover(_ index: UInt32, _ entry: Entry, missing: Int) -> Data? {
+        let now = DispatchTime.now().uptimeNanoseconds
+        guard recoveryBudgetAllows(missing, now: now) else { return nil }
         erased += Int(entry.count) - entry.data.count
         var known: [Int: Data] = [:]
         for (position, packet) in entry.data { known[Int(position)] = packet.payload }
