@@ -701,20 +701,33 @@ final class HostSession {
         stateLock.lock()
         let port = clientAudioPort
         stateLock.unlock()
+        // Never hold senderLock while taking stateLock. HostSession.state reads
+        // stateLock then senderLock; this path used to do the reverse, so a
+        // capability message and a state snapshot could deadlock each other.
+        // The sender is installed under senderLock alone; the liveness reset
+        // takes stateLock after senderLock is released.
         senderLock.lock()
-        defer { senderLock.unlock() }
-        if port == audioSenderPort { return }
+        if port == audioSenderPort {
+            senderLock.unlock()
+            return
+        }
         audioSender?.close()
         audioSender = nil
         audioSenderPort = 0
-        guard port != 0 else { return }
-        guard let peer = peerAddress, let created = try? AudioSender(host: peer, port: port) else {
+        let failedPeer = peerAddress
+        guard port != 0 else {
+            senderLock.unlock()
+            return
+        }
+        guard let peer = failedPeer, let created = try? AudioSender(host: peer, port: port) else {
+            senderLock.unlock()
             NSLog("dz: no audio socket to %@:%d; audio stays on the control stream",
-                  peerAddress ?? "?", Int(port))
+                  failedPeer ?? "?", Int(port))
             return
         }
         audioSender = created
         audioSenderPort = port
+        senderLock.unlock()
         // A fresh socket has proved nothing yet. Note the port may not be the same
         // one the client's report will describe; what matters is that the two
         // totals it is judged from both start from this moment.
