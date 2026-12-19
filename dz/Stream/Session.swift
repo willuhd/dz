@@ -813,7 +813,21 @@ final class HostSession {
                 }
             }
 
+            // The connect can block for seconds while the peer disconnects or
+            // a new client with another port replaces it. Never install the
+            // result unless this session and port still want it; a stale
+            // outgoing socket would otherwise send later clipboard copies to
+            // the previous client and look "unchanged" to the next one.
+            stateLock.lock()
+            let stillRunning = running && clientClipboardPort == port && clientClipboardPort != 0
+            stateLock.unlock()
             senderLock.lock()
+            let peerStillSame = peer != nil && peerAddress == peer
+            if !stillRunning || !peerStillSame {
+                senderLock.unlock()
+                opened?.close()
+                return
+            }
             clipboardSender?.close()
             clipboardSender = opened
             clipboardSenderPort = opened == nil ? 0 : port
