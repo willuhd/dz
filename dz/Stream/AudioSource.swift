@@ -21,6 +21,12 @@ final class AudioSource: NSObject, SCStreamOutput, SCStreamDelegate {
     var onError: ((Error) -> Void)?
 
     private var stream: SCStream?
+    /// start() awaits ScreenCaptureKit twice before it can publish its stream.
+    /// stop() used to see nil during that window and return, then start resumed
+    /// and installed a live capture nobody owned. A generation makes a stopped
+    /// start retire the stream it created instead.
+    private let stateLock = NSLock()
+    private var generation: UInt64 = 0
     private let queue = DispatchQueue(label: "dz.audio.capture", qos: .userInteractive)
     private let displayID: CGDirectDisplayID
 
@@ -30,6 +36,7 @@ final class AudioSource: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     func start() async throws {
+        stateLock.lock(); generation &+= 1; let mine = generation; stateLock.unlock()
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
         guard let display = content.displays.first(where: { $0.displayID == displayID }) ?? content.displays.first else {
             throw CaptureError.noDisplay
@@ -46,12 +53,24 @@ final class AudioSource: NSObject, SCStreamOutput, SCStreamDelegate {
                               configuration: config, delegate: self)
         try stream.addStreamOutput(self, type: .audio, sampleHandlerQueue: queue)
         try await stream.startCapture()
-        self.stream = stream
+        stateLock.lock()
+        let stillWanted = generation == mine
+        if stillWanted { self.stream = stream }
+        stateLock.unlock()
+        guard stillWanted else {
+            // stop() happened while startCapture was in flight. Retire the
+            // stream this call created; do not publish it to the session.
+            try? await stream.stopCapture()
+            return
+        }
     }
 
     func stop() {
+        stateLock.lock()
+        generation &+= 1
         let running = stream
         stream = nil
+        stateLock.unlock()
         guard let running else { return }
         Task { try? await running.stopCapture() }
     }

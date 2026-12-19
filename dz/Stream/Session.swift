@@ -491,9 +491,12 @@ final class HostSession {
     /// The session stays alive and keeps listening, so the next client simply
     /// configures it again and everything restarts.
     private func suspendPipeline() {
-        audioSource?.stop()
-        audioSource = nil
         encodeQueue.sync {
+            // Both rebuild and teardown run on this queue, so audioSource has
+            // one owner; stopping it from the control thread raced a rebuild
+            // that was assigning the new capture.
+            audioSource?.stop()
+            audioSource = nil
             source?.stop()
             source = nil
             // Nothing to send to, so a frame still being paced stops here
@@ -1362,9 +1365,9 @@ final class HostSession {
         clipboard.stop()
         statsTimer?.cancel()
         statsTimer = nil
-        audioSource?.stop()
-        audioSource = nil
         encodeQueue.sync {
+            audioSource?.stop()
+            audioSource = nil
             source?.stop()
             source = nil
             pacer?.cancel()
