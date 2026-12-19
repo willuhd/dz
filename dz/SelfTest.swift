@@ -5031,7 +5031,7 @@ enum SelfTest {
         let app = NSApplication.shared
         app.setActivationPolicy(.accessory)
         let view = StreamView(frame: NSRect(x: 0, y: 0, width: 320, height: 200))
-        SessionController.shared.showWindow(for: view, size: NSSize(width: 320, height: 200))
+        SessionController.shared.showWindow(for: view, size: NSSize(width: 320, height: 200), show: false)
         guard let window = SessionController.shared.window else {
             say("  FAIL: the client window was not created")
             return false

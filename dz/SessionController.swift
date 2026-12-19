@@ -383,7 +383,11 @@ final class SessionController: NSObject {
         return true
     }
 
-    func showWindow(for view: StreamView, size streamSize: NSSize) {
+    /// `show` is false only for the headless window-mode selftest: the real
+    /// window object is built and torn down without ordering it on screen or
+    /// activating dz, so running the gate never flashes a client window over
+    /// the user's desktop.
+    func showWindow(for view: StreamView, size streamSize: NSSize, show: Bool = true) {
         let size = fitted(streamSize)
         // A regular app while the client window is open: it owns a menu bar and
         // a Dock tile, so a native fullscreen Space reveals the user's menu bar
@@ -430,10 +434,13 @@ final class SessionController: NSObject {
         window.makeFirstResponder(view)
         window.center()
         // A menubar app is not frontmost, so a window created in code opens
-        // behind whatever the user was doing. Take focus explicitly.
-        NSApp.activate(ignoringOtherApps: true)
-        window.makeKeyAndOrderFront(nil)
-        window.orderFrontRegardless()
+        // behind whatever the user was doing. Take focus explicitly only for a
+        // real session; a headless test builds the same window unshown.
+        if show {
+            NSApp.activate(ignoringOtherApps: true)
+            window.makeKeyAndOrderFront(nil)
+            window.orderFrontRegardless()
+        }
         window.delegate = self
         self.window = window
     }
