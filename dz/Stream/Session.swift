@@ -1586,7 +1586,8 @@ final class ClientSession {
         // offers it, and a paste keeps arriving on the control stream.
         self.clipboardPort = clipboardPort
         self.clipboardStream = try? ClipboardStream.listen(port: clipboardPort)
-        self.audioPlayout = AudioPlayout(maxAgeSeconds: Self.age(for: self.requestedSettings))
+        self.audioPlayout = AudioPlayout(maxAgeSeconds: Self.age(for: self.requestedSettings),
+                                         emitConcealmentMarkers: true)
         self.assembler = FrameAssembler(maxAgeSeconds: Self.age(for: self.requestedSettings))
         self.control = channel
         self.view = StreamView(frame: NSRect(x: 0, y: 0, width: self.requestedSettings.width,
@@ -1749,11 +1750,14 @@ final class ClientSession {
         linkReportTimer = timer
     }
 
-    /// Decodes one Opus frame and plays it.
+    /// Decodes one Opus frame and plays it. An empty frame is the playout's
+    /// ordered marker for a known loss: run opus PLC for exactly that slot so
+    /// later real frames still line up in time.
     private func playAudioFrame(_ packet: Data) {
         audioQueue.async { [weak self] in
-            guard let self, let decoder = self.audioDecoder,
-                  let samples = try? decoder.decode(packet) else { return }
+            guard let self, let decoder = self.audioDecoder else { return }
+            let samples = packet.isEmpty ? try? decoder.conceal() : try? decoder.decode(packet)
+            guard let samples else { return }
             self.audioPlayer.play(samples)
         }
     }

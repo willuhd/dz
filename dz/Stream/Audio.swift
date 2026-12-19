@@ -100,6 +100,17 @@ final class OpusDecoder {
         samples = [Int16](repeating: 0, count: Int(AudioSettings.frameSamples) * Int(AudioSettings.channels))
     }
 
+    /// Opus packet-loss concealment: ask the decoder for one extrapolated
+    /// frame without input, used at a known underrun so a gap becomes softened
+    /// audio rather than a hard splice or stale replay.
+    func conceal() throws -> [Int16] {
+        guard let decoder else { throw AudioError.decoder(OPUS_BAD_ARG) }
+        let decoded = opus_decode(decoder, nil, 0, &samples,
+                                  Int32(AudioSettings.frameSamples), 0)
+        guard decoded > 0 else { throw AudioError.decoder(decoded) }
+        return Array(samples[0..<(Int(decoded) * Int(AudioSettings.channels))])
+    }
+
     func decode(_ packet: Data) throws -> [Int16] {
         guard let decoder else { throw AudioError.decoder(OPUS_BAD_ARG) }
         let decoded = packet.withUnsafeBytes { raw -> Int32 in
@@ -873,6 +884,10 @@ final class AudioPlayout {
 
     private let lock = NSLock()
     private let maxAgeNanos: UInt64
+    /// When true, a lost frame releases an empty marker in order so the
+    /// decoder can run Opus packet-loss concealment before later frames are
+    /// queued. Tests that inspect only decoded payloads leave this off.
+    private let emitConcealmentMarkers: Bool
     /// Blocks held before the oldest is given up on. Eight is 640 ms of audio in
     /// flight, far past any reordering a link produces.
     private let maxBlocks = 8
@@ -893,8 +908,9 @@ final class AudioPlayout {
 
     private var stat = AudioPlayoutStats()
 
-    init(maxAgeSeconds: Double = 1.0) {
+    init(maxAgeSeconds: Double = 1.0, emitConcealmentMarkers: Bool = false) {
         maxAgeNanos = UInt64(max(0.05, maxAgeSeconds) * 1_000_000_000)
+        self.emitConcealmentMarkers = emitConcealmentMarkers
     }
 
     var stats: AudioPlayoutStats {
@@ -1036,6 +1052,7 @@ final class AudioPlayout {
                 continue
             }
             stat.underruns += 1
+            if emitConcealmentMarkers { out.append(Data()) }
             nextSequence += 1
         }
         return out
