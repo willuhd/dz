@@ -3444,22 +3444,7 @@ enum SelfTest {
             }
         }
 
-        // 3. Clipboard sync defaults to on; the session-menu preference can turn
-        //    it off without an environment flag. Explicit controls also work.
-        do {
-            let byDefault = ClipboardSync()
-            let off = ClipboardSync(automatic: false)
-            let on = ClipboardSync(automatic: true)
-            say("  clipboard sync: default=" + (byDefault.automatic ? "on" : "off")
-                + " (preference), explicit off=" + (off.automatic ? "ON" : "off")
-                + ", explicit on=" + (on.automatic ? "on" : "OFF"))
-            if byDefault.automatic != ClipboardSync.automaticByPreference || off.automatic || !on.automatic {
-                say("  FAIL: clipboard sync: opt-out control does not follow the preference")
-                ok = false
-            }
-        }
-
-        // 3b. The echo guard, which is the identity and not the stream.
+        // 3. The echo guard, which is the identity and not the stream.
         do {
             let sync = ClipboardSync()
             let clip = ClipboardPayload(text: "copy, then echo", imagePNG: nil, stamp: 3)

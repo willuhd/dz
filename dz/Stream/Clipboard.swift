@@ -9,15 +9,7 @@
 //  tenth of a second and the cost is an integer read, so it is not a busy loop
 //  in any meaningful sense. It also only runs while a session is live.
 //
-//  Sync is ON by default because it is useful when remoting to a distant Mac.
-//  When the other Mac is within Universal Clipboard range, Apple already syncs
-//  the pasteboard; two pollers then race. The right-click session menu has an
-//  explicit "Sync Clipboard" switch (stored in UserDefaults, no environment
-//  variables) so it can be turned off for nearby Macs. A disabled end neither
-//  polls nor applies incoming clips. This is still only a manual co-existence
-//  control; the digest below is an echo guard, not a synchronization protocol.
-//
-//  Identity is the content, not the counter. Universal Clipboard shares the
+//  Identity is the content, not that counter. Universal Control shares the
 //  pasteboard between nearby Macs and rewrites it whenever the other side
 //  copies anything, so the same bytes come back with a new count; a
 //  counter-based echo guard sends them straight out again and the two machines
@@ -185,22 +177,6 @@ final class ClipboardSync {
     /// Called when the local pasteboard changed for a reason we did not cause.
     var onCopy: ((ClipboardPayload) -> Void)?
 
-    /// User-facing preference. Missing means the historical default: on.
-    /// Both exporting local copies and applying remote ones require this.
-    static let preferenceKey = "dz.clipboard.sync"
-    static var automaticByPreference: Bool {
-        let defaults = UserDefaults.standard
-        return defaults.object(forKey: preferenceKey) == nil ? true : defaults.bool(forKey: preferenceKey)
-    }
-    private let automaticOverride: Bool?
-    /// Read live so the session menu's switch takes effect in the running
-    /// session: off stops exporting and applying immediately; on resumes them.
-    var automatic: Bool { automaticOverride ?? Self.automaticByPreference }
-
-    init(automatic: Bool? = nil) {
-        automaticOverride = automatic
-    }
-
     private let pasteboard = NSPasteboard.general
     private var timer: DispatchSourceTimer?
     private var lastSeenChange = -1
@@ -216,12 +192,7 @@ final class ClipboardSync {
     ]
     private let queue = DispatchQueue(label: "dz.clipboard")
 
-    var isPolling: Bool { timer != nil }
-
     func start(interval: TimeInterval = 0.1) {
-        // The timer exists even if the preference starts off, so switching the
-        // session menu item on takes effect at the next tick without waiting
-        // for a new session. poll() is the gate that actually reads preference.
         guard timer == nil else { return }
         lastSeenChange = pasteboard.changeCount
         let timer = DispatchSource.makeTimerSource(queue: queue)
@@ -237,7 +208,6 @@ final class ClipboardSync {
     }
 
     private func poll() {
-        guard automatic else { return }
         let change = pasteboard.changeCount
         guard change != lastSeenChange else { return }
         lastSeenChange = change
@@ -285,11 +255,8 @@ final class ClipboardSync {
         return png.isEmpty ? nil : png
     }
 
-    /// Writes a remote clip without sending it back out again. A disabled end
-    /// ignores incoming clips too: whether its pasteboard may be overwritten is
-    /// a local choice, not the sender's.
+    /// Writes a remote clip without sending it back out again.
     func apply(_ payload: ClipboardPayload) {
-        guard automatic else { return }
         queue.async { [weak self] in
             guard let self else { return }
             let item = self.read()
