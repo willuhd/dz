@@ -47,9 +47,34 @@ final class InputInjector {
                 y: screenBounds.minY + y * screenBounds.height)
     }
 
+    /// Wire JSON can carry any finite Double (1e300 was enough). Converting
+    /// those straight to Int32 for the scroll wheel or Int64 for mouse deltas
+    /// traps and terminates the process. Clamp at the boundary: coordinates to
+    /// a generous superset of the normalised range, deltas to a magnitude that
+    /// fits both CGEvent fields and Int32 scroll units, magnification to a
+    /// value that cannot overflow its fixed-point encoding. Non-finite input
+    /// becomes zero rather than a trap. The packed wire form was already
+    /// bounded; this closes the JSON fallback for old peers and hand-written
+    /// frames.
+    static func sanitised(_ event: InputEvent) -> InputEvent {
+        func bounded(_ value: Double, _ limit: Double) -> Double {
+            guard value.isFinite else { return 0 }
+            return min(max(value, -limit), limit)
+        }
+        var clean = event
+        clean.x = bounded(event.x, 1_000)
+        clean.y = bounded(event.y, 1_000)
+        // Int32 scroll units top out at 2.147e9; 1e9 leaves margin.
+        clean.dx = bounded(event.dx, 1_000_000_000)
+        clean.dy = bounded(event.dy, 1_000_000_000)
+        clean.magnification = bounded(event.magnification, 1_000)
+        return clean
+    }
+
     // MARK: - dispatch
 
     func inject(_ event: InputEvent) {
+        let event = Self.sanitised(event)
         InputLog.post(event)
         switch event.kind {
         case .mouseMove:

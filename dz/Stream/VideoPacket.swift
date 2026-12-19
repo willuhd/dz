@@ -216,6 +216,14 @@ final class FrameAssembler {
     /// from the network, so both are bounded.
     private let maxPendingFrames = 24
     private let maxFragments = 4_096
+    /// Matches FEC.parityCount's ceiling and the sender's UInt8 evaluation
+    /// points. A datagram claiming more parity than that is malformed, not a
+    /// reason to keep an unbounded dictionary for one frame.
+    private static let maxParity = 255
+    /// Completed frames waiting behind a gap. A lossy second at 75 fps is 75
+    /// frames at most; 128 leaves reorder headroom while stopping an attacker
+    /// from accumulating completed frames for ever (they used to be unbounded).
+    private let maxReadyFrames = 128
 
     func ingest(_ packet: VideoPacket, now: UInt64 = DispatchTime.now().uptimeNanoseconds) -> Data? {
         received += 1
@@ -236,25 +244,46 @@ final class FrameAssembler {
         // While a keyframe is owed, only a keyframe may set the starting point.
         // Moving to a delta here is what used to leave a complete keyframe
         // already behind us, waiting for a keyframe that could never arrive.
-        if pending.isEmpty, ready.isEmpty, packet.frameIndex > nextExpected + 30 {
-            if !needsKeyframe { nextExpected = packet.frameIndex }
-            if needsKeyframe, packet.isKeyframe { nextExpected = packet.frameIndex }
+        if pending.isEmpty, ready.isEmpty {
+            // Wrapping forward distance. Checked "+ 30" trapped when a
+            // keyframe near UInt32.max advanced nextExpected. A distance past
+            // half the space is a frame behind us, not a resynchronisation.
+            let ahead = packet.frameIndex &- nextExpected
+            if ahead > 30, ahead < 0x8000_0000 {
+                if !needsKeyframe { nextExpected = packet.frameIndex }
+                if needsKeyframe, packet.isKeyframe { nextExpected = packet.frameIndex }
+            }
         }
         if needsKeyframe, packet.isKeyframe {
             nextExpected = packet.frameIndex
         }
 
-        var entry = pending[packet.frameIndex] ?? Entry(data: [:], parity: [:],
-                                                       count: packet.fragmentCount,
-                                                       totalBytes: packet.totalBytes, first: now,
-                                                       keyframe: packet.isKeyframe)
+        var entry: Entry
+        if let existing = pending[packet.frameIndex] {
+            // Every fragment of a frame must describe the same frame. Taking
+            // the metadata from whichever datagram arrived first let a later
+            // one change counts or lie about the frame's length and flags.
+            guard existing.count == packet.fragmentCount,
+                  existing.totalBytes == packet.totalBytes,
+                  existing.keyframe == packet.isKeyframe else {
+                malformed += 1
+                return nil
+            }
+            entry = existing
+        } else {
+            entry = Entry(data: [:], parity: [:], count: packet.fragmentCount,
+                          totalBytes: packet.totalBytes, first: now, keyframe: packet.isKeyframe)
+        }
 
         if packet.isParity {
-            // A parity index below the data count is not a parity index at all.
-            // It used to produce a negative dictionary key and then trap in the
-            // FEC maths, which one malformed datagram could trigger.
+            // A parity index below the data count is not a parity index at all;
+            // nor is one past the 255 shards the sender's GF table can build.
+            // Bounding the offset also bounds the bytes one pending frame can
+            // retain from parity alone.
             guard packet.fragmentIndex >= entry.count else { malformed += 1; return nil }
-            entry.parity[Int(packet.fragmentIndex) - Int(entry.count)] = packet.payload
+            let offset = Int(packet.fragmentIndex) - Int(entry.count)
+            guard offset < Self.maxParity else { malformed += 1; return nil }
+            entry.parity[offset] = packet.payload
         } else {
             if entry.data[packet.fragmentIndex] != nil { duplicates += 1; return nil }
             entry.data[packet.fragmentIndex] = packet
@@ -280,6 +309,14 @@ final class FrameAssembler {
 
     private func hold(_ index: UInt32, _ frame: Data, keyframe: Bool, now: UInt64) {
         guard ready[index] == nil else { return }
+        guard ready.count < maxReadyFrames else {
+            // Bound the queue, not the connection. The sender will be asked
+            // for a keyframe again once the assembler's normal expiry moves
+            // nextExpected; no unbounded dictionary is created meanwhile.
+            dropped += 1
+            malformed += 1
+            return
+        }
         ready[index] = frame
         readySince[index] = now
         readyKeyframe[index] = keyframe

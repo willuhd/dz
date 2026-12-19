@@ -44,6 +44,7 @@ enum SelfTest {
         if !audioTest() { failures += 1 }
         if !audioPathTest() { failures += 1 }
         if !inputCodecTest() { failures += 1 }
+        if !hostileWireTest() { failures += 1 }
         if !keyframeTest() { failures += 1 }
         if !requestedKeyframeQualityTest() { failures += 1 }
         if !intraPeriodTest() { failures += 1 }
@@ -1879,6 +1880,75 @@ enum SelfTest {
                   + " it to M" + String(applied) + ", timed above")
         }
         return 0
+    }
+
+    // MARK: - hostile wire numbers
+
+    /// Inputs an unauthenticated peer can send today. None may trap: the old
+    /// frame-index expression overflowed near UInt32.max and JSON doubles such
+    /// as 1e300 trapped in the Int32/Int64 CGEvent conversions. Also checks the
+    /// bounded assembler refuses oversized parity offsets and inconsistent
+    /// metadata instead of growing without limit.
+    private static func hostileWireTest() -> Bool {
+        say("hostile wire numbers")
+        var ok = true
+        func fail(_ message: String) {
+            say("  FAIL: " + message)
+            ok = false
+        }
+        func packet(_ frame: UInt32, _ fragment: UInt16, of count: UInt16,
+                    _ flags: VideoPacket.Flags = [], payload: Data = Data([1, 2, 3])) -> VideoPacket {
+            VideoPacket(frameIndex: frame, fragmentIndex: fragment, fragmentCount: count,
+                        flags: flags, timestampMicros: 0, totalBytes: UInt32(payload.count), payload: payload)
+        }
+
+        // A keyframe just below UInt32.max moves nextExpected to max-9. The old
+        // "frameIndex > nextExpected + 30" overflowed on the next datagram.
+        let edge = FrameAssembler(maxAgeSeconds: 1)
+        let opener = edge.ingest(packet(UInt32.max - 10, 0, of: 1, [.keyframe]))
+        let after = edge.ingest(packet(UInt32.max, 0, of: 1))
+        if opener == nil || after != nil {
+            fail("frame indices at the UInt32 boundary did not survive bounded release")
+        }
+
+        let mismatch = FrameAssembler(maxAgeSeconds: 1)
+        _ = mismatch.ingest(packet(1, 0, of: 2, payload: Data([1, 2])))
+        let before = mismatch.malformed
+        _ = mismatch.ingest(packet(1, 1, of: 3, payload: Data([3, 4])))
+        if mismatch.malformed == before {
+            fail("a fragment that changed the frame's declared count was accepted")
+        }
+
+        let parity = FrameAssembler(maxAgeSeconds: 1)
+        _ = parity.ingest(packet(2, 0, of: 2))
+        let beforeParity = parity.malformed
+        // Two data fragments are declared; parity offset 255 is this frame's
+        // 256th parity shard, one past what SVT's sender can produce.
+        _ = parity.ingest(packet(2, 2 + 255, of: 2, [.parity]))
+        if parity.malformed == beforeParity {
+            fail("a parity shard beyond the 255-shard ceiling was retained")
+        }
+
+        var scroll = InputEvent(kind: .scroll)
+        scroll.dy = 1e300
+        scroll.dx = -1e300
+        scroll.x = 1e300
+        scroll.y = -.infinity
+        let safeScroll = InputInjector.sanitised(scroll)
+        if !safeScroll.dy.isFinite || !safeScroll.dx.isFinite || abs(safeScroll.dy) > 1e9
+            || abs(safeScroll.dx) > 1e9 || !safeScroll.x.isFinite || safeScroll.y != 0 {
+            fail("hostile scroll values were not clamped")
+        }
+        _ = Int32(safeScroll.dy)
+        _ = Int32(safeScroll.dx)
+        var drag = InputEvent(kind: .mouseDrag)
+        drag.dx = 1e300
+        drag.dy = -1e300
+        let safeDrag = InputInjector.sanitised(drag)
+        _ = Int64(safeDrag.dx)
+        _ = Int64(safeDrag.dy)
+        say("  " + (ok ? "PASS" : "CHECK FAILED") + ": frame-index wrap, metadata, parity bound and finite input clamps")
+        return ok
     }
 
     // MARK: - keyframe on demand
