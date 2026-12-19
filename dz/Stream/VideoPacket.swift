@@ -210,6 +210,10 @@ final class FrameAssembler {
     /// loss the sender's controller aims at.
     private(set) var released = 0
     private(set) var received = 0
+    /// Unique data fragments stored. Excludes parity, duplicates, stale and
+    /// malformed datagrams, so the loss controller divides lost data by data
+    /// actually offered rather than by datagrams inflated with redundancy.
+    private(set) var dataReceived = 0
     private(set) var duplicates = 0
     private(set) var dropped = 0
     private(set) var stale = 0
@@ -306,6 +310,7 @@ final class FrameAssembler {
                 return nil
             }
             entry.data[packet.fragmentIndex] = packet
+            dataReceived += 1
             bufferedBytes += packet.payload.count
         }
         pending[packet.frameIndex] = entry

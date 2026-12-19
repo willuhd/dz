@@ -101,7 +101,10 @@ final class Congestion {
         }
         hasMeasurement = true
 
-        let received = Double(report.received)
+        // `received` counts every parsed datagram, including parity. Dividing
+        // lost data by that under-reads loss as redundancy rises. New peers
+        // send the unique data-fragment count; old peers keep the old field.
+        let received = Double(report.dataReceived ?? report.received)
         let lost = Double(erased)
         let observedFragmentLoss = (received + lost) > 0 ? lost / (received + lost) : 0
         // About a two window half life: long enough that one burst does not

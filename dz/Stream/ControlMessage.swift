@@ -196,6 +196,9 @@ struct LinkReport: Codable, Equatable {
     /// Optional because a client from before this existed does not send it,
     /// and a host that cannot read the number falls back to the profile.
     var erased: UInt32? = nil
+    /// Unique data fragments that actually arrived in the window. Older peers
+    /// omit it; the host then falls back to received, which includes parity.
+    var dataReceived: UInt32? = nil
     /// Frames handed to the decoder in the same window, so the host can weigh
     /// the frames it lost against the frames that arrived.
     var released: UInt32? = nil

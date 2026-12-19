@@ -1450,7 +1450,7 @@ final class ClientSession {
     private var lastFrameAt = Date()
     private var linkReportTimer: DispatchSourceTimer?
     /// Last counters sent to the host.
-    private var reportedCounters: (received: Int, recovered: Int, dropped: Int,
+    private var reportedCounters: (received: Int, dataReceived: Int, recovered: Int, dropped: Int,
                                     malformed: Int, resets: Int, erased: Int, released: Int)?
     /// Last audio counters sent, the same delta-from-zero shape. They are what
     /// tells the host its datagrams are arriving, so a host-side heartbeat
@@ -1680,6 +1680,7 @@ final class ClientSession {
         timer.setEventHandler { [weak self] in
             guard let self else { return }
             let received = self.assembler.received
+            let dataReceived = self.assembler.dataReceived
             let recovered = self.assembler.recovered
             let dropped = self.assembler.dropped
             let malformed = self.assembler.malformed
@@ -1701,11 +1702,11 @@ final class ClientSession {
             // socket, and its liveness window - which is one second long - read
             // that second as a stall and closed a socket that had dropped
             // nothing.
-            let last = self.reportedCounters ?? (received: 0, recovered: 0, dropped: 0,
+            let last = self.reportedCounters ?? (received: 0, dataReceived: 0, recovered: 0, dropped: 0,
                                                  malformed: 0, resets: 0, erased: 0, released: 0)
             let lastAudio = self.reportedAudio ?? (received: 0, recovered: 0, underruns: 0, late: 0)
             self.reportedAudio = (audio.received, audio.recovered, audio.underruns, audio.late)
-            self.reportedCounters = (received, recovered, dropped, malformed, resets, erased, released)
+            self.reportedCounters = (received, dataReceived, recovered, dropped, malformed, resets, erased, released)
             // A rebuild replaces the assembler, so its counters restart at
             // zero. Subtracting across that turns into four billion frames
             // dropped and slams parity to the ceiling.
@@ -1718,6 +1719,7 @@ final class ClientSession {
                                     malformed: delta(malformed, last.malformed),
                                     resets: delta(resets, last.resets))
             report.erased = delta(erased, last.erased)
+            report.dataReceived = delta(dataReceived, last.dataReceived)
             report.released = delta(released, last.released)
             report.audio = delta(audio.received, lastAudio.received)
             report.audioRecovered = delta(audio.recovered, lastAudio.recovered)
