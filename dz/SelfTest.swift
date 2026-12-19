@@ -1450,6 +1450,17 @@ enum SelfTest {
                 say("  FAIL: adaptive cadence: pinned mode was changed")
                 ok = false
             }
+            // Host encode cost can cap cadence even when no loss was reported.
+            // 8ms work leaves 75fps untouched; 12ms only sustains ~69/s.
+            let cheap = HostSession.capacityFrameRate(meanEncodeMs: 8.0, desired: 75)
+            let slow = HostSession.capacityFrameRate(meanEncodeMs: 12.0, desired: 75)
+            let verySlow = HostSession.capacityFrameRate(meanEncodeMs: 25.0, desired: 75)
+            say("  encode capacity: 8ms -> " + String(cheap) + "fps, 12ms -> " + String(slow)
+                + "fps, 25ms -> " + String(verySlow) + "fps (requested 75)")
+            if cheap != 75 || slow != 69 || verySlow != 33 {
+                say("  FAIL: encode capacity did not cap cadence by measured work")
+                ok = false
+            }
         }
                 let phaseStalls = phase.stop()
         say("  machine across those runs: " + phaseStalls.why)
