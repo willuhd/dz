@@ -1377,10 +1377,6 @@ private struct PendingDisplay {
 }
 
 final class ClientSession {
-    /// Real-session timing log, opt-in. Set DZ_DIAG=1 when launching both ends
-    /// to print one client tick a second from the frame timestamps the path
-    /// already records. It changes no queue, clock or presentation decision.
-    private static let diagnosticsEnabled = ProcessInfo.processInfo.environment["DZ_DIAG"] != nil
     private var requestedSettings: StreamSettings
     private var effectiveSettings: StreamSettings?
     private let decoder: AV1Decoder
@@ -1958,10 +1954,10 @@ final class ClientSession {
         let hostFps = hostStats?.fps ?? 0
         let hostTargetFps = hostStats?.targetFps ?? 0
         stateLock.unlock()
-        if Self.diagnosticsEnabled {
-            logSecondDiagnostics(rttMs: rttNow, resets: resets, dropped: dropped,
-                                 gated: gated, hostFps: hostFps, hostTargetFps: hostTargetFps)
-        }
+        // Always on while a client session runs. These are ordinary diagnostic
+        // lines for a real session, not an opt-in instrument requiring a flag.
+        logSecondDiagnostics(rttMs: rttNow, resets: resets, dropped: dropped,
+                             gated: gated, hostFps: hostFps, hostTargetFps: hostTargetFps)
     }
 
     /// One line a second from the same clocked path the readout uses. Latencies
