@@ -155,6 +155,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             menu.addItem(withTitle: "Connect to Host\u{2026}", action: #selector(connectToHost), keyEquivalent: "")
         }
         menu.addItem(.separator())
+        let sync = NSMenuItem(title: "Sync Clipboard", action: #selector(toggleClipboardSync), keyEquivalent: "")
+        sync.target = self
+        sync.state = ClipboardSync.automaticByPreference ? .on : .off
+        menu.addItem(sync)
+        menu.addItem(.separator())
         menu.addItem(withTitle: "Quit dz", action: #selector(quit), keyEquivalent: "q")
         for item in menu.items { item.target = self }
         statusItem.menu = menu
@@ -184,6 +189,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
 
     @objc private func stopSession() {
         SessionController.shared.stop()
+    }
+
+    /// Right-click > Sync Clipboard. On by default; switch off while the other
+    /// Mac is within Universal Clipboard range so two pollers do not race the
+    /// same pasteboard. ClipboardSync reads the preference live, so this affects
+    /// an already-running session on its next poll/apply.
+    @objc private func toggleClipboardSync() {
+        let next = !ClipboardSync.automaticByPreference
+        UserDefaults.standard.set(next, forKey: ClipboardSync.preferenceKey)
     }
 
     @objc private func quit() {
