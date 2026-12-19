@@ -48,6 +48,7 @@ enum SelfTest {
         if !requestedKeyframeQualityTest() { failures += 1 }
         if !intraPeriodTest() { failures += 1 }
         if !renderTest() { failures += 1 }
+        if !rendererColorTest() { failures += 1 }
         if !qualityTest() { failures += 1 }
         if !displaySwitchTest() { failures += 1 }
         if !displayOwnershipTest() { failures += 1 }
@@ -4041,6 +4042,30 @@ enum SelfTest {
     /// Compiles the window's shader and runs it offscreen, so the drawing path
     /// is proven without a window. The only thing left untested after this is
     /// whether a window appears on a screen.
+    /// The client view is a CAMetalLayer and must present SDR only. dz sends
+    /// 8-bit AV1 with no HDR metadata; leaving the layer's colour space to the
+    /// display is what let an EDR-capable client raise headroom for an SDR
+    /// stream. Assert the actual backing layer, before any frame arrives.
+    private static func rendererColorTest() -> Bool {
+        let view = StreamView(frame: NSRect(x: 0, y: 0, width: 320, height: 180))
+        guard let layer = view.layer as? CAMetalLayer else {
+            say("  FAIL: renderer colour: the view has no CAMetalLayer")
+            return false
+        }
+        let expected = CGColorSpace.sRGB as String
+        let actual = layer.colorspace?.name as String?
+        let sdr = !layer.wantsExtendedDynamicRangeContent
+        let eightBit = layer.pixelFormat == .bgra8Unorm
+        say("  renderer colour: " + (sdr ? "EDR off" : "EDR requested")
+            + ", colour space " + (actual ?? "unset")
+            + ", pixel format " + String(describing: layer.pixelFormat))
+        guard sdr, eightBit, actual == expected else {
+            say("  FAIL: renderer colour: the client layer is not pinned to 8-bit SDR sRGB")
+            return false
+        }
+        return true
+    }
+
     private static func renderTest() -> Bool {
         guard let device = MTLCreateSystemDefaultDevice(),
               let queue = device.makeCommandQueue() else {

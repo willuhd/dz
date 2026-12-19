@@ -134,9 +134,17 @@ final class StreamView: NSView {
     /// and a window that stayed blank while input on the same view worked.
     /// The view's backing layer is the Metal layer. This is the arrangement
     /// that drew correctly, so it is kept rather than replaced with a sublayer.
+    /// This stream is 8-bit SDR AV1 end to end. Pin the presentation layer to
+    /// SDR sRGB so the window cannot ask the compositor for EDR headroom just
+    /// because the client display happens to be HDR-capable. dz sends no HDR
+    /// metadata and has no tone-mapping path; EDR here is never picture content.
+    private static let sdrColorSpace = CGColorSpace(name: CGColorSpace.sRGB)
+
     override func makeBackingLayer() -> CALayer {
         let layer = CAMetalLayer()
         layer.isOpaque = true
+        layer.wantsExtendedDynamicRangeContent = false
+        layer.colorspace = Self.sdrColorSpace
         return layer
     }
 
@@ -147,6 +155,10 @@ final class StreamView: NSView {
         metalLayer.pixelFormat = .bgra8Unorm
         metalLayer.framebufferOnly = true
         metalLayer.isOpaque = true
+        // Also asserted at the point the drawable is configured: SDR is a
+        // property of this renderer, not a default inherited from the display.
+        metalLayer.wantsExtendedDynamicRangeContent = false
+        metalLayer.colorspace = Self.sdrColorSpace
         // Left at its default, which lets nextDrawable give up and return nil.
         // Turning the timeout off makes a window that is not being composited -
         // a Space switch, a minimised window, a sleeping display - park the main
