@@ -149,6 +149,7 @@ enum VideoFragmenter {
 /// all. A frame that cannot be completed is dropped rather than shown torn.
 final class FrameAssembler {
     private let maxAgeNanos: UInt64
+    private let maxBufferedBytes: Int
     private struct Entry {
         var data: [UInt16: VideoPacket]
         var parity: [Int: Data]
@@ -156,7 +157,14 @@ final class FrameAssembler {
         var totalBytes: UInt32
         var first: UInt64
         var keyframe: Bool
+        var byteCount: Int {
+            data.values.reduce(0) { $0 + $1.payload.count } + parity.values.reduce(0) { $0 + $1.count }
+        }
     }
+    /// Payload bytes retained across pending, parity and ready frames. This is
+    /// the bound the per-frame counts could not give: 24 frames times 4,096
+    /// fragments of nearly 2 KB could otherwise pin hundreds of megabytes.
+    private var bufferedBytes = 0
     private var pending: [UInt32: Entry] = [:]
     /// Completed frame indexes, so a late fragment is recognised in
     /// constant time instead of scanning a list for every datagram.
@@ -208,8 +216,9 @@ final class FrameAssembler {
     private(set) var recovered = 0
     private(set) var malformed = 0
 
-    init(maxAgeSeconds: Double = 1.0) {
+    init(maxAgeSeconds: Double = 1.0, maxBufferedBytes: Int = 32 * 1024 * 1024) {
         maxAgeNanos = UInt64(maxAgeSeconds * 1_000_000_000)
+        self.maxBufferedBytes = max(1, maxBufferedBytes)
     }
 
     /// Frames that can be waiting at once, and fragments per frame. Both come
@@ -283,10 +292,21 @@ final class FrameAssembler {
             guard packet.fragmentIndex >= entry.count else { malformed += 1; return nil }
             let offset = Int(packet.fragmentIndex) - Int(entry.count)
             guard offset < Self.maxParity else { malformed += 1; return nil }
+            let added = packet.payload.count - (entry.parity[offset]?.count ?? 0)
+            guard added <= 0 || bufferedBytes + added <= maxBufferedBytes else {
+                malformed += 1
+                return nil
+            }
             entry.parity[offset] = packet.payload
+            bufferedBytes += added
         } else {
             if entry.data[packet.fragmentIndex] != nil { duplicates += 1; return nil }
+            guard bufferedBytes + packet.payload.count <= maxBufferedBytes else {
+                malformed += 1
+                return nil
+            }
             entry.data[packet.fragmentIndex] = packet
+            bufferedBytes += packet.payload.count
         }
         pending[packet.frameIndex] = entry
 
@@ -309,7 +329,7 @@ final class FrameAssembler {
 
     private func hold(_ index: UInt32, _ frame: Data, keyframe: Bool, now: UInt64) {
         guard ready[index] == nil else { return }
-        guard ready.count < maxReadyFrames else {
+        guard ready.count < maxReadyFrames, bufferedBytes + frame.count <= maxBufferedBytes else {
             // Bound the queue, not the connection. The sender will be asked
             // for a keyframe again once the assembler's normal expiry moves
             // nextExpected; no unbounded dictionary is created meanwhile.
@@ -318,6 +338,7 @@ final class FrameAssembler {
             return
         }
         ready[index] = frame
+        bufferedBytes += frame.count
         readySince[index] = now
         readyKeyframe[index] = keyframe
         // A keyframe is the only frame a decoder can start from. Skip the deltas
@@ -328,7 +349,7 @@ final class FrameAssembler {
             if index > nextExpected {
                 nextExpected = index
                 for stale in ready.keys where stale < index {
-                    ready.removeValue(forKey: stale)
+                    if let gone = ready.removeValue(forKey: stale) { bufferedBytes -= gone.count }
                     readySince.removeValue(forKey: stale)
                     readyKeyframe.removeValue(forKey: stale)
                 }
@@ -346,6 +367,7 @@ final class FrameAssembler {
         // released, the client's stall timer fired, and every loss became a
         // counted reset.
         guard let frame = ready[nextExpected] else { return nil }
+        bufferedBytes -= frame.count
         lastReleasedKeyframe = readyKeyframe.removeValue(forKey: nextExpected) ?? false
         ready.removeValue(forKey: nextExpected)
         readySince.removeValue(forKey: nextExpected)
@@ -356,6 +378,7 @@ final class FrameAssembler {
 
     private func complete(_ index: UInt32, _ entry: Entry, neededRecovery: Bool) -> Data? {
         pending.removeValue(forKey: index)
+        bufferedBytes -= entry.byteCount
         var frame = Data()
         for i in 0..<entry.count {
             guard let part = entry.data[i] else { dropped += 1; return nil }
@@ -400,6 +423,7 @@ final class FrameAssembler {
             return nil
         }
         pending.removeValue(forKey: index)
+        bufferedBytes -= entry.byteCount
         var frame = Data()
         for block in blocks { frame.append(contentsOf: block) }
         if frame.count > Int(entry.totalBytes) { frame.removeSubrange(Int(entry.totalBytes)..<frame.count) }
@@ -429,6 +453,9 @@ final class FrameAssembler {
         recentlyCompleted.removeAll()
         completionOrder.removeAll()
         nextExpected = 0
+        bufferedBytes = 0
+        recoveryWorkWindow = 0
+        recoveryWorkUsed = 0
         gapSince = nil
         needsKeyframe = true
     }
@@ -441,6 +468,7 @@ final class FrameAssembler {
         var expired: [UInt32] = []
         for (index, entry) in pending where now &- entry.first > maxAgeNanos {
             pending.removeValue(forKey: index)
+            bufferedBytes -= entry.byteCount
             expired.append(index)
             erased += Int(entry.count) - entry.data.count
             dropped += 1
@@ -451,7 +479,7 @@ final class FrameAssembler {
         }
         for (index, since) in readySince where now &- since > maxAgeNanos {
             if index == nextExpected {
-                ready.removeValue(forKey: index)
+                if let gone = ready.removeValue(forKey: index) { bufferedBytes -= gone.count }
                 readySince.removeValue(forKey: index)
                 readyKeyframe.removeValue(forKey: index)
                 expired.append(index)

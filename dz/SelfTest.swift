@@ -1965,6 +1965,18 @@ enum SelfTest {
             fail("a parity shard beyond the 255-shard ceiling was retained")
         }
 
+        // Aggregate budget, not just per-frame counts: two 32-byte incomplete
+        // frames fill a 64-byte assembler, a third must be refused.
+        let budgeted = FrameAssembler(maxAgeSeconds: 2, maxBufferedBytes: 64)
+        let chunk = Data(repeating: 7, count: 32)
+        _ = budgeted.ingest(packet(0, 0, of: 2, payload: chunk))
+        _ = budgeted.ingest(packet(1, 0, of: 2, payload: chunk))
+        let beforeBudget = budgeted.malformed
+        _ = budgeted.ingest(packet(2, 0, of: 2, payload: Data([9])))
+        if budgeted.malformed == beforeBudget {
+            fail("the aggregate payload byte budget was not enforced")
+        }
+
         var scroll = InputEvent(kind: .scroll)
         scroll.dy = 1e300
         scroll.dx = -1e300
