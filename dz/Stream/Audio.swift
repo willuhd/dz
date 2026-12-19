@@ -629,9 +629,14 @@ final class AudioBlockEncoder {
 final class AudioSender {
     private var fd: Int32 = -1
     private var to = sockaddr_in()
-    /// Datagrams the socket took, and ones it refused.
-    private(set) var sent = 0
-    private(set) var failed = 0
+    /// Datagrams the socket took, and ones it refused. Written on the audio
+    /// queue by send(), read on the stats queue by judgeAudioPath(); behind a
+    /// lock so the liveness verdict is not a data race.
+    private var sentCount = 0
+    private var failedCount = 0
+    private let statLock = NSLock()
+    var sent: Int { statLock.lock(); defer { statLock.unlock() }; return sentCount }
+    var failed: Int { statLock.lock(); defer { statLock.unlock() }; return failedCount }
 
     init(host: String, port: UInt16) throws {
         fd = socket(AF_INET, SOCK_DGRAM, 0)
@@ -661,7 +666,7 @@ final class AudioSender {
     /// worth counting rather than pretending.
     @discardableResult
     func send(_ packet: AudioPacket) -> Bool {
-        guard fd >= 0 else { failed += 1; return false }
+        guard fd >= 0 else { statLock.lock(); failedCount += 1; statLock.unlock(); return false }
         let datagram = packet.encoded()
         var written = -1
         datagram.withUnsafeBytes { raw in
@@ -674,8 +679,9 @@ final class AudioSender {
                 }
             }
         }
-        guard written == datagram.count else { failed += 1; return false }
-        sent += 1
+        statLock.lock(); defer { statLock.unlock() }
+        guard written == datagram.count else { failedCount += 1; return false }
+        sentCount += 1
         return true
     }
 

@@ -55,6 +55,14 @@ final class ControlChannel {
     /// kernel notices a datagram that never arrives.
     var keepalive = false
 
+    /// Applies keepalive to an already-connected outgoing socket. The
+    /// ClipboardStream sets keepalive after init already ran setNoDelay, so
+    /// the host-initiated connection used to miss the probes entirely.
+    func enableKeepalive() {
+        lock.lock(); defer { lock.unlock() }
+        if connFd >= 0 { setKeepalive(connFd) }
+    }
+
     init(host: String, port: UInt16, timeout: TimeInterval = 4) throws {
         let fd = socket(AF_INET, SOCK_STREAM, 0)
         guard fd >= 0 else { throw ControlError.socket(errno) }
@@ -389,6 +397,7 @@ final class ClipboardStream {
         // connection on this app that needs a probe: nothing else would ever
         // notice a peer that went away without closing.
         channel.keepalive = true
+        channel.enableKeepalive()
         channel.onMessage = { [weak self] message in
             guard case .clipboard(let payload) = message else { return }
             self?.onPayload?(payload)
