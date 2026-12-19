@@ -41,6 +41,10 @@ final class ControlChannel {
 
     private var listenFd: Int32 = -1
     private var connFd: Int32 = -1
+    /// Incremented whenever connFd changes hands. A blocked writer compares it
+    /// before tearing down so a failed write on an old peer cannot close the
+    /// connection a reconnect just installed.
+    private var connectionGeneration: UInt64 = 0
     private let lock = NSLock()
     private let writeQueue = DispatchQueue(label: "dz.control.write", qos: .userInteractive)
     private var buffer = Data()
@@ -113,6 +117,7 @@ final class ControlChannel {
         }
         _ = fcntl(fd, F_SETFL, flags)
         connFd = fd
+        connectionGeneration &+= 1
         setNoDelay(fd)
     }
 
@@ -189,6 +194,7 @@ final class ControlChannel {
 
         lock.lock()
         connFd = client
+        connectionGeneration &+= 1
         buffer.removeAll()
         lock.unlock()
 
@@ -295,9 +301,17 @@ final class ControlChannel {
     private func write(_ framed: Data, then: ((Bool) -> Void)? = nil) {
         let bytes = [UInt8](framed)
         lock.lock()
-        let fd = connFd
+        let original = connFd
+        let generation = connectionGeneration
         lock.unlock()
+        guard original >= 0 else { then?(false); return }
+        // Send on a private descriptor for this connection. A reconnect can then
+        // close the original without this writer leaking bytes into the new peer
+        // or closing a descriptor number the kernel reused. Failure teardown is
+        // conditional on the generation this write started on.
+        let fd = dup(original)
         guard fd >= 0 else { then?(false); return }
+        defer { Darwin.close(fd) }
         var sent = 0
         var retries = 0
         while sent < bytes.count {
@@ -317,7 +331,7 @@ final class ControlChannel {
             // connection ends here instead.
             NSLog("dz: control write stopped after %d of %d bytes", sent, bytes.count)
             lock.lock()
-            closeLocked()
+            if connFd == original, connectionGeneration == generation { closeLocked() }
             lock.unlock()
             then?(false)
             return
@@ -327,7 +341,12 @@ final class ControlChannel {
 
     /// Closes the connection. The caller holds the lock.
     private func closeLocked() {
-        if connFd >= 0 { shutdown(connFd, SHUT_RDWR); Darwin.close(connFd); connFd = -1 }
+        if connFd >= 0 {
+            shutdown(connFd, SHUT_RDWR)
+            Darwin.close(connFd)
+            connFd = -1
+            connectionGeneration &+= 1
+        }
     }
 
     private func readLoop(_ fd: Int32) {
