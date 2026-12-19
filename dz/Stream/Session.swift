@@ -405,6 +405,8 @@ final class HostSession {
             self.lastBytesSent = self.bytesSent
             let mbps = Double(byteDelta) * 8 / 1_000_000
             self.measuredMbps = mbps
+            let targetFps = self.congestion.targetFrameRate(
+                configured: self.settings.frameRate, adaptive: self.settings.adaptive)
             var stats = SessionStats(role: "host",
                                      fps: fps,
                                      mbps: mbps,
@@ -412,7 +414,7 @@ final class HostSession {
                                      packetsSent: self.packetsSent,
                                      bytesSent: self.bytesSent,
                                      framesSkipped: self.framesSkipped,
-                                     targetFps: self.settings.frameRate,
+                                     targetFps: targetFps,
                                      timestampMicros: DispatchTime.now().uptimeNanoseconds / 1000)
             let parity = self.congestion.overhead(keyframe: false)
             stats.fecOverhead = parity
@@ -438,7 +440,6 @@ final class HostSession {
             let identicalDelta = self.skippedIdentical - self.lastTickSkippedIdentical
             self.lastTickSkippedIdentical = self.skippedIdentical
             let meanEncodeMs = sentDelta > 0 ? Double(workDelta) / Double(sentDelta) / 1_000_000 : 0
-            let targetFps = self.settings.frameRate
             let encoderKbps = self.appliedBitrate / 1000
             self.stateLock.unlock()
             let tick = String(format: "dz: host tick target=%dfps encoded=%.1ffps work=%.2fms wire=%.2fMbps encoder=%dkbps parity=%.3f skipBusy=%d skipCadence=%d skipSame=%d kfReq=%d kfEnc=%d encFail=%d",
@@ -1189,8 +1190,11 @@ final class HostSession {
         let active = configured && captureGeneration == generation
         let currentSettings = settings
         let currentEncoder = encoder
+        let targetFps = congestion.targetFrameRate(configured: currentSettings.frameRate,
+                                                   adaptive: currentSettings.adaptive)
         stateLock.unlock()
         guard active, currentSender() != nil, let currentEncoder else { return }
+        pacer?.retune(frameRate: Double(targetFps))
 
         // A wire more than a frame interval behind cannot take another picture:
         // it would reach the far end after a fresher one had already replaced
@@ -1208,7 +1212,7 @@ final class HostSession {
         }
 
         let nowMicros = DispatchTime.now().uptimeNanoseconds / 1000
-        let interval = UInt64(1_000_000 / max(1, currentSettings.frameRate))
+        let interval = UInt64(1_000_000 / max(1, targetFps))
         // Two milliseconds of slack. Without it, a frame delivered a hair early
         // was dropped and the next one arrived a hair late, which removes
         // frames from otherwise steady motion and reads as judder.

@@ -168,6 +168,16 @@ final class Pacer {
               parity: max(0, settings.fecOverhead))
     }
 
+    /// Applies the cadence the adaptive controller chose. The wire rate and
+    /// burst ceiling do not move; only the interval that decides whether the
+    /// encode gate is behind. Without this an adaptive 45 fps stream would
+    /// still be judged against a 75 fps interval and skip more pictures.
+    func retune(frameRate: Double) {
+        lock.lock()
+        frameNanos = 1_000_000_000 / Double(max(1, frameRate))
+        lock.unlock()
+    }
+
     /// Retunes the rate to the parity the fragments are actually being built
     /// with, keeping the ceiling the same number of frames wide.
     ///

@@ -55,12 +55,9 @@ enum SelfTest {
         if !displayOwnershipTest() { failures += 1 }
         if !filesContainmentTest() { failures += 1 }
         if !windowModeTest() { failures += 1 }
-        // The frame clock is opt-in: it opens a window and runs a real session
-        // for five seconds, which is not something a gate should do while it
-        // judges. DZ_FRAME_TRACE=1 runs it and prints the trace.
-        if ProcessInfo.processInfo.environment["DZ_FRAME_TRACE"] != nil,
-           !frameClockTest() { failures += 1 }
-
+        // No environment-variable launch of a windowed test from the gate. A
+        // self test that shows frames on the user's desktop is not a diagnostic
+        // they asked for; the frame-clock instrument stays code, not a mode.
         say(failures == 0 ? "PASS" : "FAIL: " + String(failures) + " check(s) failed")
         return failures == 0 ? 0 : 1
     }
@@ -1412,6 +1409,45 @@ enum SelfTest {
                 say("  FAIL: a pinned profile with parity at its ceiling prices "
                     + String(format: "%.2f", priced / max(1, profilePriced))
                     + "x the profile on the wire")
+                ok = false
+            }
+        }
+        // 6b. Adaptive delivery pays in cadence before picture quality. At a
+        //     75 fps / 8 Mbps profile, repeated frame loss must lower the
+        //     effective frame rate while leaving the encoder's bitrate budget
+        //     whole until cadence reaches its floor. Pinned mode must not move.
+        do {
+            let adaptive = Congestion(profileOverhead: 0.1)
+            let configuredFps = 75
+            let configuredBitrate = 8_000_000
+            if adaptive.targetFrameRate(configured: configuredFps, adaptive: true) != configuredFps
+                || adaptive.bitrate(configured: configuredBitrate, adaptive: true) != adaptive.bitrate(configured: configuredBitrate, adaptive: false) {
+                say("  FAIL: adaptive cadence: changed a lossless profile")
+                ok = false
+            }
+            var report = LinkReport(received: 600, recovered: 0, dropped: 10,
+                                    malformed: 0, resets: 0)
+            report.erased = 0
+            report.released = 90
+            adaptive.absorb(report)
+            let cadence = adaptive.targetFrameRate(configured: configuredFps, adaptive: true)
+            let pinnedFps = adaptive.targetFrameRate(configured: configuredFps, adaptive: false)
+            let adaptiveKbps = adaptive.bitrate(configured: configuredBitrate, adaptive: true)
+            let wholeKbps = adaptive.bitrate(configured: configuredBitrate, adaptive: false)
+            say("  adaptive cadence: loss 10% -> target " + String(cadence) + " fps (was "
+                + String(configuredFps) + "), encoder " + String(adaptiveKbps / 1000)
+                + " kbps against pinned " + String(wholeKbps / 1000) + " kbps, pinned fps " + String(pinnedFps))
+            if cadence >= configuredFps {
+                say("  FAIL: adaptive cadence: frame loss did not lower the frame rate")
+                ok = false
+            }
+            if adaptiveKbps != wholeKbps {
+                say("  FAIL: adaptive cadence: bitrate fell before cadence reached its floor")
+                ok = false
+            }
+            if pinnedFps != configuredFps
+                || adaptive.bitrate(configured: configuredBitrate, adaptive: false) != wholeKbps {
+                say("  FAIL: adaptive cadence: pinned mode was changed")
                 ok = false
             }
         }

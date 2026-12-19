@@ -45,7 +45,14 @@ final class Congestion {
     /// that was measured"; more means the loss is burstier than its average,
     /// which is what the frame counter is for.
     private(set) var safety: Double = 1
-    /// Scale on the configured bitrate, 0.25...1.
+    /// Scale on the configured frame rate, 0.35...1. Loss is paid for by
+    /// reducing cadence and keeping each delivered picture's bits first, not
+    /// by leaving the frame rate high and crushing every picture with a lower
+    /// bitrate. At 75 fps dropping to ~64 is visually much cheaper than cutting
+    /// 8 Mbps to 6.8 Mbps at the same 75 pictures.
+    private(set) var frameRateScale: Double = 1
+    /// Scale on the configured bitrate, 0.25...1. Reached only after cadence
+    /// has already fallen to its floor.
     private(set) var bitrateScale: Double = 1
     /// False until a report carried the counters this needs. Until then the
     /// profile's ratio is what goes out.
@@ -54,6 +61,7 @@ final class Congestion {
     /// A frame in a thousand. Deliberately far below a fragment target: one
     /// lost frame is a broken reference chain, not a few missing bytes.
     static let targetFrameLoss = 0.001
+    static let minimumFrameRateScale = 0.35
     private static let safetyFloor = 1.0
     private static let safetyCeiling = 8.0
     private static let minimumBitrateScale = 0.25
@@ -76,6 +84,7 @@ final class Congestion {
         fragmentLoss = seed
         frameLoss = 0
         safety = 1
+        frameRateScale = 1
         bitrateScale = 1
         hasMeasurement = false
         cleanWindows = 0
@@ -120,25 +129,34 @@ final class Congestion {
             cleanWindows = 0
         }
 
-        // The same signal on the rate. Slower than the parity loop on purpose:
-        // a rebuilt encoder costs a keyframe, and parity is the cheaper answer
-        // to the same problem.
+        // The same signal on delivery. Cadence pays first. Cutting bitrate at
+        // a fixed high frame rate starves every picture; fewer pictures at the
+        // same per-picture budget stays legible. Bitrate is reduced only once
+        // cadence is already at its floor. Both are applied only when the
+        // caller enabled adaptive mode; pinned sessions still run at their
+        // configured rate and budget.
         if observedFrameLoss > Self.targetFrameLoss * 5 {
-            bitrateScale = max(Self.minimumBitrateScale, bitrateScale * 0.85)
+            if frameRateScale > Self.minimumFrameRateScale {
+                frameRateScale = max(Self.minimumFrameRateScale, frameRateScale * 0.85)
+            } else {
+                bitrateScale = max(Self.minimumBitrateScale, bitrateScale * 0.85)
+            }
             raiseWindows = 0
         } else if observedFrameLoss > Self.targetFrameLoss {
-            bitrateScale = max(Self.minimumBitrateScale, bitrateScale * 0.95)
+            if frameRateScale > Self.minimumFrameRateScale {
+                frameRateScale = max(Self.minimumFrameRateScale, frameRateScale * 0.95)
+            } else {
+                bitrateScale = max(Self.minimumBitrateScale, bitrateScale * 0.95)
+            }
             raiseWindows = 0
         } else if dropped == 0 {
             raiseWindows += 1
-            // Five clean windows, five percent. Ten windows took so long to
-            // walk back up that a link which lost capacity for one second
-            // stayed under-used for a minute; climbing faster than this
-            // oscillates, because every overshoot costs a burst of lost
-            // frames. Against a modelled queue, this is the rate that reaches
-            // the capacity and holds it.
             if raiseWindows >= 5 {
-                bitrateScale = min(1, bitrateScale * 1.05)
+                if frameRateScale < 1 {
+                    frameRateScale = min(1, frameRateScale * 1.08)
+                } else {
+                    bitrateScale = min(1, bitrateScale * 1.05)
+                }
                 raiseWindows = 0
             }
         } else {
@@ -162,6 +180,16 @@ final class Congestion {
         // time recovering from 100% parity than from the loss it was for.
         let want = min(0.5, fragmentLoss * safety)
         return min(1, max(0, keyframe ? want * 1.5 : want))
+    }
+
+    /// The cadence the host should actually deliver. Pinned sessions always
+    /// keep the configured frame rate. Adaptive sessions start there and shed
+    /// pictures only when measured frame loss exceeds target; the encoder's
+    /// configured rate stays the same, so each remaining picture keeps its bits.
+    func targetFrameRate(configured: Int, adaptive: Bool) -> Int {
+        guard configured > 0 else { return configured }
+        guard adaptive else { return configured }
+        return max(1, Int((Double(configured) * frameRateScale).rounded()))
     }
 
     /// The bitrate to configure the encoder with: the profile's number, less
