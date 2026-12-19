@@ -78,10 +78,17 @@ final class AudioSource: NSObject, SCStreamOutput, SCStreamDelegate {
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer,
                 of type: SCStreamOutputType) {
         guard type == .audio, sampleBuffer.isValid else { return }
+        // A retired stream can deliver buffered samples while stopCapture is
+        // still in flight. Only the currently published stream may feed the
+        // session; otherwise old audio can enter a new client's AudioPipe.
+        stateLock.lock(); let current = self.stream === stream; stateLock.unlock()
+        guard current else { return }
         onAudio?(sampleBuffer)
     }
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {
+        stateLock.lock(); let current = self.stream === stream; stateLock.unlock()
+        guard current else { return }
         onError?(error)
     }
 }
