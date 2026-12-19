@@ -177,6 +177,14 @@ final class ClipboardSync {
     /// Called when the local pasteboard changed for a reason we did not cause.
     var onCopy: ((ClipboardPayload) -> Void)?
 
+    /// True for remote peers. A client connected on the local network sets
+    /// this false so dz does not race Apple's native Universal Clipboard.
+    let automatic: Bool
+
+    init(automatic: Bool = true) {
+        self.automatic = automatic
+    }
+
     private let pasteboard = NSPasteboard.general
     private var timer: DispatchSourceTimer?
     private var lastSeenChange = -1
@@ -193,6 +201,7 @@ final class ClipboardSync {
     private let queue = DispatchQueue(label: "dz.clipboard")
 
     func start(interval: TimeInterval = 0.1) {
+        guard automatic else { return }
         guard timer == nil else { return }
         lastSeenChange = pasteboard.changeCount
         let timer = DispatchSource.makeTimerSource(queue: queue)
@@ -257,6 +266,7 @@ final class ClipboardSync {
 
     /// Writes a remote clip without sending it back out again.
     func apply(_ payload: ClipboardPayload) {
+        guard automatic else { return }
         queue.async { [weak self] in
             guard let self else { return }
             let item = self.read()

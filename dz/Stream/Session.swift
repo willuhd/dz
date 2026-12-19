@@ -1431,7 +1431,7 @@ final class ClientSession {
     private let control: ControlChannel
     private let receiveQueue = DispatchQueue(label: "dz.receive", qos: .userInteractive)
     private let display = try? DisplayConverter()
-    private let clipboard = ClipboardSync()
+    private let clipboard: ClipboardSync
     private let coalescer = InputCoalescer()
     private let audioDecoder = try? OpusDecoder()
     private let audioPlayer = AudioPlayer()
@@ -1567,6 +1567,13 @@ final class ClientSession {
          audioPort: UInt16 = 47902,
          clipboardPort: UInt16 = 47903) throws {
         self.requestedSettings = try settings.validated()
+        // Near the other Mac, Apple's Universal Clipboard already synchronises
+        // this pasteboard. Do not run dz's second automatic writer there; on
+        // the remote tailnet/Internet path keep clipboard sync on. The local
+        // decision is final: a nearby client neither exports local copies nor
+        // applies remote clips, so a host cannot overwrite its pasteboard.
+        let nearPeer = channel.remoteIPv4.map(NetworkAddress.isLocalNetworkIPv4) ?? false
+        self.clipboard = ClipboardSync(automatic: !nearPeer)
         self.decoder = try AV1Decoder()
         self.receiver = try VideoReceiver(port: videoPort)
         // A port that will not bind is not a reason to lose the session: the

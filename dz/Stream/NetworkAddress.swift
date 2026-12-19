@@ -27,4 +27,21 @@ enum NetworkAddress {
         guard inet_ntop(AF_INET, &address, &text, socklen_t(INET_ADDRSTRLEN)) != nil else { return nil }
         return String(cString: text)
     }
+
+    /// RFC1918, link-local and loopback are the networks on which nearby Macs
+    /// usually have Universal Clipboard/Handoff active. Tailnet 100.64/10 is
+    /// deliberately NOT local here: that is dz's remote-use case where its own
+    /// clipboard sync should stay on. This is a policy predicate, not a
+    /// security boundary.
+    static func isLocalNetworkIPv4(_ address: String) -> Bool {
+        let parts = address.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 4 else { return false }
+        let n = parts.compactMap { UInt8($0) }
+        guard n.count == 4 else { return false }
+        if n[0] == 10 || n[0] == 127 { return true }
+        if n[0] == 172, (16...31).contains(Int(n[1])) { return true }
+        if n[0] == 192, n[1] == 168 { return true }
+        if n[0] == 169, n[1] == 254 { return true }
+        return false
+    }
 }

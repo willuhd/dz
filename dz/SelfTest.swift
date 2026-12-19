@@ -2006,7 +2006,13 @@ enum SelfTest {
         let safeDrag = InputInjector.sanitised(drag)
         _ = Int64(safeDrag.dx)
         _ = Int64(safeDrag.dy)
-        say("  " + (ok ? "PASS" : "CHECK FAILED") + ": frame-index wrap, metadata, parity bound and finite input clamps")
+        let local = ["192.168.3.46", "10.0.0.2", "172.16.5.1", "169.254.1.2", "127.0.0.1"]
+        let remote = ["100.64.10.10", "8.8.8.8", "172.32.0.1", "not-an-ip"]
+        if !local.allSatisfy(NetworkAddress.isLocalNetworkIPv4)
+            || remote.contains(where: NetworkAddress.isLocalNetworkIPv4) {
+            fail("local-network clipboard policy misclassified an address")
+        }
+        say("  " + (ok ? "PASS" : "CHECK FAILED") + ": frame-index wrap, metadata, parity bound, finite input clamps and local-peer policy")
         return ok
     }
 

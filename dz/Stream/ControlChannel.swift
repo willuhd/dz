@@ -36,6 +36,8 @@ final class ControlChannel {
     /// Host side: called with the address a freshly connected client should
     /// receive video at.
     var onConnected: ((String) -> Void)?
+    /// The numeric IPv4 this outgoing channel was opened to; nil on listeners.
+    private(set) var remoteIPv4: String?
 
     private var listenFd: Int32 = -1
     private var connFd: Int32 = -1
@@ -70,6 +72,7 @@ final class ControlChannel {
             Darwin.close(fd)
             throw ControlError.address(host)
         }
+        remoteIPv4 = resolved
         // Connect with a deadline. A blocking connect to a name that resolves
         // but never answers sat on the caller for as long as the kernel kept
         // retrying, which froze the interface when that caller was the main
