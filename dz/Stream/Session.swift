@@ -158,6 +158,22 @@ final class HostSession {
     private var windowFrames = 0
     private var lastBytesSent = 0
     private var lastFrameSignature: UInt64 = 0
+    /// Real-session diagnostics, never read by a control decision. The sender
+    /// tick prints what the host actually did in the last second so a report of
+    /// "it reconnects at high FPS" can be told apart from a pacer, encoder or
+    /// network limit without guessing. All guarded by stateLock.
+    private var encodeWorkNanos: UInt64 = 0
+    private var encodeFailures = 0
+    private var keyframeRequests = 0
+    private var keyframesEncoded = 0
+    private var lastTickFramesSent = 0
+    private var lastTickEncodeNanos: UInt64 = 0
+    private var lastTickEncodeFailures = 0
+    private var lastTickKeyframeRequests = 0
+    private var lastTickKeyframesEncoded = 0
+    private var lastTickSkippedBusy = 0
+    private var lastTickSkippedCadence = 0
+    private var lastTickSkippedIdentical = 0
     /// The newest captured frame waiting for the encoder, and whether the
     /// worker is already running.
     private var pendingFrame: CVPixelBuffer?
@@ -295,6 +311,10 @@ final class HostSession {
             case .configure(let requested):
                 self.acceptConfiguration(requested)
             case .requestKeyframe:
+                // Counted for the diagnostic tick before the encoder sees it:
+                // requests answered by a keyframe, and requests that never
+                // become one, are different failures.
+                self.stateLock.lock(); self.keyframeRequests += 1; self.stateLock.unlock()
                 self.encodeQueue.async { self.encoder?.requestKeyframe() }
             case .audio:
                 break
@@ -394,9 +414,38 @@ final class HostSession {
                                      framesSkipped: self.framesSkipped,
                                      targetFps: self.settings.frameRate,
                                      timestampMicros: DispatchTime.now().uptimeNanoseconds / 1000)
-            stats.fecOverhead = self.congestion.overhead(keyframe: false)
+            let parity = self.congestion.overhead(keyframe: false)
+            stats.fecOverhead = parity
             stats.targetBitrate = self.appliedBitrate
+            // Presentation rate, encode cost, skips by cause and refresh
+            // traffic, as the host itself measured them. Diagnostics only.
+            let sent = self.framesSent
+            let sentDelta = max(0, sent - self.lastTickFramesSent)
+            self.lastTickFramesSent = sent
+            let workDelta = self.encodeWorkNanos >= self.lastTickEncodeNanos
+                ? self.encodeWorkNanos - self.lastTickEncodeNanos : 0
+            self.lastTickEncodeNanos = self.encodeWorkNanos
+            let failuresDelta = self.encodeFailures - self.lastTickEncodeFailures
+            self.lastTickEncodeFailures = self.encodeFailures
+            let requestsDelta = self.keyframeRequests - self.lastTickKeyframeRequests
+            self.lastTickKeyframeRequests = self.keyframeRequests
+            let keyframesDelta = self.keyframesEncoded - self.lastTickKeyframesEncoded
+            self.lastTickKeyframesEncoded = self.keyframesEncoded
+            let busyDelta = self.skippedBusy - self.lastTickSkippedBusy
+            self.lastTickSkippedBusy = self.skippedBusy
+            let cadenceDelta = self.skippedCadence - self.lastTickSkippedCadence
+            self.lastTickSkippedCadence = self.skippedCadence
+            let identicalDelta = self.skippedIdentical - self.lastTickSkippedIdentical
+            self.lastTickSkippedIdentical = self.skippedIdentical
+            let meanEncodeMs = sentDelta > 0 ? Double(workDelta) / Double(sentDelta) / 1_000_000 : 0
+            let targetFps = self.settings.frameRate
+            let encoderKbps = self.appliedBitrate / 1000
             self.stateLock.unlock()
+            let tick = String(format: "dz: host tick target=%dfps encoded=%.1ffps work=%.2fms wire=%.2fMbps encoder=%dkbps parity=%.3f skipBusy=%d skipCadence=%d skipSame=%d kfReq=%d kfEnc=%d encFail=%d",
+                              targetFps, fps, meanEncodeMs, mbps, encoderKbps, parity,
+                              busyDelta, cadenceDelta, identicalDelta,
+                              requestsDelta, keyframesDelta, failuresDelta)
+            NSLog("%@", tick)
             _ = channel.send(stats: stats)
             // The same tick, the same second: whether the audio path the panel
             // was told about is real. Nothing else looks, and nothing else can.
@@ -1173,6 +1222,7 @@ final class HostSession {
         lastEncodeAt = Date()
 
         lastEncodeMicros = nowMicros
+        let workStarted = DispatchTime.now().uptimeNanoseconds
         do {
             let converted = try converter.convert(buffer)
             guard let frame = I420Frame(converted) else { return }
@@ -1183,6 +1233,7 @@ final class HostSession {
             // disagree as soon as a frame is dropped, and then the doubled
             // parity lands on delta frames while the real keyframe gets none.
             let keyframe = currentEncoder.lastPacketWasKeyframe
+            let workElapsed = DispatchTime.now().uptimeNanoseconds &- workStarted
             let stamp = DispatchTime.now().uptimeNanoseconds / 1000
             let sender = currentSender()
             for packet in packets {
@@ -1223,8 +1274,14 @@ final class HostSession {
                 // rather than what was handed over.
             }
             frameIndex &+= 1
-            stateLock.lock(); framesSent += 1; windowFrames += 1; stateLock.unlock()
+            stateLock.lock()
+            encodeWorkNanos &+= workElapsed
+            if keyframe { keyframesEncoded += 1 }
+            framesSent += 1
+            windowFrames += 1
+            stateLock.unlock()
         } catch {
+            stateLock.lock(); encodeFailures += 1; stateLock.unlock()
             NSLog("dz: encode failed: %@", "\(error)")
         }
     }
@@ -1307,6 +1364,10 @@ private struct PendingDisplay {
 }
 
 final class ClientSession {
+    /// Real-session timing log, opt-in. Set DZ_DIAG=1 when launching both ends
+    /// to print one client tick a second from the frame timestamps the path
+    /// already records. It changes no queue, clock or presentation decision.
+    private static let diagnosticsEnabled = ProcessInfo.processInfo.environment["DZ_DIAG"] != nil
     private var requestedSettings: StreamSettings
     private var effectiveSettings: StreamSettings?
     private let decoder: AV1Decoder
@@ -1877,7 +1938,50 @@ final class ClientSession {
         let coalesced = framesCoalesced
         coalescedFps = Double(max(0, coalesced - coalescedAtLastSecond))
         coalescedAtLastSecond = coalesced
+        let rttNow = rtt.currentMs
+        let resets = videoResets
+        let dropped = framesDropped
+        let gated = gatedFrames
+        let hostFps = hostStats?.fps ?? 0
+        let hostTargetFps = hostStats?.targetFps ?? 0
         stateLock.unlock()
+        if Self.diagnosticsEnabled {
+            logSecondDiagnostics(rttMs: rttNow, resets: resets, dropped: dropped,
+                                 gated: gated, hostFps: hostFps, hostTargetFps: hostTargetFps)
+        }
+    }
+
+    /// One line a second from the same clocked path the readout uses. Latencies
+    /// are percentiles over the frames that actually reached the display in the
+    /// ring, in milliseconds. decode = arrival to decoded+converted, queue =
+    /// dispatch to main thread, draw = main thread to handed to the layer,
+    /// layer = handed to presentedTime, e2e = arrival to presentedTime on this
+    /// Mac. Host capture and network transit are outside e2e; compare host and
+    /// client ticks to see those. Diagnostic only: reads the ring, changes none
+    /// of the state it measures.
+    private func logSecondDiagnostics(rttMs: Double, resets: Int, dropped: Int,
+                                      gated: Int, hostFps: Double, hostTargetFps: Int) {
+        let completed = recentFrameTraces.filter {
+            $0.arrival > 0 && $0.presented > 0 && $0.handed > 0 && $0.presented >= $0.handed
+        }
+        func milliseconds(_ values: [UInt64]) -> (Double, Double) {
+            guard !values.isEmpty else { return (0, 0) }
+            let sorted = values.sorted()
+            let median = Double(sorted[sorted.count / 2]) / 1000
+            let p95 = Double(sorted[min(sorted.count - 1, Int(Double(sorted.count - 1) * 0.95))]) / 1000
+            return (median, p95)
+        }
+        let decode = milliseconds(completed.filter { $0.decodeEnd >= $0.arrival }.map { $0.decodeEnd - $0.arrival })
+        let queue = milliseconds(completed.filter { $0.mainRan >= $0.dispatch && $0.dispatch > 0 }.map { $0.mainRan - $0.dispatch })
+        let draw = milliseconds(completed.filter { $0.mainRan > 0 && $0.handed >= $0.mainRan }.map { $0.handed - $0.mainRan })
+        let layer = milliseconds(completed.map { $0.presented - $0.handed })
+        let e2e = milliseconds(completed.map { $0.presented - $0.arrival })
+        let line = String(format: "dz: client tick decoded=%.1ffps presented=%.1ffps coalesced=%.1ffps host=%.1f/%.0ffps rtt=%.1fms resets=%d dropped=%d gated=%d traces=%d decode=%.1f/%.1fms queue=%.1f/%.1fms draw=%.1f/%.1fms layer=%.1f/%.1fms e2e=%.1f/%.1fms (p50/p95)",
+                          receivedFps, presentedFps, coalescedFps, hostFps, Double(hostTargetFps),
+                          rttMs, resets, dropped, gated, completed.count,
+                          decode.0, decode.1, queue.0, queue.1, draw.0, draw.1,
+                          layer.0, layer.1, e2e.0, e2e.1)
+        NSLog("%@", line)
     }
 
     /// The four counters as one reading, so a reader on another thread cannot
@@ -1957,12 +2061,19 @@ final class ClientSession {
         // The host sends at least one frame a second, so silence this long
         // cannot mean "nothing changed". The allowance grows with the measured
         // round trip, since a slow link legitimately takes longer.
-        let patience = Self.patience(rttMs: rtt.currentMs)
+        let rttNow = rtt.currentMs
+        let patience = Self.patience(rttMs: rttNow)
         // A gate that never opens is a dead stream with a polite mask: it is
         // still worth one real reset if the keyframe never comes.
         let gatedFor = awaitingSince.map { now.timeIntervalSince($0) } ?? 0
         let silent = idle > patience || gatedFor > 2
-        let producing = (hostStats?.fps ?? 0) > 0.5
+        let hostFps = hostStats?.fps ?? 0
+        let producing = hostFps > 0.5
+        let drops = framesDropped
+        let gated = gatedFrames
+        let shown = framesPresented
+        let resetNumber = videoResets + 1
+        let backoffUsed = recoveryBackoff
         if silent, due, producing {
             nextRecoveryAt = now.addingTimeInterval(recoveryBackoff)
             recoveryBackoff = min(recoveryBackoff * 2, 4)
@@ -1970,6 +2081,13 @@ final class ClientSession {
         }
         stateLock.unlock()
         guard silent, due, producing else { return }
+        let why: String
+        if idle > patience, gatedFor > 2 { why = "idle+gate" }
+        else if idle > patience { why = "idle" }
+        else { why = "gate" }
+        let report = String(format: "dz: recovery reset #%d because %@: silence=%.2fs gate=%.2fs patience=%.2fs rtt=%.1fms host=%.1ffps dropped=%d gated=%d presented=%d backoff=%.1fs; asking keyframe",
+                            resetNumber, why, idle, gatedFor, patience, rttNow, hostFps,
+                            drops, gated, shown, backoffUsed)
         // A blank slate, not another patch on a broken sequence: forget the
         // frames that never arrived and take the next one as the start.
         DispatchQueue.main.async { [weak self] in
@@ -1977,7 +2095,7 @@ final class ClientSession {
         }
         stateLock.lock(); pendingReset = true; stateLock.unlock()
         _ = control.sendRequestKeyframe()
-        NSLog("dz: video silent for %.1fs, asking for a fresh start", idle)
+        NSLog("%@", report)
     }
 
     /// Asks the host for a keyframe, at most four times a second.

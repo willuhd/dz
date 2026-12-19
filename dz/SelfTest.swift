@@ -5101,6 +5101,9 @@ enum SelfTest {
             Thread.sleep(forTimeInterval: steadySeconds + 2.5)
             gate.lock(); finished = true; gate.unlock()
 
+            // Run the real readout tick once so DZ_DIAG's client diagnostic is
+            // exercised on these measured frames, not only compiled.
+            session.noteSecond()
             let traces = session.recentFrameTraces
             let total = session.frameCounts
             let before = steady ?? (0, 0, 0, 0)
