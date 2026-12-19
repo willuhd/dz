@@ -25,6 +25,10 @@
 // this app needs are applied here.
 static inline void dz_opus_tune(OpusEncoder *enc, opus_int32 bitrate) {
     opus_encoder_ctl(enc, OPUS_SET_BITRATE(bitrate));
+    // Constant bitrate, as Sunshine configures Opus. VBR lets packets expand
+    // during transients, changing the packetisation latency and wire cost of
+    // an interactive audio path for no benefit at these low bitrates.
+    opus_encoder_ctl(enc, OPUS_SET_VBR(0));
     opus_encoder_ctl(enc, OPUS_SET_INBAND_FEC(1));
     opus_encoder_ctl(enc, OPUS_SET_PACKET_LOSS_PERC(10));
     opus_encoder_ctl(enc, OPUS_SET_SIGNAL(OPUS_SIGNAL_MUSIC));
