@@ -633,7 +633,11 @@ final class AudioSender {
     private var to = sockaddr_in()
     /// Datagrams the socket took, and ones it refused. Written on the audio
     /// queue by send(), read on the stats queue by judgeAudioPath(); behind a
-    /// lock so the liveness verdict is not a data race.
+    /// lock so the liveness verdict is not a data race. The same lock owns fd
+    /// and the sockaddr during send/close: the stats queue could close this
+    /// sender while the audio queue was inside sendto, leaving it writing to a
+    /// closed (and possibly reused) descriptor. sendto on this UDP socket is
+    /// non-blocking in practice, so holding the lock across it is bounded.
     private var sentCount = 0
     private var failedCount = 0
     private let statLock = NSLock()
@@ -668,8 +672,9 @@ final class AudioSender {
     /// worth counting rather than pretending.
     @discardableResult
     func send(_ packet: AudioPacket) -> Bool {
-        guard fd >= 0 else { statLock.lock(); failedCount += 1; statLock.unlock(); return false }
         let datagram = packet.encoded()
+        statLock.lock(); defer { statLock.unlock() }
+        guard fd >= 0 else { failedCount += 1; return false }
         var written = -1
         datagram.withUnsafeBytes { raw in
             guard let base = raw.baseAddress else { return }
@@ -681,7 +686,6 @@ final class AudioSender {
                 }
             }
         }
-        statLock.lock(); defer { statLock.unlock() }
         guard written == datagram.count else { failedCount += 1; return false }
         sentCount += 1
         return true
@@ -690,6 +694,7 @@ final class AudioSender {
     func send(_ packets: [AudioPacket]) { for packet in packets { send(packet) } }
 
     func close() {
+        statLock.lock(); defer { statLock.unlock() }
         if fd >= 0 { Darwin.close(fd); fd = -1 }
     }
 
