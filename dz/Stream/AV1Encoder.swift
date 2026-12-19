@@ -93,9 +93,9 @@ final class AV1Encoder {
     /// the count (.agents/tmp/p3, fdc17f9).
     ///
     /// The premise was "the request path is the fast path, so the period only
-    /// bites when a request cannot be served". Measured (.agents/tmp/k1), the
-    /// request is fast to ask and does not deliver a refresh: the keyframe that
-    /// answers `requestKeyframe` is a genuine IDR - the packet is
+    /// bites when a request cannot be served". Measured (.agents/tmp/k1) on the
+    /// unpatched library, the request was fast to ask and did not deliver a
+    /// refresh: the keyframe that answered `requestKeyframe` was a genuine IDR - the packet is
     /// EB_AV1_KEY_PICTURE and a fresh dav1d decodes it alone - coded at the
     /// worst QP the rate controller allows. QP 59, 95,408 bytes, 20.88 dB
     /// against the 48.04 dB the stream holds at 1080p; QP 63, 2,132 bytes,
@@ -114,24 +114,31 @@ final class AV1Encoder {
     /// 1280x720 (p3 read 15.5), and 2,116 bytes / 8.97 dB against 2,132 bytes /
     /// 9.15 dB on the dense 1080p run. Nearly fine at 360p, destroyed at 1080p.
     /// The packet is byte-identical at a 5 s and a 10 s period, so it pre-dates
-    /// the stretch: reverting the period does not fix it, it withdraws the
-    /// assumption that a request can stand in for it.
+    /// the stretch: reverting the period did not fix it, it withdrew the
+    /// assumption that a request could stand in for it while the library was
+    /// unpatched.
     ///
-    /// "8 ms" was never the right frame either. The periodic intra at this
-    /// profile is 1,083,251 bytes - 1.08 s of an 8 Mbps link once the pacer
-    /// spreads it over its wire time (3f90c7b) - and a requested intra that
-    /// compressed properly is 1.0-1.2 s. A usable refresh cannot arrive faster
-    /// than about a second here, so the periodic intra is the only switch known
-    /// to produce a picture at the stream's quality, the period IS the outage
-    /// bound, and 10 s doubles it.
+    /// The defect above was in the pinned SVT-AV1 library, and dz now carries
+    /// the measured fix as scripts/patches/svt-av1-3.1.2-on-demand-keyframe-
+    /// quality.patch; scripts/build-codecs.sh applies it and rebuilds a stale
+    /// library. The one line makes an off-schedule intra take the scheduled
+    /// intra's rate-control branch. Measured at this profile, the requested
+    /// keyframe is 993,106 bytes and 48.39 dB instead of 95,408 bytes and
+    /// 20.88 dB; on the dense source it is 1,241,354 bytes at stream quality
+    /// instead of 2,132 bytes at 9.15 dB. The self test asks for the picture
+    /// and scores it, so a rebuild without the patch turns it red.
     ///
-    /// The 836 kbps is real and is not dismissed: take it again once a requested
-    /// intra is usable. A one-line SVT patch does that and is measured at
-    /// .agents/tmp/k1 - `rc->this_key_frame_forced = pcs->picture_number != 0;`
-    /// gives 993,106 bytes / QP 11 / 48.39 dB at 1080p and 45.81 dB where the
-    /// dense source's stream sits at 43.76, within 0.2-1.9 dB of the stream -
-    /// but it means a patch file for the pinned library and a codec rebuild for
-    /// every checkout. That is a standing decision, not this commit's lane.
+    /// "8 ms" was never the right frame, though. The periodic intra at this
+    /// profile is 1,083,251 bytes - about 1.08 s of an 8 Mbps link once the
+    /// pacer spreads it over its wire time (3f90c7b) - and a good requested
+    /// intra is 1.0-1.2 s. A usable refresh cannot arrive faster than about a
+    /// second here. The 5 s period stays the outage bound for a request that
+    /// is lost or cannot be served while such a frame occupies the wire; the
+    /// working request path is a recovery tool, not a reason to remove it yet.
+    ///
+    /// The 836 kbps saving from a 10 s period is real and is not dismissed;
+    /// take it in a separate measured change now that a request refreshes at
+    /// the stream's quality. It is not bundled with the patch.
     ///
     /// A constant, not a setting. Nothing in the measurement wants another value
     /// for another profile: the cost of one intra does not depend on how often

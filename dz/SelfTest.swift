@@ -45,6 +45,7 @@ enum SelfTest {
         if !audioPathTest() { failures += 1 }
         if !inputCodecTest() { failures += 1 }
         if !keyframeTest() { failures += 1 }
+        if !requestedKeyframeQualityTest() { failures += 1 }
         if !intraPeriodTest() { failures += 1 }
         if !renderTest() { failures += 1 }
         if !qualityTest() { failures += 1 }
@@ -1925,17 +1926,139 @@ enum SelfTest {
         }
     }
 
+    // MARK: - the quality of an on-demand keyframe
+
+    /// A synthetic page of scrolling text bars: the source on which the SVT
+    /// rate-controller defect reproduced at 1080p (.agents/tmp/k1).
+    private struct KeyframeDesk {
+        let width: Int
+        let height: Int
+        private let pageRows = 540
+        private let page: [UInt8]
+        private let lumaBytes: Int
+        private let chromaBytes: Int
+
+        init(width: Int, height: Int) {
+            self.width = width
+            self.height = height
+            lumaBytes = width * height
+            chromaBytes = (width / 2) * (height / 2)
+            var rows = [UInt8](repeating: 0, count: width * 540)
+            for y in 0..<540 {
+                let inText = (y % 18) >= 2 && (y % 18) <= 15
+                let indent = 30 + (y / 18 * 37) % max(1, width / 4)
+                let right = width - max(2, width / 40)
+                for x in 0..<width {
+                    var value: UInt8 = 236
+                    if x < 24 {
+                        value = 40
+                    } else if inText, x > indent, x < right {
+                        value = ((x &+ y &* 3) % 5 == 0) ? 20 : 236
+                    }
+                    rows[y * width + x] = value
+                }
+            }
+            page = rows
+        }
+
+        /// The page scrolled two rows per picture, neutral chroma.
+        func frame(_ index: Int) -> [UInt8] {
+            var out = [UInt8](repeating: 128, count: lumaBytes + chromaBytes * 2)
+            let offset = (index * 2) % pageRows
+            out.withUnsafeMutableBufferPointer { destination in
+                page.withUnsafeBufferPointer { source in
+                    for y in 0..<height {
+                        let from = ((y + offset) % pageRows) * width
+                        (destination.baseAddress! + y * width)
+                            .update(from: source.baseAddress! + from, count: width)
+                    }
+                }
+            }
+            return out
+        }
+    }
+
+    /// The encoder must emit a keyframe when asked, and the picture must be
+    /// usable. The presence check in keyframeTest passed on a build whose
+    /// requested intra was a real AV1 keyframe coded at QP 59-63: 20.88 dB
+    /// against a ~48 dB stream at 1080p. This test decodes the stream in order
+    /// and scores the requested picture against the frame that was fed in. It
+    /// fails on the unpatched SVT-AV1 and passes only with the tracked patch.
+    private static func requestedKeyframeQualityTest() -> Bool {
+        do {
+            var settings = StreamSettings()
+            settings.width = 1920
+            settings.height = 1080
+            settings.frameRate = 75
+            settings.bitrate = 8_000_000
+            settings.preset = 10
+            settings.rateControl = .cbr
+            settings.fecOverhead = 0
+            let clean = try settings.validated()
+            let encoder = try AV1Encoder(settings: clean)
+            let decoder = try AV1Decoder()
+            let desk = KeyframeDesk(width: clean.width, height: clean.height)
+            let askAt = 200
+            let pictures = 202
+            var requested: Double?
+            var baseline: [Double] = []
+            var decoded = 0
+
+            for index in 0..<pictures {
+                if index == askAt { encoder.requestKeyframe() }
+                var source = desk.frame(index)
+                let packets = try source.withUnsafeMutableBytes {
+                    try encoder.encode(i420: $0.baseAddress!)
+                }
+                let wasKeyframe = encoder.lastPacketWasKeyframe
+                if index == askAt, !wasKeyframe {
+                    say("  FAIL: keyframe quality: no keyframe was produced on demand")
+                    return false
+                }
+                for packet in packets {
+                    guard let picture = try decoder.decode(packet) else { continue }
+                    decoded += 1
+                    guard let score = lumaPSNR(source: source, decoded: picture,
+                                               width: clean.width, height: clean.height) else { continue }
+                    if index == askAt {
+                        requested = score
+                    } else if index > 0, abs(index - askAt) > 30 {
+                        baseline.append(score)
+                    }
+                }
+            }
+
+            guard let requested, baseline.count > 100 else {
+                say("  FAIL: keyframe quality: only \(decoded) pictures decoded, baseline \(baseline.count)")
+                return false
+            }
+            let sorted = baseline.sorted()
+            let median = sorted[sorted.count / 2]
+            let floor = max(36.0, median - 6.0)
+            say(String(format: "  keyframe quality: requested %.2f dB, stream median %.2f dB (floor %.2f)",
+                       requested, median, floor))
+            guard requested >= floor else {
+                say("  FAIL: keyframe quality: the requested intra is below the stream by more than 6 dB")
+                return false
+            }
+            return true
+        } catch {
+            say("  FAIL: keyframe quality: " + String(describing: error))
+            return false
+        }
+    }
+
     // MARK: - the periodic intra
 
     /// The period, proved by counting instead of by trusting the number that
     /// went into the encoder.
     ///
     /// `intraPeriodSeconds` bounds how long a client waits for a usable
-    /// refresh - the periodic intra is the only one that produces a picture at
-    /// the stream's quality, which is why it is the bound and not a fallback
-    /// (see AV1Encoder.intraPeriodSeconds) - and nothing else here would notice
-    /// it going wrong: the picture still arrives, just later than the recovery
-    /// design assumes. SVT places the periodic intra where
+    /// refresh when an on-demand request is lost or cannot be served. Since the
+    /// tracked SVT patch a requested intra is usable too (the quality test
+    /// below proves it); the periodic one is still the unconditional floor.
+    /// Nothing else here would notice the period going wrong, because the
+    /// picture still arrives, just later than recovery assumes. SVT places the periodic intra where
     /// `picture_number % (intra_period_length + 1) == 0`, so the distance
     /// between two of them is one more than the number the encoder was handed.
     /// That off-by-one is asserted rather than assumed - it is a frame of the
