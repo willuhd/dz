@@ -2460,10 +2460,14 @@ enum SelfTest {
             let stats = playout.stats
             var decoded = 0
             var samples = 0
+            var concealed = 0
             if let decoder = try? OpusDecoder() {
                 for frame in delivered where (try? decoder.decode(frame)) != nil {
                     decoded += 1
                     samples += frameSamples
+                }
+                if let lost = try? decoder.conceal() {
+                    concealed = lost.count
                 }
             }
             sender.close()
@@ -2489,9 +2493,9 @@ enum SelfTest {
                 say("  FAIL: audio path: a parity shard named the wrong block")
                 ok = false
             }
-            if decoded != frames.count || samples != frames.count * frameSamples {
+            if decoded != frames.count || samples != frames.count * frameSamples || concealed != frameSamples * Int(AudioSettings.channels) {
                 say("  FAIL: audio path: " + String(decoded) + " frames decoded to "
-                    + String(samples) + " samples")
+                    + String(samples) + " samples, concealment produced " + String(concealed))
                 ok = false
             }
         } catch {
