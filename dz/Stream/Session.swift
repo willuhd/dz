@@ -163,14 +163,6 @@ final class HostSession {
     /// "it reconnects at high FPS" can be told apart from a pacer, encoder or
     /// network limit without guessing. All guarded by stateLock.
     private var encodeWorkNanos: UInt64 = 0
-    /// Smoothed convert+encode wall time. Once three pictures have been
-    /// measured, the host stops aiming above what that cost can sustain: a
-    /// software AV1 encoder slower than the configured interval otherwise
-    /// saturates cores, queues captures and starves input for a frame rate it
-    /// is not actually delivering. Pinned bitrate stays the user's; cadence
-    /// honours the configured FPS as a ceiling rather than a promise.
-    private var encodeWorkAverageMs: Double = 0
-    private var encodeWorkSamples = 0
     private var encodeFailures = 0
     private var keyframeRequests = 0
     private var keyframesEncoded = 0
@@ -295,27 +287,6 @@ final class HostSession {
         return state
     }
 
-    /// How many pictures per second the measured encoder work can sustain with
-    /// 20% headroom for capture variance. Pure so the policy is testable.
-    static func capacityFrameRate(meanEncodeMs: Double, desired: Int) -> Int {
-        guard desired > 0, meanEncodeMs.isFinite, meanEncodeMs > 0 else { return max(1, desired) }
-        let sustainable = Int(1_000_000 / (meanEncodeMs * 1.20 * 1000))
-        return max(1, min(desired, sustainable))
-    }
-
-    /// Effective cadence under the stateLock: link adaptation chooses a
-    /// desired rate, then host encode capacity caps it when measurements exist.
-    private func effectiveTargetFPSLocked(configured: Int, adaptive: Bool) -> Int {
-        let desired = congestion.targetFrameRate(configured: configured, adaptive: adaptive)
-        guard encodeWorkSamples >= 3 else { return desired }
-        return Self.capacityFrameRate(meanEncodeMs: encodeWorkAverageMs, desired: desired)
-    }
-
-    private func resetEncodeCapacityLocked() {
-        encodeWorkAverageMs = 0
-        encodeWorkSamples = 0
-    }
-
     private func currentSender() -> VideoSender? {
         senderLock.lock(); defer { senderLock.unlock() }
         return sender
@@ -434,7 +405,7 @@ final class HostSession {
             self.lastBytesSent = self.bytesSent
             let mbps = Double(byteDelta) * 8 / 1_000_000
             self.measuredMbps = mbps
-            let targetFps = self.effectiveTargetFPSLocked(
+            let targetFps = self.congestion.targetFrameRate(
                 configured: self.settings.frameRate, adaptive: self.settings.adaptive)
             var stats = SessionStats(role: "host",
                                      fps: fps,
@@ -608,7 +579,6 @@ final class HostSession {
             // pictures still go out and it does not deinit with one outstanding.
             _ = try? self.encoder?.finish()
             self.encoder = replacement
-            self.stateLock.lock(); self.resetEncodeCapacityLocked(); self.stateLock.unlock()
             self.applyPacing(next)
             // Then the parity. applyPacing has just re-seeded the pacer with the
             // PROFILE's ratio, which is not what the next frames are built with,
@@ -939,7 +909,6 @@ final class HostSession {
                 // first link report whose parity moves the target by more than
                 // the keyframe a rebuild costs. See Congestion.bitrate.
                 self.appliedBitrate = accepted.bitrate
-                self.resetEncodeCapacityLocked()
                 self.congestion.reset(profileOverhead: accepted.fecOverhead)
                 self.stateLock.unlock()
                 NSLog("dz: sharing display %u at %dx%d, pointer mapped into %@",
@@ -1238,8 +1207,8 @@ final class HostSession {
         let active = configured && captureGeneration == generation
         let currentSettings = settings
         let currentEncoder = encoder
-        let targetFps = effectiveTargetFPSLocked(configured: currentSettings.frameRate,
-                                                  adaptive: currentSettings.adaptive)
+        let targetFps = congestion.targetFrameRate(configured: currentSettings.frameRate,
+                                                   adaptive: currentSettings.adaptive)
         stateLock.unlock()
         guard active, currentSender() != nil, let currentEncoder else { return }
         pacer?.retune(frameRate: Double(targetFps))
@@ -1341,9 +1310,6 @@ final class HostSession {
             frameIndex &+= 1
             stateLock.lock()
             encodeWorkNanos &+= workElapsed
-            let workMs = Double(workElapsed) / 1_000_000
-            encodeWorkAverageMs = encodeWorkSamples == 0 ? workMs : encodeWorkAverageMs * 0.7 + workMs * 0.3
-            encodeWorkSamples += 1
             if keyframe { keyframesEncoded += 1 }
             framesSent += 1
             windowFrames += 1
