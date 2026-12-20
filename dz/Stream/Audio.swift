@@ -92,6 +92,10 @@ final class OpusEncoder {
 final class OpusDecoder {
     private var decoder: OpaquePointer?
     private var samples: [Int16]
+    /// Duration of the last packet this decoder accepted. 5ms for this build,
+    /// 20ms for an old host. PLC must fill one frame of the peer's duration,
+    /// not always dz's new 5ms constant.
+    private var lastFrameSamples = Int(AudioSettings.frameSamples)
 
     init(bitrate: Int = AudioSettings.bitrate) throws {
         var error: Int32 = 0
@@ -115,7 +119,7 @@ final class OpusDecoder {
     func conceal() throws -> [Int16] {
         guard let decoder else { throw AudioError.decoder(OPUS_BAD_ARG) }
         let decoded = opus_decode(decoder, nil, 0, &samples,
-                                  Int32(AudioSettings.frameSamples), 0)
+                                  Int32(lastFrameSamples), 0)
         guard decoded > 0 else { throw AudioError.decoder(decoded) }
         return Array(samples[0..<(Int(decoded) * Int(AudioSettings.channels))])
     }
@@ -128,6 +132,7 @@ final class OpusDecoder {
                                Int32(Self.maxFrameSamples), 0)
         }
         guard decoded > 0 else { throw AudioError.decoder(decoded) }
+        lastFrameSamples = Int(decoded)
         return Array(samples[0..<(Int(decoded) * Int(AudioSettings.channels))])
     }
 
@@ -493,7 +498,7 @@ struct AudioPacket: Equatable {
         let shardIndex = bytes[7]
         var stamp: UInt64 = 0
         for index in 8..<16 { stamp = stamp << 8 | UInt64(bytes[index]) }
-        guard dataCount > 0 else { return nil }
+        guard dataCount > 0, Int(dataCount) <= AudioWire.blockFrames else { return nil }
         // A data shard sits below the frame count; parity and the close marker
         // sit at or above it.
         if flags.contains(.parity) || flags.contains(.end) {
@@ -755,7 +760,15 @@ struct AudioLiveness: Equatable {
     /// seen" made the first window impossible to pass - a path that had sent
     /// audio and received a report like every other one still counted as a
     /// stall, because nothing can be larger than a number that does not exist.
-    private var lastTotal = 0
+    private var lastTotal: Int
+
+    /// baseline is the client's cumulative total already observed on an earlier
+    /// socket in this session. A mid-session capability renegotiation keeps
+    /// that total, so restarting at zero made the first positive report look
+    /// like growth and falsely confirmed a dead replacement socket.
+    init(baseline: Int = 0) {
+        lastTotal = max(0, baseline)
+    }
 
     /// One window of the judge: the client's running total of datagrams it has
     /// received on its own socket, whether audio went out since the last look,

@@ -193,24 +193,41 @@ final class ControlChannel {
         setNoDelay(client)
 
         lock.lock()
+        // A new client retires the old connection completely. Overwriting the
+        // fd without closing it left the previous reader alive, appending its
+        // bytes into this connection's shared framing buffer.
+        let previous = connFd
         connFd = client
         connectionGeneration &+= 1
         buffer.removeAll()
+        if previous >= 0, previous != client {
+            shutdown(previous, SHUT_RDWR)
+            Darwin.close(previous)
+        }
         lock.unlock()
 
         readLoop(client)
 
+        // Exactly one owner closes each accepted descriptor. A failed writer or
+        // close() may already have closed it through closeLocked; closing the
+        // raw number unconditionally then could close an unrelated reused fd.
         lock.lock()
-        if connFd == client { connFd = -1 }
+        let ownsClose = connFd == client
+        if ownsClose {
+            connFd = -1
+            connectionGeneration &+= 1
+        }
         lock.unlock()
-        Darwin.close(client)
+        if ownsClose { Darwin.close(client) }
     }
 
     /// Client side: reads in the background.
     func startReading() {
         DispatchQueue(label: "dz.control.read", qos: .userInteractive).async { [weak self] in
             guard let self else { return }
+            self.lock.lock()
             let fd = self.connFd
+            self.lock.unlock()
             guard fd >= 0 else { return }
             self.readLoop(fd)
         }
@@ -354,6 +371,10 @@ final class ControlChannel {
             let n = recv(fd, &chunk, chunk.count, 0)
             if n > 0 {
                 lock.lock()
+                // A superseded reader may wake with bytes already in flight.
+                // Only the connection currently installed owns the buffer and
+                // may deliver messages.
+                guard connFd == fd else { lock.unlock(); return }
                 buffer.append(contentsOf: chunk[0..<n])
                 var corrupted = false
                 let messages = ControlFraming.drain(&buffer, corrupted: &corrupted)

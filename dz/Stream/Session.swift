@@ -733,15 +733,14 @@ final class HostSession {
         // socket dead. Locks are never nested: senderLock -> stateLock remains
         // forbidden because HostSession.state reads them in the opposite order.
         senderLock.unlock()
-        // A fresh socket has proved nothing yet. Note the port may not be the same
-        // one the client's report will describe; what matters is that the two
-        // totals it is judged from both start from this moment.
+        // The client's report counter is cumulative for the session. On a
+        // mid-session renegotiation it is already positive; baseline the new
+        // socket at that total instead of zero so only new arrivals confirm it.
         stateLock.lock()
-        clientAudioTotal = 0
         audioSentAtLastLook = 0
         audioReports = 0
         audioReportsAtLastLook = 0
-        audioLiveness = AudioLiveness()
+        audioLiveness = AudioLiveness(baseline: clientAudioTotal)
         stateLock.unlock()
         senderLock.lock()
         audioSender = created
