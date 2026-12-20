@@ -132,13 +132,16 @@ final class AV1Encoder {
     /// profile is 1,083,251 bytes - about 1.08 s of an 8 Mbps link once the
     /// pacer spreads it over its wire time (3f90c7b) - and a good requested
     /// intra is 1.0-1.2 s. A usable refresh cannot arrive faster than about a
-    /// second here. The 5 s period stays the outage bound for a request that
-    /// is lost or cannot be served while such a frame occupies the wire; the
-    /// working request path is a recovery tool, not a reason to remove it yet.
+    /// second here. The periodic intra is still the outage bound when a
+    /// request is lost; now that a request refreshes at stream quality it can
+    /// be spaced further apart without leaving a lost packet unrecoverable.
     ///
-    /// The 836 kbps saving from a 10 s period is real and is not dismissed;
-    /// take it in a separate measured change now that a request refreshes at
-    /// the stream's quality. It is not bundled with the patch.
+    /// The measured saving is why it is 10 s: periodic intras were 20.96% of
+    /// encoded bytes at 5 s and 10.47% at 10 s on the shipped profile, 1672 ->
+    /// 836 kbps of an 8 Mbps budget for the same picture quality. A lost
+    /// request can now be answered by a good on-demand intra instead of the old
+    /// destroyed one, so the rarer periodic refresh trades outage margin for
+    /// roughly 10% more bits for the picture.
     ///
     /// A constant, not a setting. Nothing in the measurement wants another value
     /// for another profile: the cost of one intra does not depend on how often
@@ -146,7 +149,7 @@ final class AV1Encoder {
     /// frame rate and bitrate the app runs at. And SVT cannot invalidate a
     /// reference frame without an intra picture (AUDIT #4 on the board), so the
     /// periodic one cannot be removed, only spaced.
-    static let intraPeriodSeconds = 5
+    static let intraPeriodSeconds = 10
 
     init(settings: StreamSettings,
          tune: Int = AV1Encoder.tune,

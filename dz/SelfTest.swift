@@ -2202,7 +2202,7 @@ enum SelfTest {
         // `AV1Encoder.intraPeriodSeconds`, or this would only restate the
         // constant instead of testing it. Moving the period is meant to turn
         // this red so that it moves here, in the same commit, on purpose.
-        let shippedSeconds = 5
+        let shippedSeconds = 10
         if AV1Encoder.intraPeriodSeconds != shippedSeconds {
             say("  FAIL: periodic intra: the encoder's period is "
                 + String(AV1Encoder.intraPeriodSeconds) + " s, and this test states "
