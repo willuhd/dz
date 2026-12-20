@@ -139,12 +139,19 @@ struct FEC {
         for j in 0..<parity {
             let x = UInt8(j + 1)
             var acc = [UInt8](repeating: 0, count: length)
-            for i in 0..<k {
-                let coefficient = GF256.pow(x, i)
-                if coefficient == 0 { continue }
-                let row = rows[i]
-                let table = GF256.rowTable(coefficient)
-                for b in 0..<length { acc[b] ^= table[Int(row[b])] }
+            acc.withUnsafeMutableBufferPointer { destination in
+                let accPtr = destination.baseAddress!
+                for i in 0..<k {
+                    let coefficient = GF256.pow(x, i)
+                    if coefficient == 0 { continue }
+                    rows[i].withUnsafeBufferPointer { row in
+                        GF256.rowTable(coefficient).withUnsafeBufferPointer { table in
+                            let r = row.baseAddress!
+                            let t = table.baseAddress!
+                            for b in 0..<length { accPtr[b] ^= t[Int(r[b])] }
+                        }
+                    }
+                }
             }
             out.append(Data(acc))
         }
