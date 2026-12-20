@@ -727,8 +727,11 @@ final class HostSession {
                   failedPeer ?? "?", Int(port))
             return
         }
-        audioSender = created
-        audioSenderPort = port
+        // Keep the old sender unpublished until its replacement has a clean
+        // liveness baseline. Installing first let judgeAudioPath snapshot the
+        // new sender's sent=0 against the old totals and could declare a healthy
+        // socket dead. Locks are never nested: senderLock -> stateLock remains
+        // forbidden because HostSession.state reads them in the opposite order.
         senderLock.unlock()
         // A fresh socket has proved nothing yet. Note the port may not be the same
         // one the client's report will describe; what matters is that the two
@@ -740,6 +743,10 @@ final class HostSession {
         audioReportsAtLastLook = 0
         audioLiveness = AudioLiveness()
         stateLock.unlock()
+        senderLock.lock()
+        audioSender = created
+        audioSenderPort = port
+        senderLock.unlock()
         NSLog("dz: audio to %@:%d, off the control stream", peer, Int(port))
     }
 
