@@ -140,11 +140,27 @@ final class StreamView: NSView {
     /// metadata and has no tone-mapping path; EDR here is never picture content.
     private static let sdrColorSpace = CGColorSpace(name: CGColorSpace.sRGB)
 
+    /// macOS 26 replaced wantsExtendedDynamicRangeContent's role with
+    /// preferredDynamicRange and per-layer contentsHeadroom. Merely setting
+    /// the deprecated BOOL NO leaves the newer pathway able to expand a
+    /// drawable to display headroom; on an HDR panel the whole display can
+    /// brighten (up to the panel's 2x EDR range). State SDR on every API macOS
+    /// offers: no legacy EDR, standard dynamic range, zero headroom, no EDR
+    /// metadata, and an explicit sRGB colourspace.
+    static func pinToSDR(_ layer: CAMetalLayer) {
+        layer.wantsExtendedDynamicRangeContent = false
+        layer.colorspace = Self.sdrColorSpace
+        layer.edrMetadata = nil
+        if #available(macOS 26.0, *) {
+            layer.preferredDynamicRange = .standard
+            layer.contentsHeadroom = 0
+        }
+    }
+
     override func makeBackingLayer() -> CALayer {
         let layer = CAMetalLayer()
         layer.isOpaque = true
-        layer.wantsExtendedDynamicRangeContent = false
-        layer.colorspace = Self.sdrColorSpace
+        Self.pinToSDR(layer)
         return layer
     }
 
@@ -157,8 +173,7 @@ final class StreamView: NSView {
         metalLayer.isOpaque = true
         // Also asserted at the point the drawable is configured: SDR is a
         // property of this renderer, not a default inherited from the display.
-        metalLayer.wantsExtendedDynamicRangeContent = false
-        metalLayer.colorspace = Self.sdrColorSpace
+        Self.pinToSDR(metalLayer)
         // Left at its default, which lets nextDrawable give up and return nil.
         // Turning the timeout off makes a window that is not being composited -
         // a Space switch, a minimised window, a sleeping display - park the main

@@ -398,6 +398,11 @@ final class SessionController: NSObject {
                               styleMask: [.titled, .closable, .resizable, .miniaturizable],
                               backing: .buffered, defer: false)
         window.title = "dz"
+        // Keep the entire client window in SDR sRGB. A CAMetalLayer with no
+        // explicit window colourspace could still participate in macOS EDR
+        // headroom negotiation on an HDR-capable display, lifting SDR white
+        // for every window on that screen.
+        window.colorSpace = .sRGB
         // A window created in code is released when closed by default, which
         // is a release on top of the one ARC owns. Releasing it again while the
         // close is being handled is what faulted inside objc_release.

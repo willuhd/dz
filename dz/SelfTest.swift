@@ -4184,10 +4184,17 @@ enum SelfTest {
         let actual = layer.colorspace?.name as String?
         let sdr = !layer.wantsExtendedDynamicRangeContent
         let eightBit = layer.pixelFormat == .bgra8Unorm
+        var modernSDR = true
+        var modernText = ""
+        if #available(macOS 26.0, *) {
+            modernSDR = layer.preferredDynamicRange == .standard && layer.contentsHeadroom == 0
+            modernText = ", preferredDynamicRange " + layer.preferredDynamicRange.rawValue
+                + ", contentsHeadroom " + String(format: "%.1f", layer.contentsHeadroom)
+        }
         say("  renderer colour: " + (sdr ? "EDR off" : "EDR requested")
             + ", colour space " + (actual ?? "unset")
-            + ", pixel format " + String(describing: layer.pixelFormat))
-        guard sdr, eightBit, actual == expected else {
+            + ", pixel format " + String(describing: layer.pixelFormat) + modernText)
+        guard sdr, eightBit, actual == expected, modernSDR, layer.edrMetadata == nil else {
             say("  FAIL: renderer colour: the client layer is not pinned to 8-bit SDR sRGB")
             return false
         }
@@ -5033,6 +5040,9 @@ enum SelfTest {
             fail("the client window is not a regular app: \(app.activationPolicy().rawValue)")
         }
         if window.title != "dz" { fail("the window title is \(window.title), not dz") }
+        if window.colorSpace?.localizedName != NSColorSpace.sRGB.localizedName {
+            fail("the client window colour space is \(String(describing: window.colorSpace?.localizedName)), not sRGB")
+        }
         if !window.styleMask.contains(.titled) || !window.styleMask.contains(.resizable) {
             fail("the client window is not a normal titled resizable window: \(window.styleMask)")
         }
