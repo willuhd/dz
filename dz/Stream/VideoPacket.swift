@@ -304,6 +304,10 @@ final class FrameAssembler {
             entry.parity[offset] = packet.payload
             bufferedBytes += added
         } else {
+            // Only data indices below the declared count are meaningful. Without
+            // this a tiny datagram could create arbitrary UInt16 dictionary keys
+            // whose metadata overhead bypassed the payload-byte budget.
+            guard packet.fragmentIndex < entry.count else { malformed += 1; return nil }
             if entry.data[packet.fragmentIndex] != nil { duplicates += 1; return nil }
             guard bufferedBytes + packet.payload.count <= maxBufferedBytes else {
                 malformed += 1

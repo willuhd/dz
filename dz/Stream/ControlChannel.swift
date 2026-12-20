@@ -303,13 +303,12 @@ final class ControlChannel {
         lock.lock()
         let original = connFd
         let generation = connectionGeneration
-        lock.unlock()
-        guard original >= 0 else { then?(false); return }
-        // Send on a private descriptor for this connection. A reconnect can then
-        // close the original without this writer leaking bytes into the new peer
-        // or closing a descriptor number the kernel reused. Failure teardown is
-        // conditional on the generation this write started on.
+        guard original >= 0 else { lock.unlock(); then?(false); return }
+        // dup while the lock excludes closeLocked/install: snapshotting then
+        // unlocking before dup left a window where the descriptor number could
+        // be closed and reused for something else.
         let fd = dup(original)
+        lock.unlock()
         guard fd >= 0 else { then?(false); return }
         defer { Darwin.close(fd) }
         var sent = 0

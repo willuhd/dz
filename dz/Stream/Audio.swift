@@ -97,12 +97,21 @@ final class OpusDecoder {
         var error: Int32 = 0
         decoder = opus_decoder_create(AudioSettings.sampleRate, AudioSettings.channels, &error)
         guard error == OPUS_OK, decoder != nil else { throw AudioError.decoder(error) }
-        samples = [Int16](repeating: 0, count: Int(AudioSettings.frameSamples) * Int(AudioSettings.channels))
+        samples = [Int16](repeating: 0, count: Self.maxFrameSamples * Int(AudioSettings.channels))
     }
 
     /// Opus packet-loss concealment: ask the decoder for one extrapolated
     /// frame without input, used at a known underrun so a gap becomes softened
     /// audio rather than a hard splice or stale replay.
+    /// libopus requires the output capacity passed to opus_decode to hold the
+    /// packet's own duration. dz now sends 5ms/240-sample packets, but a peer
+    /// from before that change still sends 20ms/960-sample packets. Capacity is
+    /// therefore the largest legal 20ms frame; the return value tells us how
+    /// many samples were actually produced (240 for a new sender, 960 for an
+    /// old one). Previously this buffer followed frameSamples, so a new client
+    /// rejected every old host audio packet with OPUS_BUFFER_TOO_SMALL.
+    static let maxFrameSamples = 960
+
     func conceal() throws -> [Int16] {
         guard let decoder else { throw AudioError.decoder(OPUS_BAD_ARG) }
         let decoded = opus_decode(decoder, nil, 0, &samples,
@@ -116,7 +125,7 @@ final class OpusDecoder {
         let decoded = packet.withUnsafeBytes { raw -> Int32 in
             guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return -1 }
             return opus_decode(decoder, base, Int32(packet.count), &samples,
-                               Int32(AudioSettings.frameSamples), 0)
+                               Int32(Self.maxFrameSamples), 0)
         }
         guard decoded > 0 else { throw AudioError.decoder(decoded) }
         return Array(samples[0..<(Int(decoded) * Int(AudioSettings.channels))])
