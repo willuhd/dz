@@ -85,6 +85,11 @@ final class StreamView: NSView {
     private var frameAspect: Double = 16.0 / 9.0
     private var lastFrameWidth = 0
     private var lastFrameHeight = 0
+    /// While a stream is changing geometry, the renderer refuses pictures of
+    /// any other size. The old-resolution frame is removed at the same moment,
+    /// so an in-flight buffer cannot be drawn stretched or flash between shapes.
+    private var expectedFrameSize: (width: Int, height: Int)?
+    private var geometrySwitchPending = false
     /// Show the status line even though frames have been drawn.
     private var statusForced = false
     /// Set by teardown. Any frame still in flight is dropped rather than
@@ -306,6 +311,33 @@ final class StreamView: NSView {
 
     override var isFlipped: Bool { true }
 
+    /// Announce the geometry the host is switching to. Called on every host
+    /// state; only a changed target clears the picture and arms the gate. An
+    /// error that leaves the host at its old size changes the target back and
+    /// immediately re-admits old-size frames instead of waiting for ever.
+    func expectGeometry(width: Int, height: Int) {
+        let apply = { [weak self] in
+            guard let self else { return }
+            self.stateLock.lock()
+            let changed = self.expectedFrameSize?.width != width || self.expectedFrameSize?.height != height
+            if changed {
+                self.expectedFrameSize = (width, height)
+                self.geometrySwitchPending = true
+                self.currentFrame = nil
+                self.currentTrace = nil
+                self.pendingTrace = nil
+                self.lastFrameWidth = 0
+                self.lastFrameHeight = 0
+                if let cache = self.textureCache { CVMetalTextureCacheFlush(cache, 0) }
+            }
+            self.stateLock.unlock()
+            if changed {
+                self.setStatus("Switching to " + String(width) + " × " + String(height) + "…")
+            }
+        }
+        if Thread.isMainThread { apply() } else { DispatchQueue.main.async(execute: apply) }
+    }
+
     /// Hands a decoded frame to the display. Safe to call from the decode queue.
     func display(_ buffer: CVPixelBuffer, trace: FrameTrace = FrameTrace()) {
         guard !tornDown else { return }
@@ -313,6 +345,14 @@ final class StreamView: NSView {
         trace.displayOnMain = Thread.isMainThread
         var replaced: FrameTrace?
         stateLock.lock()
+        let w = CVPixelBufferGetWidth(buffer), h = CVPixelBufferGetHeight(buffer)
+        if let target = expectedFrameSize, target.width != w || target.height != h {
+            // Old-shape packets already on the wire and stale main-thread
+            // blocks are common during a switch. They must not reach the layer.
+            stateLock.unlock()
+            return
+        }
+        if geometrySwitchPending { geometrySwitchPending = false }
         // A frame still waiting to be drawn is about to be replaced: it was
         // decoded, converted and will never be shown. Counting it here is what
         // separates presented frames from decoded ones.
@@ -323,7 +363,6 @@ final class StreamView: NSView {
         currentTrace = trace
         pendingTrace = trace
         currentFrame = buffer
-        let w = CVPixelBufferGetWidth(buffer), h = CVPixelBufferGetHeight(buffer)
         var frameSizeChanged = false
         if w > 0, h > 0 { frameAspect = Double(w) / Double(h) }
         // A texture cache keeps the images it made, and those images belong to

@@ -1821,6 +1821,12 @@ final class ClientSession {
             pendingAssemblerAge = Self.age(for: state.settings)
         }
         stateLock.unlock()
+        // At the renderer boundary too: until a picture of the announced shape
+        // arrives, drop every other shape and do not leave the old-resolution
+        // frame to flash under a newly resized drawable.
+        DispatchQueue.main.async { [weak view] in
+            view?.expectGeometry(width: state.settings.width, height: state.settings.height)
+        }
         if let error = state.error {
             DispatchQueue.main.async { [weak view] in view?.setStatus(error) }
         }
