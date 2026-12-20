@@ -45,21 +45,26 @@ enum GF256 {
         return exp[Int(log[Int(a)]) + Int(log[Int(b)])]
     }
 
-    /// Products of one coefficient with every byte value.
-    ///
-    /// Encoding and recovery multiply the same coefficient across a whole block,
-    /// so building the row once turns two table lookups and a branch per byte
-    /// into one lookup.
-    static func rowTable(_ coefficient: UInt8) -> [UInt8] {
-        if coefficient == 0 { return [UInt8](repeating: 0, count: 256) }
-        if coefficient == 1 { return (0..<256).map { UInt8($0) } }
-        let base = Int(log[Int(coefficient)])
-        var table = [UInt8](repeating: 0, count: 256)
-        table[0] = 0
-        for value in 1..<256 {
-            table[value] = exp[base + Int(log[value])]
+    /// Products of every coefficient with every byte value, computed once.
+    /// The old rowTable allocated and rebuilt a 256-byte table on every call;
+    /// FEC.encode called it parity×data times per frame and FEC.decode inside
+    /// both elimination and every recovered block. A 1080p keyframe with 851
+    /// data fragments and ~92 parity shards rebuilt the tables ~80,000 times
+    /// for one frame. The whole 64 KiB multiplication matrix is immutable and
+    /// shared; rowTable is now a read.
+    private static let multiplicationRows: [[UInt8]] = {
+        var rows = [[UInt8]](repeating: [], count: 256)
+        rows[0] = [UInt8](repeating: 0, count: 256)
+        for coefficient in 1..<256 {
+            let base = Int(log[coefficient])
+            var table = [UInt8](repeating: 0, count: 256)
+            for value in 1..<256 { table[value] = exp[base + Int(log[value])] }
+            rows[coefficient] = table
         }
-        return table
+        return rows
+    }()
+    static func rowTable(_ coefficient: UInt8) -> [UInt8] {
+        multiplicationRows[Int(coefficient)]
     }
 
     static func pow(_ a: UInt8, _ n: Int) -> UInt8 {
