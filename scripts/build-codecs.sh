@@ -28,6 +28,10 @@ MIRROR="$DZ_MIRROR"
 DAV1D_VER="1.5.1"
 SVT_VER="3.1.2"
 SVT_PATCH="$ROOT/scripts/patches/svt-av1-$SVT_VER-on-demand-keyframe-quality.patch"
+# Written only after a complete build succeeds. The source being patched is
+# not proof that the cached dylib was built from it: an interrupted rebuild
+# leaves patched source next to the previous binary.
+SVT_STAMP="$T/svt-av1-$SVT_VER-keyframe-quality.stamp"
 OPUS_VER="1.5.2"
 
 FORCE=0
@@ -124,7 +128,9 @@ fi
 # intends to run. Fetch first, then prove the pinned source is patched, and
 # rebuild whenever this run had to apply the patch.
 need_svt=0
-if [ "$FORCE" = 1 ] || [ ! -f "SVT-AV1-$SVT_VER/Bin/Release/libSvtAv1Enc.3.dylib" ]; then
+expected_svt_patch=$(shasum -a 256 "$SVT_PATCH" 2>/dev/null | awk '{print $1}')
+if [ "$FORCE" = 1 ] || [ ! -f "SVT-AV1-$SVT_VER/Bin/Release/libSvtAv1Enc.3.dylib" ] \
+   || [ ! -f "$SVT_STAMP" ] || [ "$(cat "$SVT_STAMP" 2>/dev/null)" != "$expected_svt_patch" ]; then
   need_svt=1
 fi
 if [ ! -d "SVT-AV1-$SVT_VER" ]; then
@@ -151,6 +157,9 @@ else
 fi
 
 if [ "$need_svt" = 1 ]; then
+  # Remove any old success marker before touching the build, so failure or an
+  # interrupt can never leave it paired with a stale library.
+  rm -f "$SVT_STAMP"
   note "building SVT-AV1 $SVT_VER"
   # One architecture at a time, then lipo.
   #
@@ -206,6 +215,7 @@ if [ "$need_svt" = 1 ]; then
       fi
       note "SVT-AV1 arm64 assembly: $count neon symbols"
     fi
+  printf '%s\n' "$expected_svt_patch" > "$SVT_STAMP"
 fi
 
 if [ "$FORCE" = 1 ] || [ ! -f "opus-$OPUS_VER/build/libopus.dylib" ]; then
