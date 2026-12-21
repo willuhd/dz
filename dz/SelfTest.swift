@@ -50,6 +50,7 @@ enum SelfTest {
         if !intraPeriodTest() { failures += 1 }
         if !renderTest() { failures += 1 }
         if !rendererColorTest() { failures += 1 }
+        if !resolutionSwitchTest() { failures += 1 }
         if !qualityTest() { failures += 1 }
         if !displaySwitchTest() { failures += 1 }
         if !displayOwnershipTest() { failures += 1 }
@@ -4304,6 +4305,150 @@ enum SelfTest {
             say("  FAIL: render: " + String(describing: error))
             return false
         }
+    }
+
+    // MARK: - resolution switch
+
+    /// Headless state checks for a resolution switch. The picture on screen
+    /// must stay the last valid one while the host announces the next shape,
+    /// and the geometry gate must already admit that new shape on the main
+    /// thread even when the announcement itself came from a control/decoder
+    /// thread. No window is shown: the renderer state is inspected directly.
+    private static func resolutionSwitchTest() -> Bool {
+        var ok = true
+        func fail(_ message: String) {
+            say("  FAIL: resolution switch: " + message)
+            ok = false
+        }
+        func makeBuffer(_ width: Int, _ height: Int) -> CVPixelBuffer? {
+            var buffer: CVPixelBuffer?
+            let attributes: [String: Any] = [
+                kCVPixelBufferIOSurfacePropertiesKey as String: [:],
+                kCVPixelBufferMetalCompatibilityKey as String: true,
+            ]
+            guard CVPixelBufferCreate(kCFAllocatorDefault, width, height,
+                                      kCVPixelFormatType_32BGRA,
+                                      attributes as CFDictionary, &buffer) == kCVReturnSuccess else {
+                return nil
+            }
+            return buffer
+        }
+        func storedFrame(_ view: StreamView) -> CVPixelBuffer? {
+            for child in Mirror(reflecting: view).children where child.label == "currentFrame" {
+                let value = Mirror(reflecting: child.value)
+                if value.displayStyle == .optional {
+                    guard let first = value.children.first else { return nil }
+                    return (first.value as! CVPixelBuffer)
+                }
+                return (child.value as! CVPixelBuffer)
+            }
+            return nil
+        }
+        guard let oldFrame = makeBuffer(640, 360), let staleFrame = makeBuffer(640, 360),
+              let newFrame = makeBuffer(800, 500), let resumedFrame = makeBuffer(640, 360),
+              let gateOld = makeBuffer(640, 360), let gateNew = makeBuffer(800, 500) else {
+            say("  FAIL: resolution switch: could not make synthetic BGRA frames")
+            return false
+        }
+
+        // 1. Announcing a new shape must not blank a picture that still fits
+        // the current drawable. Hold the last valid frame until its replacement
+        // arrives, then swap before the window is resized for the new shape.
+        let view = StreamView(frame: NSRect(x: 0, y: 0, width: 640, height: 360))
+        defer { view.prepareForTeardown() }
+        view.expectGeometry(width: 640, height: 360)
+        view.display(oldFrame)
+        guard storedFrame(view) === oldFrame else {
+            say("  FAIL: resolution switch: setup did not install the 640x360 frame")
+            return false
+        }
+        view.expectGeometry(width: 800, height: 500)
+        let held = storedFrame(view)
+        let heldSame = held === oldFrame
+        say("  switch held last picture across announcement: " + (heldSame ? "yes" : "no"))
+        if !heldSame {
+            fail("geometry announcement cleared the valid picture before the replacement frame arrived")
+        }
+        view.display(staleFrame)
+        if storedFrame(view) === staleFrame {
+            fail("a stale old-shape frame was admitted while switching to 800x500")
+        }
+        view.display(newFrame)
+        let committed = storedFrame(view) === newFrame
+        say("  switch admitted replacement only when it arrived: " + (committed ? "yes" : "no"))
+        if !committed {
+            fail("the matching replacement frame was not installed")
+        }
+        let switchedPicture = view.pictureRect
+        let expectedWidth = view.bounds.height * (800.0 / 500.0)
+        if abs(switchedPicture.width - expectedWidth) > 0.5 {
+            fail("picture aspect stayed on the old shape after the replacement arrived")
+        }
+
+        // A switch that fails before a replacement arrives puts the old target
+        // back. The retained picture is still valid for that target and the
+        // next old-shape frame must resume immediately, with no black gap.
+        let reverted = StreamView(frame: NSRect(x: 0, y: 0, width: 640, height: 360))
+        defer { reverted.prepareForTeardown() }
+        reverted.expectGeometry(width: 640, height: 360)
+        reverted.display(oldFrame)
+        reverted.expectGeometry(width: 800, height: 500)
+        reverted.expectGeometry(width: 640, height: 360)
+        if storedFrame(reverted) !== oldFrame {
+            fail("a failed switch back to 640x360 discarded the still-valid retained picture")
+        }
+        reverted.display(resumedFrame)
+        if storedFrame(reverted) !== resumedFrame {
+            fail("old-shape frames did not resume after the target reverted")
+        }
+        if reverted.pictureRect != reverted.bounds {
+            fail("restored picture was letterboxed inside its own shape")
+        }
+
+        // 2. The geometry gate is part of renderer state and must change before
+        // any main-thread draw can consume a new-shape frame. A control or
+        // decoder thread can announce and a queued main draw can arrive in the
+        // same turn; deferring the gate update to another main block drops the
+        // first matching picture against the shape being replaced.
+        let gated = StreamView(frame: NSRect(x: 0, y: 0, width: 640, height: 360))
+        defer { gated.prepareForTeardown() }
+        var notifications: [NSSize] = []
+        gated.onStreamSizeChange = { size in
+            notifications.append(size)
+            return false
+        }
+        gated.expectGeometry(width: 640, height: 360)
+        gated.display(gateOld)
+        guard storedFrame(gated) === gateOld else {
+            say("  FAIL: resolution switch: gate setup did not install the old frame")
+            return false
+        }
+        let announced = DispatchSemaphore(value: 0)
+        Thread.detachNewThread {
+            gated.expectGeometry(width: 800, height: 500)
+            announced.signal()
+        }
+        announced.wait()
+        gated.display(gateNew)
+        let gateAdmitted = storedFrame(gated) === gateNew
+        say("  switch admitted new frame announced off-main: " + (gateAdmitted ? "yes" : "no")
+            + " (" + notifications.map { String(Int($0.width)) + "x" + String(Int($0.height)) }.joined(separator: ", ") + ")")
+        if !gateAdmitted {
+            fail("off-main geometry announcement was deferred, so the next main-thread frame was dropped by the stale expected size")
+        }
+        let gatePicture = gated.pictureRect
+        let gateExpectedWidth = gated.bounds.height * (800.0 / 500.0)
+        if abs(gatePicture.width - gateExpectedWidth) > 0.5 {
+            fail("accepted replacement did not update the pointer picture aspect")
+        }
+        if !notifications.contains(where: { $0.width == 800 && $0.height == 500 }) {
+            fail("accepted replacement did not notify the window-size handler")
+        }
+        // Drain the status work queued by the off-main announcement.
+        let settled = Date().addingTimeInterval(0.05)
+        while Date() < settled { RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.01)) }
+        say("  resolution switch: " + (ok ? "PASS" : "FAIL"))
+        return ok
     }
 
     // MARK: - quality

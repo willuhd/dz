@@ -1832,13 +1832,14 @@ final class ClientSession {
             // queued behind it would never run. It asks for the rebuild instead.
             pendingAssemblerAge = Self.age(for: state.settings)
         }
-        stateLock.unlock()
         // At the renderer boundary too: until a picture of the announced shape
-        // arrives, drop every other shape and do not leave the old-resolution
-        // frame to flash under a newly resized drawable.
-        DispatchQueue.main.async { [weak view] in
-            view?.expectGeometry(width: state.settings.width, height: state.settings.height)
-        }
+        // arrives, drop every other shape. The renderer gate updates under its
+        // own lock rather than on main: a new-shape frame decoded immediately
+        // after this state must not race a still-deferred main-thread update
+        // and be rejected against the shape that is being replaced. The last
+        // valid picture stays on screen until that replacement is handed over.
+        view.expectGeometry(width: state.settings.width, height: state.settings.height)
+        stateLock.unlock()
         if let error = state.error {
             DispatchQueue.main.async { [weak view] in view?.setStatus(error) }
         }
@@ -2200,17 +2201,15 @@ final class ClientSession {
                     expectedVideoSize = (frameWidth, frameHeight)
                     expectedSizeSetAt = Date()
                     // StreamView has its own geometry gate for CAMetalLayer.
-                    // When the receive side adopts an unreported frame size,
-                    // tell the view too or it rejects every subsequent frame.
-                    DispatchQueue.main.async { [weak view] in
-                        view?.expectGeometry(width: frameWidth, height: frameHeight)
-                    }
+                    // Update it here, before any main-thread hand-off can run,
+                    // so the adopted frame is not rejected against the old shape.
+                    // expectGeometry takes its own lock and schedules only the
+                    // UI status for main; it is safe while stateLock is held.
+                    view.expectGeometry(width: frameWidth, height: frameHeight)
                 } else if expectedVideoSize == nil {
                     expectedVideoSize = (frameWidth, frameHeight)
                     expectedSizeSetAt = Date()
-                    DispatchQueue.main.async { [weak view] in
-                        view?.expectGeometry(width: frameWidth, height: frameHeight)
-                    }
+                    view.expectGeometry(width: frameWidth, height: frameHeight)
                 }
                 traceSeq &+= 1
                 var trace = FrameTrace()

@@ -86,8 +86,10 @@ final class StreamView: NSView {
     private var lastFrameWidth = 0
     private var lastFrameHeight = 0
     /// While a stream is changing geometry, the renderer refuses pictures of
-    /// any other size. The old-resolution frame is removed at the same moment,
-    /// so an in-flight buffer cannot be drawn stretched or flash between shapes.
+    /// any other size. The last valid picture stays on screen until the first
+    /// picture of the announced shape arrives; it is never drawn into the new
+    /// shape's drawable. The gate itself is updated synchronously under
+    /// `stateLock`, so a main-thread hand-off cannot race a deferred update.
     private var expectedFrameSize: (width: Int, height: Int)?
     private var geometrySwitchPending = false
     /// Show the status line even though frames have been drawn.
@@ -260,6 +262,11 @@ final class StreamView: NSView {
         currentFrame = nil
         currentTrace = nil
         pendingTrace = nil
+        expectedFrameSize = nil
+        geometrySwitchPending = false
+        lastFrameWidth = 0
+        lastFrameHeight = 0
+        frameAspect = 16.0 / 9.0
         framesSeen = 0
         stateLock.unlock()
 
@@ -368,31 +375,35 @@ final class StreamView: NSView {
 
     override var isFlipped: Bool { true }
 
-    /// Announce the geometry the host is switching to. Called on every host
-    /// state; only a changed target clears the picture and arms the gate. An
-    /// error that leaves the host at its old size changes the target back and
-    /// immediately re-admits old-size frames instead of waiting for ever.
+    /// Announce the geometry the host is switching to. Called from the
+    /// control/decoder thread as well as from main, so the gate itself changes
+    /// synchronously under the lock: a matching frame queued for main after
+    /// this call must not be rejected against the shape being replaced.
+    ///
+    /// The picture already on screen is kept while the new shape is pending.
+    /// Window bounds still have its shape, so redrawing it during that wait is
+    /// correct and avoids a black frame. The cache and the picture are replaced
+    /// together when the first matching frame arrives, before the window is
+    /// resized for it, so old pixels never enter a new-shape drawable. A failed
+    /// switch that restores the old target finds that picture still valid.
     func expectGeometry(width: Int, height: Int) {
-        let apply = { [weak self] in
-            guard let self else { return }
-            self.stateLock.lock()
-            let changed = self.expectedFrameSize?.width != width || self.expectedFrameSize?.height != height
-            if changed {
-                self.expectedFrameSize = (width, height)
-                self.geometrySwitchPending = true
-                self.currentFrame = nil
-                self.currentTrace = nil
-                self.pendingTrace = nil
-                self.lastFrameWidth = 0
-                self.lastFrameHeight = 0
-                if let cache = self.textureCache { CVMetalTextureCacheFlush(cache, 0) }
-            }
-            self.stateLock.unlock()
-            if changed {
-                self.setStatus("Switching to " + String(width) + " × " + String(height) + "…")
-            }
+        stateLock.lock()
+        let changed = expectedFrameSize?.width != width || expectedFrameSize?.height != height
+        var waitingForReplacement = false
+        if changed {
+            expectedFrameSize = (width, height)
+            let pictureMatchesTarget = currentFrame != nil
+                && lastFrameWidth == width && lastFrameHeight == height
+            geometrySwitchPending = !pictureMatchesTarget
+            waitingForReplacement = geometrySwitchPending
         }
-        if Thread.isMainThread { apply() } else { DispatchQueue.main.async(execute: apply) }
+        stateLock.unlock()
+        guard changed else { return }
+        let status = waitingForReplacement
+            ? "Switching to " + String(width) + " × " + String(height) + "…"
+            : ""
+        // setStatus always hops to main; nothing else here touches AppKit.
+        setStatus(status)
     }
 
     /// Hands a decoded frame to the display. Safe to call from the decode queue.
