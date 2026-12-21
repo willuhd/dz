@@ -4594,8 +4594,12 @@ enum SelfTest {
                 sizes.record(size)
                 return SessionController.shared.applyStreamSize(size)
             }
+            // Geometry-only check: build the real window off-screen. A visible
+            // resize demo on the user's desktop is not part of testing whether
+            // the view and controller agree about frame dimensions.
             SessionController.shared.showWindow(for: session.view,
-                                                size: NSSize(width: panelPixels.0, height: panelPixels.1))
+                                                size: NSSize(width: panelPixels.0, height: panelPixels.1),
+                                                show: false)
             session.start()
             Thread.sleep(forTimeInterval: 0.35)
             // A decoded frame of the given pixel size, on the main thread, the
