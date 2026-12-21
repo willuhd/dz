@@ -134,8 +134,20 @@ final class DisplayConverter {
         let output = try destination(width: width, height: height)
         let status = VTPixelTransferSessionTransferImage(session, from: source, to: output)
         guard status == kCVReturnSuccess else { throw PixelFormatError.transfer(status) }
+        // Untagged RGB buffers leave AVSampleBufferDisplayLayer free to infer
+        // extended range and ask an XDR panel for headroom, especially while
+        // the video fills a fullscreen Space. Tag the actual pixels as ordinary
+        // full-range sRGB/BT.709 SDR. These propagate into the format
+        // description AVFoundation builds for each sample buffer.
+        CVBufferSetAttachment(output, kCVImageBufferCGColorSpaceKey, Self.srgb, .shouldPropagate)
+        CVBufferSetAttachment(output, kCVImageBufferColorPrimariesKey,
+                              kCVImageBufferColorPrimaries_ITU_R_709_2, .shouldPropagate)
+        CVBufferSetAttachment(output, kCVImageBufferTransferFunctionKey,
+                              kCVImageBufferTransferFunction_sRGB, .shouldPropagate)
         return output
     }
+
+    private static let srgb = CGColorSpace(name: CGColorSpace.sRGB)!
 
     deinit {
         if let session { VTPixelTransferSessionInvalidate(session) }

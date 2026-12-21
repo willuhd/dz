@@ -176,6 +176,7 @@ final class StreamView: NSView {
         text.alignmentMode = .center
         text.foregroundColor = NSColor.white.withAlphaComponent(0.75).cgColor
         text.contentsScale = 2
+        Self.pinToSDR(text)
         backing.addSublayer(text)
         statusLayer = text
 
@@ -500,6 +501,11 @@ final class StreamView: NSView {
         if renderer.status == .failed || renderer.requiresFlushToResumeDecoding {
             renderer.flush(removingDisplayedImage: false, completionHandler: nil)
         }
+        backing.isHidden = false
+        // Reassert SDR on every enqueue. Entering a fullscreen Space or receiving
+        // a new format can make AVFoundation revisit dynamic-range defaults; the
+        // layer must stay standard for the entire session, not only at creation.
+        Self.pinToSDR(backing)
         backing.isHidden = false
         drawCount += 1
         var done = incoming
