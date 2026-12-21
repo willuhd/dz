@@ -145,20 +145,26 @@ final class StreamView: NSView {
     /// metadata and has no tone-mapping path; EDR here is never picture content.
     private static let sdrColorSpace = CGColorSpace(name: CGColorSpace.sRGB)
 
-    /// macOS 26 replaced wantsExtendedDynamicRangeContent's role with
-    /// preferredDynamicRange and per-layer contentsHeadroom. Merely setting
-    /// the deprecated BOOL NO leaves the newer pathway able to expand a
-    /// drawable to display headroom; on an HDR panel the whole display can
-    /// brighten (up to the panel's 2x EDR range). State SDR on every API macOS
-    /// offers: no legacy EDR, standard dynamic range, zero headroom, no EDR
-    /// metadata, and an explicit sRGB colourspace.
-    static func pinToSDR(_ layer: CAMetalLayer) {
+    /// State the SDR contract on every layer that presents this stream.
+    ///
+    /// The stream is 8-bit SDR. Standard dynamic range keeps Core Animation
+    /// from expanding the drawable to display headroom; "never" keeps its
+    /// automatic tone mapper out of an SDR signal altogether. Headroom is a
+    /// multiple of SDR white, so 1.0 is SDR-only and 0 means "untagged" (not
+    /// zero headroom). Metal reads colourspace/EDR metadata when a drawable is
+    /// requested, so renderNow calls this before every nextDrawable().
+    static func pinToSDR(_ layer: CALayer) {
         layer.wantsExtendedDynamicRangeContent = false
-        layer.colorspace = Self.sdrColorSpace
-        layer.edrMetadata = nil
+        if #available(macOS 15.0, *) {
+            layer.toneMapMode = .never
+        }
         if #available(macOS 26.0, *) {
             layer.preferredDynamicRange = .standard
-            layer.contentsHeadroom = 0
+            layer.contentsHeadroom = 1
+        }
+        if let metal = layer as? CAMetalLayer {
+            metal.colorspace = Self.sdrColorSpace
+            metal.edrMetadata = nil
         }
     }
 
@@ -192,11 +198,42 @@ final class StreamView: NSView {
         text.alignmentMode = .center
         text.foregroundColor = NSColor.white.withAlphaComponent(0.75).cgColor
         text.contentsScale = 2
+        Self.pinToSDR(text)
         metalLayer.addSublayer(text)
         statusLayer = text
 
         updateDrawableSize()
         updateStatusLayer()
+    }
+
+    /// Re-state SDR on the presentation layers and the client window.
+    ///
+    /// Native fullscreen, moving to another display and system HDR policy
+    /// changes can all revisit the compositor's presentation choices. The
+    /// stream has no extended-range picture to restore, so enforcement is
+    /// always SDR, including when macOS says suppression has ended.
+    private func applySDRPolicy() {
+        if let metalLayer { Self.pinToSDR(metalLayer) }
+        if let statusLayer { Self.pinToSDR(statusLayer) }
+        guard let window else { return }
+        if window.colorSpace?.localizedName != NSColorSpace.sRGB.localizedName {
+            window.colorSpace = .sRGB
+        }
+    }
+
+    /// Apply the policy immediately and submit a fresh drawable so the
+    /// compositor sees the presentation under the restored SDR state. Called
+    /// on fullscreen/backing/screen transitions and by the app delegate when
+    /// macOS 26 asks applications to suppress HDR content (and when it ends
+    /// that request).
+    func enforceSDRPresentation() {
+        guard Thread.isMainThread else {
+            DispatchQueue.main.async { [weak self] in self?.enforceSDRPresentation() }
+            return
+        }
+        guard !tornDown else { return }
+        applySDRPolicy()
+        renderNow()
     }
 
     /// Releases the Metal objects while the layer they belong to is still
@@ -285,8 +322,10 @@ final class StreamView: NSView {
 
     override func viewDidChangeBackingProperties() {
         super.viewDidChangeBackingProperties()
+        applySDRPolicy()
         updateDrawableSize()
         needsDisplay = true
+        renderNow()
     }
 
     /// True while the window is being composited.
@@ -303,7 +342,25 @@ final class StreamView: NSView {
     /// while it was away.
     @objc private func windowOcclusionChanged(_ notification: Notification) {
         guard let window = notification.object as? NSWindow, window == self.window else { return }
-        if window.occlusionState.contains(.visible) { renderNow() }
+        if window.occlusionState.contains(.visible) {
+            applySDRPolicy()
+            renderNow()
+        }
+    }
+
+    /// Fullscreen Spaces and screen moves revisit how the compositor treats
+    /// the window. Restore SDR before drawing again. Backing-property changes
+    /// have their own view callback below.
+    @objc private func windowPresentationChanged(_ notification: Notification) {
+        guard let window = notification.object as? NSWindow, window == self.window else { return }
+        enforceSDRPresentation()
+    }
+
+    /// A display-mode or screen-parameters change can alter EDR headroom on
+    /// the screen showing the session. Re-state SDR and redraw under it.
+    @objc private func screenParametersChanged(_ notification: Notification) {
+        guard window != nil else { return }
+        enforceSDRPresentation()
     }
 
 
@@ -473,6 +530,10 @@ final class StreamView: NSView {
         // so one failed build left a black window for the rest of the launch.
         setupIfNeeded()
         guard pipeline != nil else { return }
+        // Audit the SDR contract before asking Metal for the drawable. A
+        // fullscreen Space or display change may have revisited the layer's
+        // presentation defaults since the last draw.
+        applySDRPolicy()
         drawCount += 1
         let drawStart = DispatchTime.now().uptimeNanoseconds / 1000
         updateDrawableSize()
@@ -572,9 +633,21 @@ final class StreamView: NSView {
         installKeyFallback()
         NotificationCenter.default.removeObserver(self)
         if let window {
-            NotificationCenter.default.addObserver(self, selector: #selector(windowOcclusionChanged(_:)),
-                                                   name: NSWindow.didChangeOcclusionStateNotification,
-                                                   object: window)
+            let center = NotificationCenter.default
+            center.addObserver(self, selector: #selector(windowOcclusionChanged(_:)),
+                               name: NSWindow.didChangeOcclusionStateNotification,
+                               object: window)
+            for name in [NSWindow.willEnterFullScreenNotification,
+                         NSWindow.didEnterFullScreenNotification,
+                         NSWindow.willExitFullScreenNotification,
+                         NSWindow.didExitFullScreenNotification,
+                         NSWindow.didChangeScreenNotification] {
+                center.addObserver(self, selector: #selector(windowPresentationChanged(_:)),
+                                   name: name, object: window)
+            }
+            center.addObserver(self, selector: #selector(screenParametersChanged(_:)),
+                               name: NSApplication.didChangeScreenParametersNotification,
+                               object: nil)
         }
     }
 
