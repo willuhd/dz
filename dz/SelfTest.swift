@@ -18,8 +18,8 @@ import AppKit
 import QuartzCore
 import CoreVideo
 import VideoToolbox
-import Metal
-import MetalKit
+import AVFoundation
+import CoreMedia
 
 enum SelfTest {
     static func run() -> Int32 {
@@ -4167,23 +4167,21 @@ enum SelfTest {
 
     // MARK: - render
 
-    /// Compiles the window's shader and runs it offscreen, so the drawing path
-    /// is proven without a window. The only thing left untested after this is
-    /// whether a window appears on a screen.
-    /// The client view is a CAMetalLayer and must present SDR only. dz sends
-    /// 8-bit AV1 with no HDR metadata; leaving the layer's colour space to the
-    /// display is what let an EDR-capable client raise headroom for an SDR
-    /// stream. Assert the actual backing layer, before any frame arrives.
+    /// The client view is backed by AVSampleBufferDisplayLayer and must present
+    /// SDR only. dz sends 8-bit AV1 with no HDR metadata; macOS 26 defaults a
+    /// CALayer's preferred dynamic range to high, so the renderer pins it to
+    /// standard with zero headroom and no extended-range content. Assert the
+    /// actual backing layer, before any frame arrives.
     private static func rendererColorTest() -> Bool {
         let view = StreamView(frame: NSRect(x: 0, y: 0, width: 320, height: 180))
-        guard let layer = view.layer as? CAMetalLayer else {
-            say("  FAIL: renderer colour: the view has no CAMetalLayer")
+        guard let layer = view.layer as? AVSampleBufferDisplayLayer else {
+            say("  FAIL: renderer colour: the view has no AVSampleBufferDisplayLayer")
             return false
         }
-        let expected = CGColorSpace.sRGB as String
-        let actual = layer.colorspace?.name as String?
+        defer { view.prepareForTeardown() }
         let sdr = !layer.wantsExtendedDynamicRangeContent
-        let eightBit = layer.pixelFormat == .bgra8Unorm
+        let opaque = layer.isOpaque
+        let gravity = layer.videoGravity == .resizeAspect
         var modernSDR = true
         var modernText = ""
         if #available(macOS 26.0, *) {
@@ -4191,116 +4189,105 @@ enum SelfTest {
             modernText = ", preferredDynamicRange " + layer.preferredDynamicRange.rawValue
                 + ", contentsHeadroom " + String(format: "%.1f", layer.contentsHeadroom)
         }
-        say("  renderer colour: " + (sdr ? "EDR off" : "EDR requested")
-            + ", colour space " + (actual ?? "unset")
-            + ", pixel format " + String(describing: layer.pixelFormat) + modernText)
-        guard sdr, eightBit, actual == expected, modernSDR, layer.edrMetadata == nil else {
-            say("  FAIL: renderer colour: the client layer is not pinned to 8-bit SDR sRGB")
+        say("  renderer colour: AVSampleBufferDisplayLayer, " + (sdr ? "EDR off" : "EDR requested")
+            + ", opaque " + (opaque ? "yes" : "no")
+            + ", gravity " + (gravity ? "resizeAspect" : "other")
+            + ", BGRA sample buffers" + modernText)
+        guard sdr, opaque, gravity, modernSDR else {
+            say("  FAIL: renderer colour: the native layer is not pinned to 8-bit SDR")
             return false
         }
         return true
     }
 
+    /// Exercises the native renderer headlessly: pins a StreamView's backing
+    /// layer, wraps a synthetic red BGRA frame the way the decoder's converter
+    /// hands one over, and proves the ready sample buffer is BGRA with the
+    /// DisplayImmediately attachment and that the native layer accepts it. No
+    /// window is created, so nothing appears on the desktop.
     private static func renderTest() -> Bool {
-        guard let device = MTLCreateSystemDefaultDevice(),
-              let queue = device.makeCommandQueue() else {
-            say("  FAIL: no Metal device")
+        let size = 64
+        var source: CVPixelBuffer?
+        let attributes: [String: Any] = [kCVPixelBufferIOSurfacePropertiesKey as String: [:],
+                                         kCVPixelBufferMetalCompatibilityKey as String: true]
+        guard CVPixelBufferCreate(kCFAllocatorDefault, size, size,
+                                  kCVPixelFormatType_32BGRA,
+                                  attributes as CFDictionary, &source) == kCVReturnSuccess,
+              let source else {
+            say("  FAIL: render: no BGRA source buffer")
             return false
         }
-        do {
-            let library = try device.makeLibrary(source: StreamShaders.source, options: nil)
-            guard let vertexFn = library.makeFunction(name: "vertex_main"),
-                  let fragmentFn = library.makeFunction(name: "fragment_main") else {
-                say("  FAIL: shader functions missing")
-                return false
+        CVPixelBufferLockBaseAddress(source, [])
+        let rowBytes = CVPixelBufferGetBytesPerRow(source)
+        let pixels = CVPixelBufferGetBaseAddress(source)!.assumingMemoryBound(to: UInt8.self)
+        for y in 0..<size {
+            for x in 0..<size {
+                let p = y * rowBytes + x * 4
+                pixels[p] = 0; pixels[p + 1] = 0; pixels[p + 2] = 255; pixels[p + 3] = 255
             }
-            let descriptor = MTLRenderPipelineDescriptor()
-            descriptor.vertexFunction = vertexFn
-            descriptor.fragmentFunction = fragmentFn
-            descriptor.colorAttachments[0].pixelFormat = .bgra8Unorm
-            let pipeline = try device.makeRenderPipelineState(descriptor: descriptor)
+        }
+        CVPixelBufferUnlockBaseAddress(source, [])
 
-            let size = 64
-            let target = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm,
-                                                                  width: size, height: size,
-                                                                  mipmapped: false)
-            target.usage = [.renderTarget, .shaderRead]
-            target.storageMode = .managed
-            guard let targetTexture = device.makeTexture(descriptor: target) else {
-                say("  FAIL: no render target")
-                return false
-            }
-
-            // A red source buffer, exactly as the decoder would hand over.
-            var source: CVPixelBuffer?
-            let attributes: [String: Any] = [kCVPixelBufferIOSurfacePropertiesKey as String: [:],
-                                             kCVPixelBufferMetalCompatibilityKey as String: true]
-            guard CVPixelBufferCreate(kCFAllocatorDefault, size, size,
-                                      kCVPixelFormatType_32BGRA,
-                                      attributes as CFDictionary, &source) == kCVReturnSuccess,
-                  let source else {
-                say("  FAIL: no source buffer")
-                return false
-            }
-            CVPixelBufferLockBaseAddress(source, [])
-            let rowBytes = CVPixelBufferGetBytesPerRow(source)
-            let pixels = CVPixelBufferGetBaseAddress(source)!.assumingMemoryBound(to: UInt8.self)
-            for y in 0..<size {
-                for x in 0..<size {
-                    let p = y * rowBytes + x * 4
-                    pixels[p] = 0; pixels[p + 1] = 0; pixels[p + 2] = 255; pixels[p + 3] = 255
-                }
-            }
-            CVPixelBufferUnlockBaseAddress(source, [])
-
-            var cache: CVMetalTextureCache?
-            CVMetalTextureCacheCreate(kCFAllocatorDefault, nil, device, nil, &cache)
-            guard let cache else { say("  FAIL: no texture cache"); return false }
-            var reference: CVMetalTexture?
-            CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, cache, source, nil,
-                                                      .bgra8Unorm, size, size, 0, &reference)
-            guard let reference, let sourceTexture = CVMetalTextureGetTexture(reference) else {
-                say("  FAIL: could not wrap the buffer as a texture")
-                return false
-            }
-
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = targetTexture
-            pass.colorAttachments[0].loadAction = .clear
-            pass.colorAttachments[0].storeAction = .store
-            pass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
-
-            guard let buffer = queue.makeCommandBuffer(),
-                  let encoder = buffer.makeRenderCommandEncoder(descriptor: pass) else {
-                say("  FAIL: no encoder")
-                return false
-            }
-            encoder.setRenderPipelineState(pipeline)
-            encoder.setFragmentTexture(sourceTexture, index: 0)
-            encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
-            encoder.endEncoding()
-            if let blit = buffer.makeBlitCommandEncoder() {
-                blit.synchronize(resource: targetTexture)
-                blit.endEncoding()
-            }
-            buffer.commit()
-            buffer.waitUntilCompleted()
-
-            var readback = [UInt8](repeating: 0, count: size * size * 4)
-            targetTexture.getBytes(&readback, bytesPerRow: size * 4,
-                                   from: MTLRegionMake2D(0, 0, size, size), mipmapLevel: 0)
-            let mid = (size / 2) * size * 4 + (size / 2) * 4
-            let b = Int(readback[mid]), g = Int(readback[mid + 1]), r = Int(readback[mid + 2])
-            say("  render: centre pixel RGB(" + String(r) + ", " + String(g) + ", " + String(b) + ")")
-            guard r > 180, g < 90, b < 90 else {
-                say("  FAIL: shader did not draw the source texture")
-                return false
-            }
-            return true
-        } catch {
-            say("  FAIL: render: " + String(describing: error))
+        guard let sample = StreamView.makeSampleBuffer(from: source) else {
+            say("  FAIL: render: could not wrap the BGRA buffer as a sample buffer")
             return false
         }
+        guard let format = CMSampleBufferGetFormatDescription(sample) else {
+            say("  FAIL: render: the sample buffer has no format description")
+            return false
+        }
+        let subtype = CMFormatDescriptionGetMediaSubType(format)
+        let dimensions = CMVideoFormatDescriptionGetDimensions(format)
+        let attachments = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: false) as? [[String: Any]]
+        let immediate = (attachments?.first?[kCMSampleAttachmentKey_DisplayImmediately as String] as? NSNumber)?.boolValue ?? false
+        let wrapped = CMSampleBufferGetImageBuffer(sample)
+        let sameBuffer = wrapped === source
+        let extensions = (CMFormatDescriptionGetExtensions(format) as? [String: Any]) ?? [:]
+        let edrKeys = [kCMFormatDescriptionExtension_MasteringDisplayColorVolume as String,
+                       kCMFormatDescriptionExtension_ContentLightLevelInfo as String,
+                       kCMFormatDescriptionExtension_AmbientViewingEnvironment as String]
+        let edrMetadata = edrKeys.contains { extensions[$0] != nil }
+        guard CMSampleBufferIsValid(sample), CMSampleBufferDataIsReady(sample),
+              subtype == kCVPixelFormatType_32BGRA,
+              dimensions.width == Int32(size), dimensions.height == Int32(size),
+              immediate, sameBuffer, !edrMetadata else {
+            say("  FAIL: render: sample buffer is not ready BGRA display-immediately without EDR metadata")
+            return false
+        }
+
+        let view = StreamView(frame: NSRect(x: 0, y: 0, width: 320, height: 180))
+        defer { view.prepareForTeardown() }
+        guard let layer = view.layer as? AVSampleBufferDisplayLayer else {
+            say("  FAIL: render: the view has no AVSampleBufferDisplayLayer")
+            return false
+        }
+        var completed: FrameTrace?
+        view.onPresented = { completed = $0 }
+        let arrival = DispatchTime.now().uptimeNanoseconds / 1000
+        var trace = FrameTrace()
+        trace.seq = 1
+        trace.arrival = arrival
+        trace.decodeEnd = arrival
+        trace.dispatch = arrival
+        trace.mainRan = arrival
+        view.display(source, trace: trace)
+
+        let renderer = layer.sampleBufferRenderer
+        guard renderer.status == .rendering, renderer.error == nil,
+              view.drawCount == 1, view.presentCount == 1, view.presentedCount == 1,
+              let completed, completed.seq == 1,
+              completed.handed != 0, completed.presented >= completed.handed,
+              completed.drawStart != 0, completed.drawStart >= arrival,
+              completed.displayOnMain else {
+            say("  FAIL: render: the native layer did not accept the sample buffer"
+                + " (status " + String(renderer.status.rawValue) + ")")
+            return false
+        }
+        say("  render: BGRA " + String(dimensions.width) + "x" + String(dimensions.height)
+            + " ready sample buffer, display-immediately, no EDR metadata; native layer "
+            + "accepted it (status " + String(renderer.status.rawValue) + ", presented "
+            + String(view.presentedCount) + ")")
+        return true
     }
 
     // MARK: - quality
@@ -4449,7 +4436,7 @@ enum SelfTest {
     /// is real below is everything except the pixels: the host's own transaction
     /// (a real control channel, a real client connection, the switch itself, the
     /// capture failure and its retries), the real client session, the real
-    /// NSWindow and CAMetalLayer, and both displays' own geometry as
+    /// NSWindow and AVSampleBufferDisplayLayer, and both displays' own geometry as
     /// CoreGraphics reports it. The second display is the internal panel: it is
     /// registered (1512x982 points, 3024x1964 pixels at 2x) and offline in
     /// clamshell, so its rectangle is the one a switch to it would use.
@@ -4552,9 +4539,13 @@ enum SelfTest {
         func snapshot() -> Snapshot? {
             guard let window = SessionController.shared.window,
                   let view = SessionController.shared.streamView,
-                  let layer = view.layer as? CAMetalLayer else { return nil }
+                  let layer = view.layer as? AVSampleBufferDisplayLayer else { return nil }
+            // Native video layer: its bounds track the view in points and its
+            // contents scale is the backing scale, so this is the backing size.
+            let backingSize = NSSize(width: layer.bounds.width * layer.contentsScale,
+                                     height: layer.bounds.height * layer.contentsScale)
             return Snapshot(content: window.contentLayoutRect.size, view: view.bounds.size,
-                            drawable: layer.drawableSize, aspect: window.contentAspectRatio,
+                            drawable: backingSize, aspect: window.contentAspectRatio,
                             picture: view.pictureRect, scale: window.backingScaleFactor)
         }
         func pump(_ seconds: TimeInterval) {
@@ -5073,7 +5064,7 @@ enum SelfTest {
     // MARK: - frame clock
 
     /// The per-frame clock, measured through the real path: a real window, a
-    /// real CAMetalLayer, a real session, real video over loopback UDP.
+    /// real AVSampleBufferDisplayLayer, a real session, real video over loopback UDP.
     ///
     ///     DZ_FRAME_TRACE=1 dz.app/Contents/MacOS/dz --selftest
     ///
@@ -5141,7 +5132,7 @@ enum SelfTest {
         window.title = "dz frame clock"
         window.contentView = view
         window.makeKeyAndOrderFront(nil)
-        // The compositor hands out drawables to a window it can see, and a
+        // The compositor displays video in a window it can see, and a
         // menubar app is not frontmost on its own.
         app.activate(ignoringOtherApps: true)
         session.start()

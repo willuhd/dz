@@ -2,31 +2,37 @@
 //  StreamView.swift
 //  dz
 //
-//  Draws decoded frames. The decoder's buffer is wrapped as a Metal texture
-//  through a texture cache, so the picture is uploaded rather than copied, and
-//  the frame is presented from the next drawable.
+//  Draws decoded frames with AVFoundation's native sample-buffer video layer.
+//  Each decoded/converted BGRA CVPixelBuffer is wrapped, zero-copy, in a ready
+//  CMSampleBuffer with the DisplayImmediately attachment and enqueued on the
+//  layer's sample-buffer renderer. The layer presents it in sync with the
+//  display; there is no app-owned drawable, command buffer, shader or texture
+//  cache in this path.
 //
-//  Rendering is driven explicitly, from the frame, the resize and the status
-//  change. AppKit never calls draw for a view whose backing layer is a
-//  CAMetalLayer, so a render path that lived there would simply never run.
+//  The stream is 8-bit SDR BGRA end to end. AVSampleBufferDisplayLayer is a
+//  CALayer, so it is pinned explicitly to standard dynamic range: on macOS 26
+//  its default preferredDynamicRange is high, which is not what an SDR desktop
+//  stream wants. No EDR/HDR metadata is attached to the layer or its buffers.
 //
-//  The shader is compiled at runtime rather than from a .metal file: it is a
-//  dozen lines and this keeps the target free of another build setting. A
-//  failure to compile or to build the pipeline is logged rather than swallowed.
+//  AVSampleBufferDisplayLayer has no per-frame "presented" callback. Its
+//  readyForDisplay notification only marks readiness for the first frame; for
+//  the counters, an accepted enqueue is treated as presented with best-effort
+//  timestamps in FrameTrace. Session's decoder-side slot still counts frames
+//  coalesced before they reach this view, exactly as before.
 //
 
 import Cocoa
-import Metal
-import MetalKit
+import AVFoundation
+import CoreMedia
 import CoreVideo
 
 /// One frame's clock.
 ///
-/// Every stamp is this Mac's own uptime in microseconds, and
-/// `drawable.presentedTime` is reported on that same mach clock, so these
-/// numbers subtract from each other with no second origin anywhere - the
-/// mistake commit 3fa586d deleted from the control channel. Nothing here
-/// decides when a frame is shown; it records when it was.
+/// Every stamp is this Mac's own uptime in microseconds. A frame's present time
+/// used to come from the Metal drawable; the native sample-buffer layer has no
+/// per-frame presentation callback, so `presented` here is a best-effort stamp
+/// taken when the layer accepted the sample buffer. Nothing here decides when a
+/// frame is shown; it records the path it took.
 struct FrameTrace {
     /// Matches a decode with the present that followed it. Never zero once set.
     var seq: UInt64 = 0
@@ -40,44 +46,40 @@ struct FrameTrace {
     var dispatch: UInt64 = 0
     /// The main thread picked the frame up.
     var mainRan: UInt64 = 0
-    /// `renderNow` began. The difference from `mainRan` is the hop this frame
-    /// paid between "on the main thread" and "being drawn".
+    /// Rendering this frame began: building its sample buffer.
     var drawStart: UInt64 = 0
-    /// `present` was called on a drawable.
+    /// The ready CMSampleBuffer was handed to the sample-buffer renderer.
     var handed: UInt64 = 0
-    /// What the display itself says, from `drawable.presentedTime`. Zero until
-    /// the layer presents the frame, and zero for a frame that never got there.
+    /// Best-effort present stamp: when the native layer accepted the buffer.
+    /// Zero for a frame that never reached the layer.
     var presented: UInt64 = 0
-    /// A newer frame took this one's place and it never reached the layer.
+    /// A newer frame took this one's place before it reached the layer.
     var coalesced = false
-    /// Whether `display` was entered on the main thread. It is: the decode loop
-    /// hands over through the main queue. Measured per frame rather than
-    /// assumed, because it is what makes a second main-queue hop inside
-    /// `display` a re-queue of work that is already there.
+    /// Whether `display` was entered on the main thread. The session hands
+    /// frames over through the main queue. Measured per frame rather than
+    /// assumed, because it is what keeps the hand-off free of a second hop.
     var displayOnMain = false
 }
 
 final class StreamView: NSView {
-    private let device: MTLDevice?
-    private let queue: MTLCommandQueue?
-    private var metalLayer: CAMetalLayer?
-    private var pipeline: MTLRenderPipelineState?
-    private var textureCache: CVMetalTextureCache?
-
+    /// The view's backing layer, an AVSampleBufferDisplayLayer. Video is drawn
+    /// only by the native layer; the status line is a CATextLayer sublayer.
+    private var videoLayer: AVSampleBufferDisplayLayer?
+    /// Latest accepted picture. Kept so the layer can be shown again after the
+    /// compositor discards its output, without counting a new present.
     private var currentFrame: CVPixelBuffer?
-    /// The clock that came with `currentFrame`, cleared as soon as the frame is
-    /// handed to the layer so a later redraw of the same picture is not counted
-    /// as another present.
-    private var currentTrace: FrameTrace?
-    /// Handed over and not drawn yet. A newer frame replacing it means this one
-    /// was decoded, converted and never shown.
+    /// A frame handed over from a non-main thread, waiting for the main thread.
+    /// Only one waits: a newer one replaces it and the older is reported as
+    /// superseded, so a decode queue can never build an unbounded backlog here.
+    private var pendingFrame: (buffer: CVPixelBuffer, trace: FrameTrace)?
     private var pendingTrace: FrameTrace?
-    /// Frames the layer says it presented, counted from the display's own
-    /// callback: the only event that proves a frame reached the display.
-    /// `presentCount` above counts the call into the layer instead, which also
-    /// counts a frame that was handed over at a moment nothing was composited.
+    private var drainScheduled = false
+    /// Frames the layer accepted for presentation. The native layer gives no
+    /// per-frame callback, so this counts accepted enqueues: the closest
+    /// available measure of frames handed to the display.
     private var presentedFrames = 0
-    /// Frames handed over and then replaced before they were drawn.
+    /// Frames handed over from a background thread and replaced before the
+    /// main thread could enqueue them.
     private var supersededFrames = 0
     private var statusText = "Waiting for frames..."
     private var statusLayer: CATextLayer?
@@ -86,8 +88,9 @@ final class StreamView: NSView {
     private var lastFrameWidth = 0
     private var lastFrameHeight = 0
     /// While a stream is changing geometry, the renderer refuses pictures of
-    /// any other size. The old-resolution frame is removed at the same moment,
-    /// so an in-flight buffer cannot be drawn stretched or flash between shapes.
+    /// any other size. The old-resolution picture is flushed from the native
+    /// layer at the same moment, so an in-flight buffer cannot be drawn
+    /// stretched or flash between shapes.
     private var expectedFrameSize: (width: Int, height: Int)?
     private var geometrySwitchPending = false
     /// Show the status line even though frames have been drawn.
@@ -95,24 +98,24 @@ final class StreamView: NSView {
     /// Set by teardown. Any frame still in flight is dropped rather than
     /// dispatched onto a view that is going away.
     private var tornDown = false
-    /// Counts draw calls, so a headless check can tell whether AppKit ever
-    /// asked us to render.
+    /// Counts visits to the layer's enqueue path, so a headless check can tell
+    /// whether frames reached the native renderer.
     private(set) var drawCount = 0
     private(set) var presentCount = 0
+    private var lastLayerErrorDescription: String?
     private let stateLock = NSLock()
 
-    /// A frame's completed clock, on whatever thread the layer reports the
-    /// present: the moment the display put it on screen, on the same clock the
-    /// frame arrived on.
+    /// A frame's completed clock. With the native sample-buffer layer there is
+    /// no per-frame display callback, so this is called when the layer accepts
+    /// the sample buffer, on the thread that enqueued it.
     var onPresented: ((FrameTrace) -> Void)?
-    /// A frame that was handed over and never drawn, because a newer one took
-    /// its place.
+    /// A frame that was handed over on a background thread and never reached
+    /// the layer, because a newer one took its place.
     var onSuperseded: ((FrameTrace) -> Void)?
     /// The decoded picture changed its pixel dimensions. The handler is asked
-    /// to fit the window to the new shape and answers whether it resized the
-    /// view; when it did, the resize has already drawn the new frame. This is
-    /// what makes the window follow the picture the host is actually sending,
-    /// not only the size the host last reported in its state message.
+    /// to fit the window to the new shape. Its answer is kept in the signature
+    /// for existing callers, but the native layer does not draw on a resize, so
+    /// the new frame is always enqueued here afterwards.
     var onStreamSizeChange: ((NSSize) -> Bool)?
 
     /// The two counters above, for a reader that is not the main thread.
@@ -126,85 +129,64 @@ final class StreamView: NSView {
     }
 
     override init(frame: NSRect) {
-        device = MTLCreateSystemDefaultDevice()
-        queue = device?.makeCommandQueue()
         super.init(frame: frame)
         wantsLayer = true
+        // The backing layer is a video layer managed by AVFoundation; AppKit
+        // must never try to draw ordinary view contents into it.
+        layerContentsRedrawPolicy = .never
     }
 
-    /// Everything Metal is built here rather than in init.
-    ///
-    /// A view outside a window has no backing layer yet, so configuring in
-    /// init silently did nothing: no pipeline, no texture cache, no drawable,
-    /// and a window that stayed blank while input on the same view worked.
-    /// The view's backing layer is the Metal layer. This is the arrangement
-    /// that drew correctly, so it is kept rather than replaced with a sublayer.
-    /// This stream is 8-bit SDR AV1 end to end. Pin the presentation layer to
-    /// SDR sRGB so the window cannot ask the compositor for EDR headroom just
-    /// because the client display happens to be HDR-capable. dz sends no HDR
-    /// metadata and has no tone-mapping path; EDR here is never picture content.
-    private static let sdrColorSpace = CGColorSpace(name: CGColorSpace.sRGB)
-
-    /// macOS 26 replaced wantsExtendedDynamicRangeContent's role with
-    /// preferredDynamicRange and per-layer contentsHeadroom. Merely setting
-    /// the deprecated BOOL NO leaves the newer pathway able to expand a
-    /// drawable to display headroom; on an HDR panel the whole display can
-    /// brighten (up to the panel's 2x EDR range). State SDR on every API macOS
-    /// offers: no legacy EDR, standard dynamic range, zero headroom, no EDR
-    /// metadata, and an explicit sRGB colourspace.
-    static func pinToSDR(_ layer: CAMetalLayer) {
+    /// The stream is 8-bit SDR BGRA end to end. Pin the native layer to standard
+    /// dynamic range on every API macOS offers. macOS 26 defaults CALayers to
+    /// `preferredDynamicRange == .high`; leaving that alone lets the compositor
+    /// treat the video as HDR-capable and raise SDR white/headroom on an HDR
+    /// panel. There is no EDR metadata to set on AVSampleBufferDisplayLayer;
+    /// the BGRA sample buffers carry none either.
+    static func pinToSDR(_ layer: CALayer) {
         layer.wantsExtendedDynamicRangeContent = false
-        layer.colorspace = Self.sdrColorSpace
-        layer.edrMetadata = nil
         if #available(macOS 26.0, *) {
             layer.preferredDynamicRange = .standard
             layer.contentsHeadroom = 0
         }
     }
 
-    override func makeBackingLayer() -> CALayer {
-        let layer = CAMetalLayer()
+    private static func configureVideoLayer(_ layer: AVSampleBufferDisplayLayer) {
         layer.isOpaque = true
-        Self.pinToSDR(layer)
+        layer.backgroundColor = CGColor.black
+        // Letterbox inside the view exactly as the old viewport did; pointer
+        // coordinates are mapped through pictureRect using the same aspect.
+        layer.videoGravity = .resizeAspect
+        pinToSDR(layer)
+    }
+
+    override func makeBackingLayer() -> CALayer {
+        let layer = AVSampleBufferDisplayLayer()
+        Self.configureVideoLayer(layer)
         return layer
     }
 
     private func setupIfNeeded() {
-        guard pipeline == nil, let device, let metalLayer = layer as? CAMetalLayer else { return }
-        self.metalLayer = metalLayer
-        metalLayer.device = device
-        metalLayer.pixelFormat = .bgra8Unorm
-        metalLayer.framebufferOnly = true
-        metalLayer.isOpaque = true
-        // Also asserted at the point the drawable is configured: SDR is a
-        // property of this renderer, not a default inherited from the display.
-        Self.pinToSDR(metalLayer)
-        // Left at its default, which lets nextDrawable give up and return nil.
-        // Turning the timeout off makes a window that is not being composited -
-        // a Space switch, a minimised window, a sleeping display - park the main
-        // thread inside Metal, and that is also the thread every key event and
-        // the session event tap run on.
-        CVMetalTextureCacheCreate(kCFAllocatorDefault, nil, device, nil, &textureCache)
-        buildPipeline(device: device, pixelFormat: metalLayer.pixelFormat)
+        guard !tornDown, statusLayer == nil else { return }
+        guard let backing = (videoLayer ?? (layer as? AVSampleBufferDisplayLayer)) else { return }
+        videoLayer = backing
+        Self.configureVideoLayer(backing)
 
         let text = CATextLayer()
         text.fontSize = 13
         text.alignmentMode = .center
         text.foregroundColor = NSColor.white.withAlphaComponent(0.75).cgColor
         text.contentsScale = 2
-        metalLayer.addSublayer(text)
+        backing.addSublayer(text)
         statusLayer = text
 
-        updateDrawableSize()
+        updateLayerGeometry()
         updateStatusLayer()
     }
 
-    /// Releases the Metal objects while the layer they belong to is still
-    /// alive.
-    ///
-    /// Tearing a CAMetalLayer down with a texture cache still holding images
-    /// from its device faults on close. Doing it in this order, on the main
-    /// thread, before the window goes away, is what keeps the process alive.
+    /// Stops the native renderer and releases what the view owns while the
+    /// window is still alive. Called on the main thread before the window goes
+    /// away; dropping a live sample-buffer layer with samples in flight is what
+    /// this ordering avoids.
     func prepareForTeardown() {
         guard Thread.isMainThread else {
             DispatchQueue.main.async { [weak self] in self?.prepareForTeardown() }
@@ -221,19 +203,22 @@ final class StreamView: NSView {
         onLocalShortcut = nil
         stateLock.lock()
         currentFrame = nil
-        currentTrace = nil
+        pendingFrame = nil
         pendingTrace = nil
+        drainScheduled = false
         framesSeen = 0
         stateLock.unlock()
 
-        if let cache = textureCache {
-            CVMetalTextureCacheFlush(cache, 0)
+        if let backing = videoLayer ?? (layer as? AVSampleBufferDisplayLayer) {
+            let renderer = backing.sampleBufferRenderer
+            if renderer.status != .unknown {
+                renderer.flush(removingDisplayedImage: true, completionHandler: nil)
+            }
         }
-        textureCache = nil
-        pipeline = nil
+        videoLayer = nil
         statusLayer?.removeFromSuperlayer()
         statusLayer = nil
-        metalLayer = nil
+        lastLayerErrorDescription = nil
     }
 
     /// What to show before the first frame, so a viewer knows what stage it is
@@ -244,7 +229,6 @@ final class StreamView: NSView {
             self.statusText = text
             self.statusForced = !text.isEmpty
             self.updateStatusLayer()
-            self.renderNow()
         }
     }
 
@@ -260,82 +244,97 @@ final class StreamView: NSView {
                                    width: bounds.width, height: 20)
     }
 
-    /// A CAMetalLayer renders into whatever its drawable size says. Left at
-    /// zero, which is the default, every nextDrawable returns nil and the view
-    /// stays blank however many frames arrive.
-    private func updateDrawableSize() {
-        guard let metalLayer else { return }
+    /// The native layer's contents scale follows the display it is on. Its
+    /// bounds are the view's bounds, maintained by AppKit; the video gravity
+    /// handles any letterboxing inside them.
+    private func updateLayerGeometry() {
+        guard let backing = videoLayer ?? (layer as? AVSampleBufferDisplayLayer) else { return }
         let scale = window?.backingScaleFactor ?? 2
-        metalLayer.contentsScale = scale
-        let size = bounds.size
-        guard size.width > 0, size.height > 0 else { return }
-        let drawable = CGSize(width: size.width * scale, height: size.height * scale)
-        if metalLayer.drawableSize != drawable {
-            metalLayer.drawableSize = drawable
-            metalLayer.needsDisplayOnBoundsChange = true
+        if backing.contentsScale != scale {
+            backing.contentsScale = scale
         }
     }
 
     override func setFrameSize(_ newSize: NSSize) {
         super.setFrameSize(newSize)
-        updateDrawableSize()
+        updateLayerGeometry()
         updateStatusLayer()
-        renderNow()
     }
 
     override func viewDidChangeBackingProperties() {
         super.viewDidChangeBackingProperties()
-        updateDrawableSize()
-        needsDisplay = true
+        updateLayerGeometry()
+        updateStatusLayer()
     }
 
-    /// True while the window is being composited.
-    ///
-    /// AppKit's visible flag is not the same thing: a window is still visible on
-    /// a Space that is not the active one, and the compositor is not handing out
-    /// drawables then.
-    private var isComposited: Bool {
-        guard let window, window.isVisible else { return false }
-        return window.occlusionState.contains(.visible)
-    }
-
-    /// Coming back on screen draws the newest frame, because nothing was drawn
-    /// while it was away.
+    /// Coming back on screen shows the newest frame again if the compositor
+    /// discarded the layer's output while it was hidden. Normally the native
+    /// layer keeps its image and this does nothing.
     @objc private func windowOcclusionChanged(_ notification: Notification) {
         guard let window = notification.object as? NSWindow, window == self.window else { return }
-        if window.occlusionState.contains(.visible) { renderNow() }
+        if window.occlusionState.contains(.visible) { recoverDisplayIfNeeded() }
     }
 
+    private func recoverDisplayIfNeeded() {
+        guard Thread.isMainThread else {
+            DispatchQueue.main.async { [weak self] in self?.recoverDisplayIfNeeded() }
+            return
+        }
+        guard !tornDown, let backing = videoLayer ?? (layer as? AVSampleBufferDisplayLayer) else { return }
+        let renderer = backing.sampleBufferRenderer
+        if renderer.status == .failed || renderer.requiresFlushToResumeDecoding {
+            renderer.flush(removingDisplayedImage: false, completionHandler: nil)
+        }
+        var ready = renderer.status == .rendering
+        if #available(macOS 14.4, *) { ready = backing.isReadyForDisplay }
+        guard !ready else { return }
+        guard let frame = currentFrame, let sample = Self.makeSampleBuffer(from: frame) else { return }
+        drawCount += 1
+        renderer.enqueue(sample)
+        if renderer.status != .failed { presentCount += 1 }
+    }
 
     required init?(coder: NSCoder) { fatalError("not used") }
 
     override var isFlipped: Bool { true }
 
     /// Announce the geometry the host is switching to. Called on every host
-    /// state; only a changed target clears the picture and arms the gate. An
-    /// error that leaves the host at its old size changes the target back and
-    /// immediately re-admits old-size frames instead of waiting for ever.
+    /// state; only a changed target clears the picture and arms the gate. The
+    /// native layer is flushed with its displayed image removed, so the old
+    /// resolution cannot remain stretched across the switch.
     func expectGeometry(width: Int, height: Int) {
         let apply = { [weak self] in
-            guard let self else { return }
+            guard let self, !self.tornDown else { return }
             self.stateLock.lock()
             let changed = self.expectedFrameSize?.width != width || self.expectedFrameSize?.height != height
             if changed {
                 self.expectedFrameSize = (width, height)
                 self.geometrySwitchPending = true
                 self.currentFrame = nil
-                self.currentTrace = nil
+                self.pendingFrame = nil
                 self.pendingTrace = nil
                 self.lastFrameWidth = 0
                 self.lastFrameHeight = 0
-                if let cache = self.textureCache { CVMetalTextureCacheFlush(cache, 0) }
             }
             self.stateLock.unlock()
             if changed {
+                self.clearDisplayedPicture()
                 self.setStatus("Switching to " + String(width) + " × " + String(height) + "…")
             }
         }
         if Thread.isMainThread { apply() } else { DispatchQueue.main.async(execute: apply) }
+    }
+
+    private func clearDisplayedPicture() {
+        guard Thread.isMainThread else {
+            DispatchQueue.main.async { [weak self] in self?.clearDisplayedPicture() }
+            return
+        }
+        guard let backing = videoLayer ?? (layer as? AVSampleBufferDisplayLayer) else { return }
+        let renderer = backing.sampleBufferRenderer
+        if renderer.status != .unknown {
+            renderer.flush(removingDisplayedImage: true, completionHandler: nil)
+        }
     }
 
     /// Hands a decoded frame to the display. Safe to call from the decode queue.
@@ -343,205 +342,184 @@ final class StreamView: NSView {
         guard !tornDown else { return }
         var trace = trace
         trace.displayOnMain = Thread.isMainThread
-        var replaced: FrameTrace?
-        stateLock.lock()
+        if Thread.isMainThread {
+            deliverOnMain(buffer, trace: trace)
+        } else {
+            acceptFromBackground(buffer, trace: trace)
+        }
+    }
+
+    /// One waiting slot for a frame that arrived off the main thread. A newer
+    /// frame replaces the waiting one, which is reported as superseded; only a
+    /// single main-thread drain is kept scheduled.
+    private func acceptFromBackground(_ buffer: CVPixelBuffer, trace: FrameTrace) {
         let w = CVPixelBufferGetWidth(buffer), h = CVPixelBufferGetHeight(buffer)
-        if let target = expectedFrameSize, target.width != w || target.height != h {
-            // Old-shape packets already on the wire and stale main-thread
-            // blocks are common during a switch. They must not reach the layer.
+        var replaced: FrameTrace?
+        var schedule = false
+        stateLock.lock()
+        if tornDown {
             stateLock.unlock()
             return
         }
-        if geometrySwitchPending { geometrySwitchPending = false }
-        // A frame still waiting to be drawn is about to be replaced: it was
-        // decoded, converted and will never be shown. Counting it here is what
-        // separates presented frames from decoded ones.
+        if let target = expectedFrameSize, target.width != w || target.height != h {
+            stateLock.unlock()
+            return
+        }
         if let waiting = pendingTrace {
             supersededFrames += 1
             replaced = waiting
         }
-        currentTrace = trace
+        pendingFrame = (buffer, trace)
         pendingTrace = trace
-        currentFrame = buffer
+        if !drainScheduled {
+            drainScheduled = true
+            schedule = true
+        }
+        stateLock.unlock()
+        if let replaced { onSuperseded?(replaced) }
+        if schedule {
+            DispatchQueue.main.async { [weak self] in self?.drainPendingFrame() }
+        }
+    }
+
+    private func drainPendingFrame() {
+        stateLock.lock()
+        let pending = pendingFrame
+        pendingFrame = nil
+        drainScheduled = false
+        if let pending, pendingTrace?.seq == pending.trace.seq { pendingTrace = nil }
+        stateLock.unlock()
+        guard let pending else { return }
+        deliverOnMain(pending.buffer, trace: pending.trace)
+    }
+
+    /// Wraps a BGRA IOSurface-backed pixel buffer in a ready CMSampleBuffer and
+    /// marks it DisplayImmediately. No HDR/EDR metadata is attached.
+    static func makeSampleBuffer(from pixelBuffer: CVPixelBuffer) -> CMSampleBuffer? {
+        guard CVPixelBufferGetPixelFormatType(pixelBuffer) == kCVPixelFormatType_32BGRA else {
+            NSLog("dz: native renderer expects BGRA pixel buffers")
+            return nil
+        }
+        var format: CMVideoFormatDescription?
+        var status = CMVideoFormatDescriptionCreateForImageBuffer(allocator: kCFAllocatorDefault,
+                                                                  imageBuffer: pixelBuffer,
+                                                                  formatDescriptionOut: &format)
+        guard status == noErr, let format else {
+            NSLog("dz: could not describe the BGRA frame for display (%d)", status)
+            return nil
+        }
+        var timing = CMSampleTimingInfo(duration: .invalid,
+                                        presentationTimeStamp: .invalid,
+                                        decodeTimeStamp: .invalid)
+        var sample: CMSampleBuffer?
+        status = CMSampleBufferCreateReadyWithImageBuffer(allocator: kCFAllocatorDefault,
+                                                          imageBuffer: pixelBuffer,
+                                                          formatDescription: format,
+                                                          sampleTiming: &timing,
+                                                          sampleBufferOut: &sample)
+        guard status == noErr, let sample else {
+            NSLog("dz: could not wrap the BGRA frame as a sample buffer (%d)", status)
+            return nil
+        }
+        guard let attachments = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: true),
+              CFArrayGetCount(attachments) > 0,
+              let raw = CFArrayGetValueAtIndex(attachments, 0) else {
+            NSLog("dz: could not attach display-immediately to the sample buffer")
+            return nil
+        }
+        let dictionary = Unmanaged<CFMutableDictionary>
+            .fromOpaque(UnsafeMutableRawPointer(mutating: raw)).takeUnretainedValue()
+        CFDictionarySetValue(dictionary,
+                             Unmanaged.passUnretained(kCMSampleAttachmentKey_DisplayImmediately).toOpaque(),
+                             Unmanaged.passUnretained(kCFBooleanTrue).toOpaque())
+        return sample
+    }
+
+    private static func clockMicros() -> UInt64 {
+        DispatchTime.now().uptimeNanoseconds / 1000
+    }
+
+    /// The real draw: update the view's picture state on the main thread, wrap
+    /// the pixel buffer as a ready sample buffer and enqueue it on the native
+    /// layer's renderer. Mirrors the decoder's hand-off; no extra queue hop.
+    private func deliverOnMain(_ buffer: CVPixelBuffer, trace incoming: FrameTrace) {
+        setupIfNeeded()
+        guard let backing = videoLayer ?? (layer as? AVSampleBufferDisplayLayer), !tornDown else { return }
+        let w = CVPixelBufferGetWidth(buffer), h = CVPixelBufferGetHeight(buffer)
+        var replaced: FrameTrace?
         var frameSizeChanged = false
+        var hideStatus = false
+        stateLock.lock()
+        guard !tornDown else {
+            stateLock.unlock()
+            return
+        }
+        if let target = expectedFrameSize, target.width != w || target.height != h {
+            // Old-shape packets already on the wire and stale blocks are common
+            // during a switch. They must not reach the layer.
+            stateLock.unlock()
+            return
+        }
+        if geometrySwitchPending { geometrySwitchPending = false }
+        // A frame waiting from a background caller is about to be replaced by
+        // this newer main-thread frame.
+        if pendingFrame != nil {
+            if let waiting = pendingTrace {
+                supersededFrames += 1
+                replaced = waiting
+            }
+            pendingFrame = nil
+            pendingTrace = nil
+        }
+        currentFrame = buffer
         if w > 0, h > 0 { frameAspect = Double(w) / Double(h) }
-        // A texture cache keeps the images it made, and those images belong to
-        // the pool they came from. After a resolution change the old pool is
-        // gone but its surfaces would stay pinned here.
         if w > 0, h > 0, w != lastFrameWidth || h != lastFrameHeight {
             lastFrameWidth = w
             lastFrameHeight = h
             frameSizeChanged = true
-            if let cache = textureCache { CVMetalTextureCacheFlush(cache, 0) }
         }
         framesSeen += 1
         let first = framesSeen == 1
+        if first || statusForced { hideStatus = true }
         stateLock.unlock()
         if let replaced { onSuperseded?(replaced) }
-        if first || statusForced {
-            DispatchQueue.main.async { [weak self] in
-                self?.statusForced = false
-                self?.statusLayer?.isHidden = true
-            }
-        }
-        // The frame is already on the main thread here. The decode loop hands it
-        // over through DispatchQueue.main.async - that is the hop that leaves the
-        // receive queue - and this is only ever reached from that block, which
-        // the clock in FrameTrace confirms frame by frame (displayOnMain was true
-        // for every frame that got here). Re-queueing it there drew every frame
-        // one run-loop turn later than it needed to be.
-        //
-        // What that turn costs is what the main thread was doing when the block
-        // landed. Idle, it is one queue drain: the draw began 0.04 ms (median,
-        // p95 0.06) after the main thread had the frame, against 0.02 ms (p95
-        // 0.03) now. Busy with 0.4 ms of its own work every 2 ms, it is that
-        // turn's worth of whatever is ahead of it: 0.04 ms median but 0.42 ms at
-        // the 95th percentile, against 0.02 ms median and 0.03 ms at the 95th
-        // with the hop gone. renderNow() takes the hop itself when it is called
-        // off the main thread, so this stays safe from anywhere else - it just
-        // takes one hop instead of two.
-        //
-        // When the picture's shape changes, the window follows the frame that
-        // has just been installed above. The handler resizes the window, and
-        // that resize already draws this frame; drawing it again here would
-        // present the same picture twice. A stable picture goes straight to
-        // renderNow, exactly as before.
-        var renderedByResize = false
+        // When the picture's shape changes the window follows the frame. The
+        // native layer does not draw on resize, so the frame is still enqueued
+        // below regardless of what the handler answers.
         if frameSizeChanged, let onStreamSizeChange {
-            let size = NSSize(width: w, height: h)
-            if Thread.isMainThread {
-                renderedByResize = onStreamSizeChange(size)
-            } else {
-                DispatchQueue.main.async { [weak self] in
-                    guard let self else { return }
-                    if !onStreamSizeChange(size) { self.renderNow() }
-                }
-                return
-            }
+            _ = onStreamSizeChange(NSSize(width: w, height: h))
         }
-        if !renderedByResize { renderNow() }
-    }
-
-    private func buildPipeline(device: MTLDevice, pixelFormat: MTLPixelFormat) {
-        let library: MTLLibrary
-        do {
-            library = try device.makeLibrary(source: StreamShaders.source, options: nil)
-        } catch {
-            NSLog("dz: shader failed to compile: %@", String(describing: error))
-            return
-        }
-        guard let vertexFn = library.makeFunction(name: "vertex_main"),
-              let fragmentFn = library.makeFunction(name: "fragment_main") else {
-            NSLog("dz: shader is missing its entry points")
-            return
-        }
-
-        let descriptor = MTLRenderPipelineDescriptor()
-        descriptor.vertexFunction = vertexFn
-        descriptor.fragmentFunction = fragmentFn
-        descriptor.colorAttachments[0].pixelFormat = pixelFormat
-        do {
-            pipeline = try device.makeRenderPipelineState(descriptor: descriptor)
-        } catch {
-            // Saying so is the difference between a black window and a
-            // diagnosable one: a transient failure used to be permanent and
-            // silent, because nothing ever tried again.
-            NSLog("dz: render pipeline failed: %@", String(describing: error))
-            pipeline = nil
-        }
-    }
-
-    override func draw(_ dirtyRect: NSRect) {
-        renderNow()
-    }
-
-    /// Draws the current frame and presents it.
-    ///
-    /// AppKit never calls draw for a view whose backing layer is a
-    /// CAMetalLayer, so rendering is driven from here instead: when a frame
-    /// arrives, when the view resizes, and when status changes.
-    func renderNow() {
         guard !tornDown else { return }
-        guard Thread.isMainThread else {
-            DispatchQueue.main.async { [weak self] in self?.renderNow() }
+        let drawStart = Self.clockMicros()
+        guard let sample = Self.makeSampleBuffer(from: buffer) else { return }
+        let renderer = backing.sampleBufferRenderer
+        if renderer.status == .failed || renderer.requiresFlushToResumeDecoding {
+            renderer.flush(removingDisplayedImage: false, completionHandler: nil)
+        }
+        drawCount += 1
+        var done = incoming
+        done.drawStart = drawStart
+        done.handed = Self.clockMicros()
+        renderer.enqueue(sample)
+        if renderer.status == .failed {
+            let description = renderer.error.map { String(describing: $0) } ?? "unknown error"
+            if description != lastLayerErrorDescription {
+                NSLog("dz: sample buffer layer could not render: %@", description)
+                lastLayerErrorDescription = description
+            }
             return
         }
-        // Drawing to a window nobody is compositing is what turned a Space
-        // switch into a stall, so it is skipped rather than waited out.
-        guard isComposited else { return }
-        // Build first, then look: the guard came before the only constructor,
-        // so one failed build left a black window for the rest of the launch.
-        setupIfNeeded()
-        guard pipeline != nil else { return }
-        drawCount += 1
-        let drawStart = DispatchTime.now().uptimeNanoseconds / 1000
-        updateDrawableSize()
-        guard let device, let queue, let pipeline, let textureCache,
-              let metalLayer,
-              metalLayer.drawableSize.width > 0, metalLayer.drawableSize.height > 0,
-              let drawable = metalLayer.nextDrawable(),
-              let commandBuffer = queue.makeCommandBuffer() else { return }
-
-        stateLock.lock()
-        let frame = currentFrame
-        let frameTrace = currentTrace
-        stateLock.unlock()
-        let viewport = pictureViewport(drawableSize: metalLayer.drawableSize)
-
-        let pass = MTLRenderPassDescriptor()
-        pass.colorAttachments[0].texture = drawable.texture
-        pass.colorAttachments[0].loadAction = .clear
-        pass.colorAttachments[0].storeAction = .store
-        pass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
-
-        guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: pass) else { return }
-
-        if let frame {
-            var textureRef: CVMetalTexture?
-            let width = CVPixelBufferGetWidth(frame)
-            let height = CVPixelBufferGetHeight(frame)
-            CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, textureCache, frame, nil,
-                                                      .bgra8Unorm, width, height, 0, &textureRef)
-            if textureRef == nil {
-                NSLog("dz: could not wrap the decoded buffer as a texture")
-            }
-            if let textureRef, let texture = CVMetalTextureGetTexture(textureRef) {
-                encoder.setRenderPipelineState(pipeline)
-                encoder.setFragmentTexture(texture, index: 0)
-                encoder.setViewport(viewport)
-                encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
-            }
-        }
-
-        encoder.endEncoding()
+        lastLayerErrorDescription = nil
         presentCount += 1
-        // The frame's clock ends at the display, not at the commit: the layer is
-        // asked for the time it actually presented, which is a refresh boundary
-        // rather than "now", and is the number a playout decision would be
-        // judged on. The handler runs on the layer's own thread.
-        if var trace = frameTrace {
-            trace.drawStart = drawStart
-            trace.handed = DispatchTime.now().uptimeNanoseconds / 1000
-            drawable.addPresentedHandler { [weak self] drawable in
-                guard let self else { return }
-                var done = trace
-                done.presented = UInt64(max(0, drawable.presentedTime) * 1_000_000)
-                self.stateLock.lock()
-                self.presentedFrames += 1
-                self.stateLock.unlock()
-                self.onPresented?(done)
-            }
-            stateLock.lock()
-            // Handed: a redraw of the same picture (a resize, coming back on
-            // screen) draws the frame again and must not count as another
-            // present.
-            if currentTrace?.seq == trace.seq { currentTrace = nil }
-            if pendingTrace?.seq == trace.seq { pendingTrace = nil }
-            stateLock.unlock()
+        done.presented = Self.clockMicros()
+        stateLock.lock()
+        presentedFrames += 1
+        stateLock.unlock()
+        if hideStatus {
+            statusForced = false
+            statusLayer?.isHidden = true
         }
-        commandBuffer.present(drawable)
-        commandBuffer.commit()
-        _ = device
+        onPresented?(done)
     }
 
     // MARK: - Input
@@ -560,8 +538,9 @@ final class StreamView: NSView {
         super.viewDidMoveToWindow()
         window?.makeFirstResponder(self)
         setupIfNeeded()
-        updateDrawableSize()
-        renderNow()
+        updateLayerGeometry()
+        updateStatusLayer()
+        recoverDisplayIfNeeded()
         if trackingAreas.isEmpty {
             addTrackingArea(NSTrackingArea(rect: .zero,
                                            options: [.activeInKeyWindow, .mouseMoved, .inVisibleRect],
