@@ -742,7 +742,19 @@ final class HostSession {
         audioReportsAtLastLook = 0
         audioLiveness = AudioLiveness(baseline: clientAudioTotal)
         stateLock.unlock()
+        // A disconnect or newer capability can retire this port while the
+        // baseline was being reset. Check under stateLock without senderLock
+        // (the locks are never nested), then under senderLock check the peer.
+        stateLock.lock()
+        let stillWanted = running && clientAudioPort == port
+        stateLock.unlock()
+        guard stillWanted else { created.close(); return }
         senderLock.lock()
+        guard peerAddress == peer else {
+            senderLock.unlock()
+            created.close()
+            return
+        }
         audioSender = created
         audioSenderPort = port
         senderLock.unlock()
@@ -2187,9 +2199,18 @@ final class ClientSession {
                     }
                     expectedVideoSize = (frameWidth, frameHeight)
                     expectedSizeSetAt = Date()
+                    // StreamView has its own geometry gate for CAMetalLayer.
+                    // When the receive side adopts an unreported frame size,
+                    // tell the view too or it rejects every subsequent frame.
+                    DispatchQueue.main.async { [weak view] in
+                        view?.expectGeometry(width: frameWidth, height: frameHeight)
+                    }
                 } else if expectedVideoSize == nil {
                     expectedVideoSize = (frameWidth, frameHeight)
                     expectedSizeSetAt = Date()
+                    DispatchQueue.main.async { [weak view] in
+                        view?.expectGeometry(width: frameWidth, height: frameHeight)
+                    }
                 }
                 traceSeq &+= 1
                 var trace = FrameTrace()
