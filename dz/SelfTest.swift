@@ -4187,7 +4187,10 @@ enum SelfTest {
         var modernSDR = true
         var modernText = ""
         if #available(macOS 26.0, *) {
-            modernSDR = layer.preferredDynamicRange == .standard && layer.contentsHeadroom == 0
+            // 0 is CoreVideo/Quartz 'untagged', not zero headroom. SDR white
+            // is a 1.0 headroom multiple; values between 0 and 1 are undefined.
+            modernSDR = layer.preferredDynamicRange == .standard && layer.contentsHeadroom == 1
+                && layer.toneMapMode == .never
             modernText = ", preferredDynamicRange " + layer.preferredDynamicRange.rawValue
                 + ", contentsHeadroom " + String(format: "%.1f", layer.contentsHeadroom)
         }
