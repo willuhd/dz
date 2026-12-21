@@ -220,13 +220,6 @@ final class SessionController: NSObject {
                 DispatchQueue.main.async {
                     guard let session else { return }
                     self?.hostState = session.hostState
-                    // Follow announced host geometry immediately. Waiting for
-                    // the renderer's first new-size frame left the window at its
-                    // old content size; AVSampleBufferDisplayLayer then clipped
-                    // the new format inside that old bounds with bars.
-                    if let announced = session.hostState?.settings {
-                        self?.applyStreamSize(NSSize(width: announced.width, height: announced.height))
-                    }
                     self?.onChange?()
                 }
             }

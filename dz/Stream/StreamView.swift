@@ -280,7 +280,7 @@ final class StreamView: NSView {
             DispatchQueue.main.async { [weak self] in self?.recoverDisplayIfNeeded() }
             return
         }
-        guard !tornDown, let backing = videoLayer ?? (layer as? AVSampleBufferDisplayLayer), !backing.isHidden else { return }
+        guard !tornDown, let backing = videoLayer ?? (layer as? AVSampleBufferDisplayLayer) else { return }
         let renderer = backing.sampleBufferRenderer
         if renderer.status == .failed || renderer.requiresFlushToResumeDecoding {
             renderer.flush(removingDisplayedImage: false, completionHandler: nil)
@@ -335,10 +335,6 @@ final class StreamView: NSView {
         if renderer.status != .unknown {
             renderer.flush(removingDisplayedImage: true, completionHandler: nil)
         }
-        // Keep the old decoded image from being recomposited in the bars while
-        // the window and layer change format. The next accepted frame of the
-        // new geometry reveals the layer again immediately before enqueue.
-        backing.isHidden = true
     }
 
     /// Hands a decoded frame to the display. Safe to call from the decode queue.
@@ -500,7 +496,6 @@ final class StreamView: NSView {
         if renderer.status == .failed || renderer.requiresFlushToResumeDecoding {
             renderer.flush(removingDisplayedImage: false, completionHandler: nil)
         }
-        backing.isHidden = false
         drawCount += 1
         var done = incoming
         done.drawStart = drawStart
