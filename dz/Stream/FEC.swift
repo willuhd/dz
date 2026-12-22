@@ -81,12 +81,15 @@ enum GF256 {
 
 enum FECError: Error, CustomStringConvertible {
     case tooManyErasures(Int, Int)
+    case tooManyDataBlocks(Int)
     case singular
 
     var description: String {
         switch self {
         case .tooManyErasures(let lost, let available):
             return "lost blocks with only parity available"
+        case .tooManyDataBlocks(let count):
+            return "too many data blocks for one GF(256) block: " + String(count)
         case .singular:
             return "parity system is singular"
         }
@@ -94,7 +97,18 @@ enum FECError: Error, CustomStringConvertible {
 }
 
 /// Systematic Reed-Solomon over the fragments of one frame.
+///
+/// One FEC block holds at most `blockSize` (255) data fragments: the
+/// evaluation points are the parity index plus one in GF(256), whose
+/// multiplicative group has order 255, so columns `i` and `i + 255` are
+/// identical and a larger block is singular. Frames with more data fragments
+/// are split into independent blocks by the caller (VideoFragmenter and
+/// FrameAssembler); AudioBlockEncoder's blocks are four fragments.
 struct FEC {
+    /// Maximum data fragments in one independent Reed-Solomon block. Also the
+    /// stride between blocks' parity fragment indices on the wire.
+    static let blockSize = 255
+
     /// Parity blocks for a frame.
     ///
     /// The ratio is not a setting any more, it is a measurement: the session
@@ -123,12 +137,17 @@ struct FEC {
     }
 
     /// Parity blocks for the given data blocks. Shorter blocks are zero padded.
+    ///
+    /// `data` must fit one GF(256) block (`FEC.blockSize` entries); larger
+    /// frames are split by the caller. Refusing rather than silently building
+    /// a singular matrix keeps the old single-block trap out of this function.
     static func encode(data: [Data], parity: Int) -> [Data] {
         // Evaluation points are the parity index plus one, in a byte, so there
         // can be at most 255 of them. Anything larger used to trap inside
         // UInt8(j + 1) and take the process with it.
         guard parity > 0, !data.isEmpty else { return [] }
         guard parity <= 255 else { return [] }
+        guard data.count <= blockSize else { return [] }
         let k = data.count
         let length = data.map { $0.count }.max() ?? 0
         guard length > 0 else { return [] }
@@ -159,9 +178,10 @@ struct FEC {
     }
 
     /// Rebuilds the full set of data blocks. Indices missing from received
-    /// are the erasures.
+    /// are the erasures. `dataCount` must fit one GF(256) block.
     static func decode(received: [Int: Data], dataCount: Int,
                        parity: [Int: Data]) throws -> [Data] {
+        guard dataCount <= blockSize else { throw FECError.tooManyDataBlocks(dataCount) }
         let length = (Array(received.values) + Array(parity.values)).map { $0.count }.max() ?? 0
         let missing = (0..<dataCount).filter { received[$0] == nil }
 

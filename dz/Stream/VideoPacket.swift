@@ -130,16 +130,35 @@ enum VideoFragmenter {
                                    totalBytes: UInt32(frame.count), payload: payload))
         }
 
-        let parity = FEC.parityCount(for: count, overhead: parityOverhead)
-        guard parity > 0 else { return out }
-        let blocks = FEC.encode(data: data, parity: parity)
-        for (offset, block) in blocks.enumerated() {
-            out.append(VideoPacket(frameIndex: frameIndex,
-                                   fragmentIndex: UInt16(count + offset),
-                                   fragmentCount: UInt16(count),
-                                   flags: flags.union(.parity),
-                                   timestampMicros: timestampMicros,
-                                   totalBytes: UInt32(frame.count), payload: block))
+        // GF(256) columns repeat every 255 data fragments, so a single block
+        // with more than 255 data fragments is singular. Split the frame into
+        // independent blocks of at most FEC.blockSize data fragments, each
+        // with its own parity. Parity fragment indices are strided by
+        // FEC.blockSize per block: count + blockIndex * FEC.blockSize + j.
+        // For frames of 255 data fragments or fewer this is the old
+        // count + j layout, so the wire format is unchanged for small frames.
+        let blockSize = FEC.blockSize
+        let blockCount = (count + blockSize - 1) / blockSize
+        for blockIndex in 0..<blockCount {
+            let start = blockIndex * blockSize
+            let end = min(count, start + blockSize)
+            let parity = FEC.parityCount(for: end - start, overhead: parityOverhead)
+            guard parity > 0 else { continue }
+            let baseIndex = count + blockIndex * blockSize
+            // A frame close to UInt16.max cannot index parity past the wire's
+            // 16-bit fragment field; send what fits rather than trapping in
+            // the conversion.
+            guard baseIndex <= Int(UInt16.max) else { break }
+            let blocks = FEC.encode(data: Array(data[start..<end]), parity: parity)
+            for (offset, block) in blocks.enumerated() {
+                guard let fragmentIndex = UInt16(exactly: baseIndex + offset) else { break }
+                out.append(VideoPacket(frameIndex: frameIndex,
+                                       fragmentIndex: fragmentIndex,
+                                       fragmentCount: UInt16(count),
+                                       flags: flags.union(.parity),
+                                       timestampMicros: timestampMicros,
+                                       totalBytes: UInt32(frame.count), payload: block))
+            }
         }
         return out
     }
@@ -221,7 +240,11 @@ final class FrameAssembler {
     private(set) var malformed = 0
 
     init(maxAgeSeconds: Double = 1.0, maxBufferedBytes: Int = 32 * 1024 * 1024) {
-        maxAgeNanos = UInt64(maxAgeSeconds * 1_000_000_000)
+        // maxAgeSeconds can be derived from a peer's reported settings; clamp
+        // it to a finite range before the nanosecond conversion so a hostile
+        // or broken value cannot trap here.
+        let seconds = maxAgeSeconds.isFinite ? min(max(maxAgeSeconds, 0), 60) : 1.0
+        maxAgeNanos = UInt64(seconds * 1_000_000_000)
         self.maxBufferedBytes = max(1, maxBufferedBytes)
     }
 
@@ -229,10 +252,6 @@ final class FrameAssembler {
     /// from the network, so both are bounded.
     private let maxPendingFrames = 24
     private let maxFragments = 4_096
-    /// Matches FEC.parityCount's ceiling and the sender's UInt8 evaluation
-    /// points. A datagram claiming more parity than that is malformed, not a
-    /// reason to keep an unbounded dictionary for one frame.
-    private static let maxParity = 255
     /// Completed frames waiting behind a gap. A lossy second at 75 fps is 75
     /// frames at most; 128 leaves reorder headroom while stopping an attacker
     /// from accumulating completed frames for ever (they used to be unbounded).
@@ -262,13 +281,13 @@ final class FrameAssembler {
             // keyframe near UInt32.max advanced nextExpected. A distance past
             // half the space is a frame behind us, not a resynchronisation.
             let ahead = packet.frameIndex &- nextExpected
-            if ahead > 30, ahead < 0x8000_0000 {
-                if !needsKeyframe { nextExpected = packet.frameIndex }
-                if needsKeyframe, packet.isKeyframe { nextExpected = packet.frameIndex }
+            if ahead > 30, ahead < 0x8000_0000, !needsKeyframe {
+                nextExpected = packet.frameIndex
+                gapSince = nil
             }
         }
-        if needsKeyframe, packet.isKeyframe {
-            nextExpected = packet.frameIndex
+        if needsKeyframe, packet.isKeyframe, packet.frameIndex > nextExpected {
+            skip(to: packet.frameIndex)
         }
 
         var entry: Entry
@@ -289,13 +308,16 @@ final class FrameAssembler {
         }
 
         if packet.isParity {
-            // A parity index below the data count is not a parity index at all;
-            // nor is one past the 255 shards the sender's GF table can build.
-            // Bounding the offset also bounds the bytes one pending frame can
-            // retain from parity alone.
+            // A parity index below the data count is not a parity index at all.
+            // Parity is grouped into independent blocks of FEC.blockSize data
+            // fragments: offset blockIndex * FEC.blockSize + j is shard j of
+            // block blockIndex. Each block has at most 255 parity shards, and
+            // offsets past the last block the declared data count can have are
+            // malformed rather than a reason to keep an unbounded dictionary.
             guard packet.fragmentIndex >= entry.count else { malformed += 1; return nil }
             let offset = Int(packet.fragmentIndex) - Int(entry.count)
-            guard offset < Self.maxParity else { malformed += 1; return nil }
+            let blockCount = (Int(entry.count) + FEC.blockSize - 1) / FEC.blockSize
+            guard offset < blockCount * FEC.blockSize else { malformed += 1; return nil }
             let added = packet.payload.count - (entry.parity[offset]?.count ?? 0)
             guard added <= 0 || bufferedBytes + added <= maxBufferedBytes else {
                 malformed += 1
@@ -355,14 +377,7 @@ final class FrameAssembler {
         // arrived, and start there.
         if keyframe {
             needsKeyframe = false
-            if index > nextExpected {
-                nextExpected = index
-                for stale in ready.keys where stale < index {
-                    if let gone = ready.removeValue(forKey: stale) { bufferedBytes -= gone.count }
-                    readySince.removeValue(forKey: stale)
-                    readyKeyframe.removeValue(forKey: stale)
-                }
-            }
+            if index > nextExpected { skip(to: index) }
         }
         // A frame waiting behind a missing one starts the gap timer now, so the
         // wait is measured from when it became ready rather than from the first
@@ -370,19 +385,56 @@ final class FrameAssembler {
         if gapSince == nil, index > nextExpected { gapSince = now }
     }
 
+    /// Moves the release point forward to `index`, dropping buffered frames
+    /// below it and releasing their bytes. Used when a keyframe starts a new
+    /// reference chain: the frames before it belong to a chain that can no
+    /// longer be decoded, and leaving them in pending/ready leaked their bytes
+    /// and kept lowestSeen below nextExpected.
+    private func skip(to index: UInt32) {
+        nextExpected = index
+        // The gap timer belonged to the frame just skipped past.
+        gapSince = nil
+        for stale in ready.keys.filter({ $0 < index }) {
+            if let gone = ready.removeValue(forKey: stale) { bufferedBytes -= gone.count }
+            readySince.removeValue(forKey: stale)
+            readyKeyframe.removeValue(forKey: stale)
+        }
+        for stale in pending.keys.filter({ $0 < index }) {
+            if let gone = pending.removeValue(forKey: stale) {
+                bufferedBytes -= gone.byteCount
+            }
+        }
+    }
+
     private func take() -> Data? {
         // Everything the sequence has reached is handed over. Holding frames
         // back here made a lost frame look like a dead stream: nothing was
         // released, the client's stall timer fired, and every loss became a
         // counted reset.
-        guard let frame = ready[nextExpected] else { return nil }
-        bufferedBytes -= frame.count
-        lastReleasedKeyframe = readyKeyframe.removeValue(forKey: nextExpected) ?? false
-        ready.removeValue(forKey: nextExpected)
-        readySince.removeValue(forKey: nextExpected)
-        nextExpected &+= 1
-        released += 1
-        return frame
+        while let frame = ready[nextExpected] {
+            let keyframe = readyKeyframe[nextExpected] ?? false
+            bufferedBytes -= frame.count
+            ready.removeValue(forKey: nextExpected)
+            readySince.removeValue(forKey: nextExpected)
+            readyKeyframe.removeValue(forKey: nextExpected)
+            // A delta frame cannot be decoded after a gap: the reference it
+            // needs was never delivered. Drop it without releasing it as a
+            // valid frame, and keep advancing until a keyframe or nothing.
+            if needsKeyframe, !keyframe {
+                dropped += 1
+                nextExpected &+= 1
+                gapSince = nil
+                continue
+            }
+            lastReleasedKeyframe = keyframe
+            if keyframe { needsKeyframe = false }
+            nextExpected &+= 1
+            released += 1
+            // The gap timer measured the wait for the frame just released.
+            gapSince = nil
+            return frame
+        }
+        return nil
     }
 
     private func complete(_ index: UInt32, _ entry: Entry, neededRecovery: Bool) -> Data? {
@@ -400,42 +452,85 @@ final class FrameAssembler {
     }
 
     /// Upper bound on Reed-Solomon elimination work per receive thread per
-    /// second, counted as missing^3 (the dominant Gauss-Jordan term). The wire
-    /// controls `missing`: 256 fragment declarations with one data shard and
-    /// 255 tiny parity datagrams used to force a full 255^3 inversion on every
-    /// such frame. Normal loss repairs have small missing counts and cost
-    /// almost nothing; one maximum-size repair still fits in the budget.
+    /// second, counted as the sum of missing^3 per FEC block (the dominant
+    /// Gauss-Jordan term). The wire controls `missing`: 256 fragment
+    /// declarations with one data shard and 255 tiny parity datagrams used to
+    /// force a full 255^3 inversion on every such frame. Normal loss repairs
+    /// have small missing counts and cost almost nothing; one maximum-size
+    /// repair still fits in the budget.
     private static let recoveryWorkBudget = 32_000_000
     private var recoveryWorkWindow: UInt64 = 0
     private var recoveryWorkUsed = 0
 
-    private func recoveryBudgetAllows(_ missing: Int, now: UInt64) -> Bool {
+    private func recoveryBudgetAllows(_ work: Int, now: UInt64) -> Bool {
         if recoveryWorkWindow == 0 || now &- recoveryWorkWindow >= 1_000_000_000 {
             recoveryWorkWindow = now
             recoveryWorkUsed = 0
         }
-        let m = min(missing, 256)
-        let work = m * m * m
         guard recoveryWorkUsed + work <= Self.recoveryWorkBudget else { return false }
         recoveryWorkUsed += work
         return true
     }
 
     private func recover(_ index: UInt32, _ entry: Entry, missing: Int) -> Data? {
+        let count = Int(entry.count)
+        let blockCount = (count + FEC.blockSize - 1) / FEC.blockSize
+        // Plan each independent FEC block first: a block can only be rebuilt
+        // if it has at least as many parity shards as missing data fragments.
+        // Total parity from another block cannot help it.
+        var plans: [Int: [Int: Data]] = [:]
+        var work = 0
+        for blockIndex in 0..<blockCount {
+            let start = blockIndex * FEC.blockSize
+            let end = min(count, start + FEC.blockSize)
+            var missingInBlock = 0
+            for position in start..<end where entry.data[UInt16(position)] == nil {
+                missingInBlock += 1
+            }
+            guard missingInBlock > 0 else { continue }
+            var parity: [Int: Data] = [:]
+            let offsetBase = blockIndex * FEC.blockSize
+            for shard in 0..<FEC.blockSize {
+                if let block = entry.parity[offsetBase + shard] { parity[shard] = block }
+            }
+            guard missingInBlock <= parity.count else { return nil }
+            let m = min(missingInBlock, 256)
+            work += m * m * m
+            plans[blockIndex] = parity
+        }
+        guard !plans.isEmpty else { return nil }
         let now = DispatchTime.now().uptimeNanoseconds
-        guard recoveryBudgetAllows(missing, now: now) else { return nil }
-        erased += Int(entry.count) - entry.data.count
-        var known: [Int: Data] = [:]
-        for (position, packet) in entry.data { known[Int(position)] = packet.payload }
-        guard let blocks = try? FEC.decode(received: known, dataCount: Int(entry.count),
-                                           parity: entry.parity) else {
-            return nil
+        guard recoveryBudgetAllows(work, now: now) else { return nil }
+
+        var frame = Data()
+        for blockIndex in 0..<blockCount {
+            let start = blockIndex * FEC.blockSize
+            let end = min(count, start + FEC.blockSize)
+            let dataCount = end - start
+            if let plan = plans[blockIndex] {
+                var known: [Int: Data] = [:]
+                for local in 0..<dataCount {
+                    if let packet = entry.data[UInt16(start + local)] { known[local] = packet.payload }
+                }
+                guard let blocks = try? FEC.decode(received: known, dataCount: dataCount,
+                                                   parity: plan) else {
+                    return nil
+                }
+                for block in blocks { frame.append(contentsOf: block) }
+            } else {
+                for local in 0..<dataCount {
+                    guard let packet = entry.data[UInt16(start + local)] else { return nil }
+                    frame.append(packet.payload)
+                }
+            }
         }
         pending.removeValue(forKey: index)
         bufferedBytes -= entry.byteCount
-        var frame = Data()
-        for block in blocks { frame.append(contentsOf: block) }
         if frame.count > Int(entry.totalBytes) { frame.removeSubrange(Int(entry.totalBytes)..<frame.count) }
+        // Missing fragments are counted once, when recovery succeeds. A
+        // failed elimination leaves the entry pending for a later parity
+        // shard; counting on every attempt inflated erased repeatedly.
+        erased += missing
         recovered += 1
         mark(index)
         return frame
@@ -475,8 +570,14 @@ final class FrameAssembler {
     @discardableResult
     func expireStale(now: UInt64 = DispatchTime.now().uptimeNanoseconds) -> [UInt32] {
         var expired: [UInt32] = []
-        for (index, entry) in pending where now &- entry.first > maxAgeNanos {
-            pending.removeValue(forKey: index)
+        // Materialised before mutating: removing entries while iterating the
+        // dictionary is not safe.
+        let stalePending = pending
+            .filter { now &- $0.value.first > maxAgeNanos }
+            .map { $0.key }
+            .sorted()
+        for index in stalePending {
+            guard let entry = pending.removeValue(forKey: index) else { continue }
             bufferedBytes -= entry.byteCount
             expired.append(index)
             erased += Int(entry.count) - entry.data.count
@@ -484,18 +585,22 @@ final class FrameAssembler {
             // The frame being waited for may be the one that never arrives. If
             // the counter does not move past it, every later frame stays held
             // and the stream stops even though frames are arriving.
-            if index == nextExpected { nextExpected &+= 1; needsKeyframe = true; gaps += 1 }
-        }
-        for (index, since) in readySince where now &- since > maxAgeNanos {
             if index == nextExpected {
-                if let gone = ready.removeValue(forKey: index) { bufferedBytes -= gone.count }
-                readySince.removeValue(forKey: index)
-                readyKeyframe.removeValue(forKey: index)
-                expired.append(index)
-                dropped += 1
-                gaps += 1
                 nextExpected &+= 1
+                needsKeyframe = true
+                gaps += 1
+                gapSince = nil
             }
+        }
+        if let since = readySince[nextExpected], now &- since > maxAgeNanos {
+            if let gone = ready.removeValue(forKey: nextExpected) { bufferedBytes -= gone.count }
+            readySince.removeValue(forKey: nextExpected)
+            readyKeyframe.removeValue(forKey: nextExpected)
+            expired.append(nextExpected)
+            dropped += 1
+            gaps += 1
+            nextExpected &+= 1
+            gapSince = nil
         }
         // The frame being waited for may simply never arrive: nothing is pending
         // for it, so nothing above expires. A gap timer ends that wait once it
