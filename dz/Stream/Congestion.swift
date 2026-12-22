@@ -35,6 +35,15 @@ final class Congestion {
     /// The ratio the profile asked for. Seed for the estimate, and the answer
     /// while there is no measurement to go on.
     private(set) var profileOverhead: Double
+    /// The smallest overhead the wire can actually carry while FEC is on:
+    /// one parity block per frame, expressed as a fraction of the average
+    /// frame's data fragments. The controller may want less on a clean link,
+    /// but `FEC.parityCount` never sends less than one block, so pricing and
+    /// budgeting below this floor understates the real wire cost.
+    private var minimumOverhead: Double = 0
+    /// Fraction of decoded frames the client replaced before presenting them,
+    /// smoothed. This is the client's own bottleneck, not the link's.
+    private var coalescedFraction: Double = 0
     /// Fraction of fragments the link lost, smoothed. The seed is the
     /// profile's ratio: with no measurement yet that is the best guess there
     /// is, and from the first report the link decides.
@@ -83,12 +92,18 @@ final class Congestion {
         self.profileOverhead = seed
         fragmentLoss = seed
         frameLoss = 0
+        coalescedFraction = 0
         safety = 1
         frameRateScale = 1
         bitrateScale = 1
         hasMeasurement = false
         cleanWindows = 0
         raiseWindows = 0
+    }
+
+    /// Sets the parity floor the wire actually pays while FEC is on.
+    func setMinimumOverhead(_ floor: Double) {
+        minimumOverhead = max(0, min(1, floor))
     }
 
     /// One second of the link, as the client saw it.
@@ -138,6 +153,21 @@ final class Congestion {
         // cadence is already at its floor. Both are applied only when the
         // caller enabled adaptive mode; pinned sessions still run at their
         // configured rate and budget.
+        var presentationPressure = false
+        if let coalesced = report.coalesced, let presented = report.presented {
+            let total = Double(coalesced) + Double(presented)
+            let observed = total > 0 ? Double(coalesced) / total : 0
+            coalescedFraction = coalescedFraction * (1 - Self.alpha) + observed * Self.alpha
+            if coalescedFraction > 0.05 {
+                presentationPressure = true
+                if frameRateScale > Self.minimumFrameRateScale {
+                    frameRateScale = max(Self.minimumFrameRateScale, frameRateScale * 0.9)
+                } else {
+                    bitrateScale = max(Self.minimumBitrateScale, bitrateScale * 0.9)
+                }
+                raiseWindows = 0
+            }
+        }
         if observedFrameLoss > Self.targetFrameLoss * 5 {
             if frameRateScale > Self.minimumFrameRateScale {
                 frameRateScale = max(Self.minimumFrameRateScale, frameRateScale * 0.85)
@@ -153,14 +183,18 @@ final class Congestion {
             }
             raiseWindows = 0
         } else if dropped == 0 {
-            raiseWindows += 1
-            if raiseWindows >= 5 {
-                if frameRateScale < 1 {
-                    frameRateScale = min(1, frameRateScale * 1.08)
-                } else {
-                    bitrateScale = min(1, bitrateScale * 1.05)
-                }
+            if presentationPressure || coalescedFraction >= 0.01 {
                 raiseWindows = 0
+            } else {
+                raiseWindows += 1
+                if raiseWindows >= 5 {
+                    if frameRateScale < 1 {
+                        frameRateScale = min(1, frameRateScale * 1.08)
+                    } else {
+                        bitrateScale = min(1, bitrateScale * 1.05)
+                    }
+                    raiseWindows = 0
+                }
             }
         } else {
             raiseWindows = 0
@@ -176,13 +210,16 @@ final class Congestion {
         // that means "send no parity", and a controller that overrode it would
         // be lying about a switch.
         guard profileOverhead > 0 else { return 0 }
-        guard hasMeasurement else { return profileOverhead }
+        if !hasMeasurement {
+            return min(1, max(minimumOverhead, profileOverhead))
+        }
         // Half the frame is the ceiling. Beyond that the redundancy is the
         // stream, and a link that needs it needs a lower bitrate, not more
         // parity: simulation of this loop against a capacity limit spends more
         // time recovering from 100% parity than from the loss it was for.
-        let want = min(0.5, fragmentLoss * safety)
-        return min(1, max(0, keyframe ? want * 1.5 : want))
+        let base = min(0.5, fragmentLoss * safety)
+        let want = keyframe ? base * 1.5 : base
+        return min(1, max(minimumOverhead, want))
     }
 
     /// The cadence the host should actually deliver. Pinned sessions always

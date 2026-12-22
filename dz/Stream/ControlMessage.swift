@@ -218,6 +218,11 @@ struct LinkReport: Codable, Equatable {
     var audioUnderruns: UInt32? = nil
     /// Frames that arrived after they had been given up on.
     var audioLate: UInt32? = nil
+    /// Frames the client decoded but replaced before presenting, and frames
+    /// the display actually presented, in this window. The host uses these to
+    /// tell a client-side presentation bottleneck from a link problem.
+    var coalesced: UInt32? = nil
+    var presented: UInt32? = nil
 }
 
 /// What the client can read, said once so the host does not have to guess.
@@ -259,6 +264,11 @@ struct ClientCapabilities: Codable, Equatable {
     /// version understands; a client whose port would not bind offers nothing,
     /// which comes to the same thing.
     var clipboardPort: UInt16? = nil
+    /// The refresh rate of the display the client window is on. The host caps
+    /// its capture cadence to this so a 75 Hz host does not send 75 fps to a
+    /// 60 Hz client. Optional: an older client sends nothing and keeps the
+    /// profile's frame rate.
+    var displayRefreshRate: Int? = nil
 }
 
 extension ClientCapabilities {

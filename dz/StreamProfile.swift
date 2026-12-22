@@ -32,11 +32,13 @@ enum StreamProfile {
     }
 
     /// Chosen for the Intel client on a constrained link. Pinned, never adjusted.
+    /// Sixty frames matches the client's 60 Hz panel; a host display that runs
+    /// faster should not spend bits on frames the client cannot show.
     static var defaults: StreamSettings {
         var s = StreamSettings()
         s.width = 1920
         s.height = 1080
-        s.frameRate = 75
+        s.frameRate = 60
         s.bitrate = 8_000_000
         // Pinned: the number is the user's until they say otherwise.
         s.adaptive = false

@@ -133,6 +133,10 @@ final class HostSession {
     /// the port it arrived with, because the clipboard's own queue reads it when
     /// a paste goes out and the control thread writes it when capabilities land.
     private var clientBinaryClipboard = false
+    /// The client display's refresh rate, when it advertised one. The capture
+    /// cadence is capped to it so a 75 Hz host does not send 75 fps to a 60 Hz
+    /// client.
+    private var clientDisplayRefreshRate: Int?
     /// Where that connection is opened. Its own queue, never the control
     /// thread: a connect that waits for its deadline must not stop input.
     private let clipboardQueue = DispatchQueue(label: "dz.clipboard.connect", qos: .userInitiated)
@@ -405,6 +409,7 @@ final class HostSession {
                 self.clientAudioPort = caps.audioPort ?? 0
                 self.clientClipboardPort = caps.clipboardPort ?? 0
                 self.clientBinaryClipboard = caps.readsPackedClipboard
+                self.clientDisplayRefreshRate = caps.displayRefreshRate
                 self.stateLock.unlock()
                 self.openAudioSocket()
                 self.openClipboardSocket()
@@ -621,6 +626,7 @@ final class HostSession {
         }
         stateLock.lock()
         congestion.absorb(report)
+        congestion.setMinimumOverhead(parityFloor(bitrate: appliedBitrate, settings: settings))
         let overhead = congestion.overhead(keyframe: false)
         let wanted = congestion.bitrate(configured: profileBitrate, adaptive: settings.adaptive)
         let current = appliedBitrate
@@ -634,8 +640,9 @@ final class HostSession {
         // These are the numbers the audit found nowhere: the receiver's
         // underruns, the frames parity rebuilt, and the ones that arrived after
         // being given up on.
-        NSLog("dz: link received=%d erased=%d dropped=%d released=%d audio=%d repaired=%d underruns=%d late=%d -> parity %.3f, rate %d",
+        NSLog("dz: link received=%d erased=%d dropped=%d released=%d coalesced=%d presented=%d audio=%d repaired=%d underruns=%d late=%d -> parity %.3f, rate %d",
               report.received, report.erased ?? 0, report.dropped, report.released ?? 0,
+              report.coalesced ?? 0, report.presented ?? 0,
               report.audio ?? 0, report.audioRecovered ?? 0,
               report.audioUnderruns ?? 0, report.audioLate ?? 0,
               overhead, retune ? wanted : current)
@@ -643,8 +650,9 @@ final class HostSession {
         // is the larger half of that difference once the link has been measured.
         // It used to price the profile's ratio while the fragments were built
         // with this one, so a link driven to 0.396 was fed for 0.10 - 27% less
-        // than its own wire needed, on top of every other deficit - and a
-        // lossless link, where parity falls to 0.00, was fed for 1.10 and hid.
+        // than its own wire needed, on top of every other deficit - and a clean
+        // link, where the controller wants parity near zero while the one-block
+        // floor still sends a block, hid the same mismatch.
         // On the encode queue because that is the thread that owns the pacer.
         encodeQueue.async { [weak self] in self?.pacer?.retune(parity: overhead) }
         if retune { applyBitrate(wanted) }
@@ -699,12 +707,12 @@ final class HostSession {
             // is the same mismatch c58f852 fixed on the report path, and a
             // rebuild is the other way into it.
             self.stateLock.lock()
+            self.appliedBitrate = next.bitrate
+            self.congestion.setMinimumOverhead(
+                self.parityFloor(bitrate: next.bitrate, settings: next))
             let parity = self.congestion.overhead(keyframe: false)
             self.stateLock.unlock()
             self.pacer?.retune(parity: parity)
-            self.stateLock.lock()
-            self.appliedBitrate = next.bitrate
-            self.stateLock.unlock()
             // Nothing in the reported profile changed, so nothing is reported:
             // the rate the encoder is running at is a counter, and the counters
             // ride in SessionStats. Writing it back here is what used to walk
@@ -1028,11 +1036,13 @@ final class HostSession {
                 // good, so a switch that cannot happen leaves the session that
                 // was working exactly as it was.
                 let accepted = try self.settingsForDisplay(requested, display: display)
+                let initialBitrate = self.initialEncoderBitrate(for: accepted)
                 // With nobody connected there is nothing to send. Starting
                 // capture here lit the screen-recording indicator for a
                 // session that was not showing anything anywhere.
                 if self.currentSender() != nil {
-                    try self.rebuild(with: accepted, display: display)
+                    try self.rebuild(with: accepted, display: display,
+                                     encoderBitrate: initialBitrate)
                 } else {
                     self.stateLock.lock(); self.configured = false; self.stateLock.unlock()
                 }
@@ -1043,14 +1053,16 @@ final class HostSession {
                 self.stateLock.unlock()
                 self.stateLock.lock()
                 self.profileBitrate = accepted.bitrate
-                // The first encoder runs at the profile's own number, undivided:
-                // nothing has been measured, so the profile's ratio is the best
-                // estimate parity there is, and the division arrives with the
-                // first link report whose parity moves the target by more than
-                // the keyframe a rebuild costs. See Congestion.bitrate.
-                self.appliedBitrate = accepted.bitrate
+                // The encoder starts inside the profile's wire budget, with
+                // the profile's parity and the minimum-one-block floor already
+                // paid out of it.
+                self.appliedBitrate = initialBitrate
                 self.congestion.reset(profileOverhead: accepted.fecOverhead)
+                self.congestion.setMinimumOverhead(
+                    self.parityFloor(bitrate: initialBitrate, settings: accepted))
+                let initialParity = self.congestion.overhead(keyframe: false)
                 self.stateLock.unlock()
+                self.pacer?.retune(parity: initialParity)
                 NSLog("dz: sharing display %u at %dx%d, pointer mapped into %@",
                       display, accepted.width, accepted.height,
                       NSStringFromRect(HostSession.displayBounds(display)))
@@ -1088,7 +1100,35 @@ final class HostSession {
         accepted.height = max(16, Int((Double(display.height) * scale).rounded(.down)))
         accepted.width -= accepted.width % 2
         accepted.height -= accepted.height % 2
+        stateLock.lock()
+        let refresh = clientDisplayRefreshRate
+        stateLock.unlock()
+        if let refresh, refresh > 0 {
+            accepted.frameRate = min(accepted.frameRate, refresh)
+        }
         return accepted
+    }
+
+    /// The smallest parity fraction the wire can carry while FEC is on: one
+    /// parity block per frame, as a fraction of the average frame's data
+    /// fragments. The controller may want less on a clean link, but
+    /// `FEC.parityCount` never sends less than one block.
+    private func parityFloor(bitrate: Int, settings: StreamSettings) -> Double {
+        guard settings.fecOverhead > 0, bitrate > 0, settings.frameRate > 0 else { return 0 }
+        let payload = max(1, settings.packetSize - VideoPacket.headerSize)
+        let averageBytes = Double(bitrate) / 8 / Double(settings.frameRate)
+        let fragments = max(1, Int((averageBytes / Double(payload)).rounded(.up)))
+        return 1.0 / Double(fragments)
+    }
+
+    /// The encoder's starting bitrate, with the profile's parity and the
+    /// minimum-one-block floor already paid out of the wire budget.
+    private func initialEncoderBitrate(for settings: StreamSettings) -> Int {
+        let probe = Congestion(profileOverhead: settings.fecOverhead)
+        probe.setMinimumOverhead(parityFloor(bitrate: settings.bitrate, settings: settings))
+        let first = probe.bitrate(configured: settings.bitrate, adaptive: settings.adaptive)
+        probe.setMinimumOverhead(parityFloor(bitrate: first, settings: settings))
+        return probe.bitrate(configured: settings.bitrate, adaptive: settings.adaptive)
     }
 
     /// Applies a profile to the pacer, creating it the first time.
@@ -1109,11 +1149,14 @@ final class HostSession {
         pacer = created
     }
 
-    private func rebuild(with accepted: StreamSettings, display: CGDirectDisplayID) throws {
+    private func rebuild(with accepted: StreamSettings, display: CGDirectDisplayID,
+                         encoderBitrate: Int? = nil) throws {
         // The encoder first: it is the one step here that can refuse the new
         // shape, and a refusal must leave the session that was working alone.
         // Everything below this line replaces what is running.
-        let nextEncoder = try AV1Encoder(settings: accepted)
+        var encoderSettings = accepted
+        encoderSettings.bitrate = encoderBitrate ?? initialEncoderBitrate(for: accepted)
+        let nextEncoder = try AV1Encoder(settings: encoderSettings)
 
         stateLock.lock()
         captureGeneration &+= 1
@@ -1182,7 +1225,7 @@ final class HostSession {
         lastEncodeMicros = 0
         lastFrameSignature = 0
         lastEncodeAt = .distantPast
-        applyPacing(accepted)
+        applyPacing(encoderSettings)
         nextSource.onFrame = { [weak self] buffer in
             guard let self else { return }
             self.enqueueFrame(buffer, generation: generation)
@@ -1620,6 +1663,9 @@ final class ClientSession {
     /// Last counters sent to the host.
     private var reportedCounters: (received: Int, dataReceived: Int, recovered: Int, dropped: Int,
                                     malformed: Int, resets: Int, erased: Int, released: Int)?
+    /// Last presentation counters sent to the host: frames the client
+    /// coalesced and frames the display actually presented.
+    private var reportedFrames: (coalesced: Int, presented: Int)?
     /// Last audio counters sent, the same delta-from-zero shape. They are what
     /// tells the host its datagrams are arriving, so a host-side heartbeat
     /// cannot be drawn from a report that is missing them.
@@ -1880,6 +1926,8 @@ final class ClientSession {
         let snapshot = linkSnapshot
         let resets = videoResets
         let hostStats = hostStats
+        let coalesced = framesCoalesced
+        let presented = framesPresented
         stateLock.unlock()
         guard alive else { return }
         let received = snapshot.received
@@ -1907,6 +1955,8 @@ final class ClientSession {
         let lastAudio = reportedAudio ?? (received: 0, recovered: 0, underruns: 0, late: 0)
         reportedAudio = (audio.received, audio.recovered, audio.underruns, audio.late)
         reportedCounters = (received, dataReceived, recovered, dropped, malformed, resets, erased, released)
+        let lastFrames = reportedFrames ?? (coalesced: 0, presented: 0)
+        reportedFrames = (coalesced, presented)
         // A rebuild replaces the assembler, so its counters restart at
         // zero. Subtracting across that turns into four billion frames
         // dropped and slams parity to the ceiling.
@@ -1925,6 +1975,8 @@ final class ClientSession {
         report.audioRecovered = delta(audio.recovered, lastAudio.recovered)
         report.audioUnderruns = delta(audio.underruns, lastAudio.underruns)
         report.audioLate = delta(audio.late, lastAudio.late)
+        report.coalesced = delta(coalesced, lastFrames.coalesced)
+        report.presented = delta(presented, lastFrames.presented)
         // A report is only meaningful once the host has told us what it is
         // sending; before that there is nothing to compare it against.
         if hostStats != nil { _ = control.send(link: report) }
@@ -2102,7 +2154,9 @@ final class ClientSession {
         _ = control.send(capabilities: ClientCapabilities(
             binaryClipboard: true,
             audioPort: audioReceiver == nil ? nil : audioPort,
-            clipboardPort: clipboardStream == nil ? nil : clipboardPort))
+            clipboardPort: clipboardStream == nil ? nil : clipboardPort,
+            displayRefreshRate: view.window?.screen?.maximumFramesPerSecond
+                ?? NSScreen.main?.maximumFramesPerSecond))
         // The clipboard's connection waits for the host here. The accept blocks,
         // so it runs on its own queue and takes whatever arrives: a payload the
         // host sends down it is applied wherever it came from.

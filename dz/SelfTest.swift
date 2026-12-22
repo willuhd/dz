@@ -538,6 +538,23 @@ enum SelfTest {
             _ = host.send(stats: stats)
             _ = statsArrived.wait(timeout: .now() + 2)
 
+            let caps = ClientCapabilities(displayRefreshRate: 60)
+            guard let capsData = try? JSONEncoder().encode(caps),
+                  let capsBack = try? JSONDecoder().decode(ClientCapabilities.self, from: capsData),
+                  capsBack.displayRefreshRate == 60 else {
+                say("  FAIL: control: client display refresh rate did not round trip")
+                return false
+            }
+            var link = LinkReport(received: 10, recovered: 0, dropped: 0, malformed: 0, resets: 0)
+            link.coalesced = 3
+            link.presented = 97
+            guard let linkData = try? JSONEncoder().encode(link),
+                  let linkBack = try? JSONDecoder().decode(LinkReport.self, from: linkData),
+                  linkBack.coalesced == 3, linkBack.presented == 97 else {
+                say("  FAIL: control: client presentation counters did not round trip")
+                return false
+            }
+
             second.close()
             host.close()
             _ = finished.wait(timeout: .now() + 1)
@@ -1316,8 +1333,9 @@ enum SelfTest {
         //    was priced at settings.fecOverhead while the fragments were built
         //    with congestion.overhead(keyframe:), which on a link losing a third
         //    of its fragments is 0.10 against 0.39 - the bucket fed 27% short -
-        //    and on a lossless one, where parity falls to 0.00, the same mismatch
-        //    prices 1.10 for 0.00 and hides.
+        //    and on a clean one, where the controller wants parity near zero
+        //    while the one-block floor still sends a block, the same mismatch
+        //    hides.
         do {
             var lossy = Congestion(profileOverhead: max(0, settings.fecOverhead))
             for _ in 0..<10 {
@@ -1449,6 +1467,62 @@ enum SelfTest {
             if pinnedFps != configuredFps
                 || adaptive.bitrate(configured: configuredBitrate, adaptive: false) != wholeKbps {
                 say("  FAIL: adaptive cadence: pinned mode was changed")
+                ok = false
+            }
+        }
+        // 6c. The parity floor is real: one parity block per frame is the
+        // minimum FEC sends while it is on, so a clean link must not let the
+        // controller price parity below that floor.
+        do {
+            let floor = 0.12
+            let floored = Congestion(profileOverhead: 0.1)
+            floored.setMinimumOverhead(floor)
+            for _ in 0..<20 {
+                var report = LinkReport(received: 1000, recovered: 0, dropped: 0,
+                                        malformed: 0, resets: 0)
+                report.erased = 0
+                report.released = 100
+                floored.absorb(report)
+            }
+            let overhead = floored.overhead(keyframe: false)
+            let target = floored.bitrate(configured: 8_000_000, adaptive: false)
+            let ceiling = Int(8_000_000 / (1 + floor))
+            say("  parity floor: clean link overhead " + String(format: "%.3f", overhead)
+                + " (floor " + String(format: "%.3f", floor) + "), encoder "
+                + String(target / 1000) + " kbps")
+            if overhead < floor - 0.0001 {
+                say("  FAIL: parity floor: clean link priced parity below one block")
+                ok = false
+            }
+            if target > ceiling {
+                say("  FAIL: parity floor: encoder " + String(target)
+                    + " kbps exceeds the budget after the floor")
+                ok = false
+            }
+        }
+        // 6d. Client-side coalescing is a presentation bottleneck, not a link
+        // loss; adaptive mode must shed cadence for it and pinned mode must not.
+        do {
+            let clientBound = Congestion(profileOverhead: 0.1)
+            for _ in 0..<5 {
+                var report = LinkReport(received: 100, recovered: 0, dropped: 0,
+                                        malformed: 0, resets: 0)
+                report.erased = 0
+                report.released = 100
+                report.coalesced = 20
+                report.presented = 80
+                clientBound.absorb(report)
+            }
+            let adaptiveFps = clientBound.targetFrameRate(configured: 75, adaptive: true)
+            let pinnedFps = clientBound.targetFrameRate(configured: 75, adaptive: false)
+            say("  client coalescing: 20% coalesced -> adaptive " + String(adaptiveFps)
+                + " fps, pinned " + String(pinnedFps) + " fps")
+            if adaptiveFps >= 75 {
+                say("  FAIL: client coalescing: adaptive cadence did not fall")
+                ok = false
+            }
+            if pinnedFps != 75 {
+                say("  FAIL: client coalescing: pinned cadence was changed")
                 ok = false
             }
         }

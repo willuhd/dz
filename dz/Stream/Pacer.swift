@@ -144,8 +144,9 @@ final class Pacer {
     /// sending the controller's answer leaves the balance wrong by the
     /// difference, in whichever direction the link moved: a link driven to 0.396
     /// was fed for 0.10, which is 27% less than the wire needed and compounds
-    /// every frame's deficit, and the same mismatch on a lossless link prices
-    /// 1.10 while 0.00 goes out, which hides because the bucket is only too full.
+    /// every frame's deficit, and on a clean link the controller wants near
+    /// zero while the one-block floor still sends parity, which hid the same
+    /// mismatch because the bucket was only too full.
     /// The session retunes with the controller's ratio on every link report; see
     /// acceptLinkReport.
     static func wireRate(_ settings: StreamSettings, parity: Double) -> Double? {
