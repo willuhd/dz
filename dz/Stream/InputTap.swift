@@ -95,9 +95,12 @@ final class InputTap {
         guard shouldCapture?() == true else { return Unmanaged.passUnretained(event) }
 
         if event.type == Self.gestureType {
-            guard let input = gestureEvent(from: event) else { return Unmanaged.passUnretained(event) }
-            InputLog.capture(input)
-            onEvent?(input)
+            if let input = gestureEvent(from: event) {
+                InputLog.capture(input)
+                onEvent?(input)
+            }
+            // Swallow every phase of a captured gesture: passing the later
+            // phases through lets the local desktop act on a swipe we took.
             return nil
         }
 
