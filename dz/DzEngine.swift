@@ -89,6 +89,7 @@ final class DzEngine {
         case .held(let s): return leaseHeldResult(s)
         case .invalidId(let reason): return invalidIdResult(reason)
         case .badRequest(let m): return errorResult("BAD_ARGS", m)
+        case .foregroundActive: return globalActiveFailure().result
         }
     }
 
@@ -454,7 +455,13 @@ final class DzEngine {
         }
         let agent = pString(params, "agent") ?? "agent"
         SessionStore.shared.noteActivity(pid: pid)
-        switch SessionStore.shared.acquire(pid: pid, scope: scope, wid: wid, coordSpace: space, agent: agent) {
+        // Serialize lease creation with foreground approval: approve commits
+        // the revoke-and-grant under InputGate, so an acquire cannot slip in
+        // between its check and its commit.
+        let acquired: Result<Session, SessionStore.LeaseError> = InputGate.shared.withLock {
+            SessionStore.shared.acquire(pid: pid, scope: scope, wid: wid, coordSpace: space, agent: agent)
+        }
+        switch acquired {
         case .success(let s):
             var payload: [String: Any] = ["acquisitionId": s.id, "token": s.token, "pid": Int(s.pid),
                                            "app": s.appName, "scope": s.scope.rawValue,
@@ -477,9 +484,11 @@ final class DzEngine {
             return invalidIdResult("no active lease with this acquisitionId")
         }
         if session.scope == .foreground {
-            _ = ForegroundCoordinator.shared.release(id: id)
-        } else {
-            _ = SessionStore.shared.release(id: session.id)
+            guard ForegroundCoordinator.shared.release(id: session.id) else {
+                return errorResult("RELEASE_FAILED", "the foreground grant could not be released")
+            }
+        } else if case .failure(let e) = SessionStore.shared.release(id: session.id) {
+            return leaseErrorResult(e)
         }
         dropSessionCaches(session.id)
         return toolResultText("{\"ok\":true}")
@@ -796,6 +805,8 @@ final class DzEngine {
                     routeMouse(up, wid: target.wid, pid: s.pid, local: local, clickState: Int64(i + 1), phase: 3, group: group)
                     postToPid(down, pid: s.pid); usleep(30_000); postToPid(up, pid: s.pid)
                 } else {
+                    down.setIntegerValueField(.mouseEventClickState, value: Int64(i + 1))
+                    up.setIntegerValueField(.mouseEventClickState, value: Int64(i + 1))
                     down.post(tap: .cghidEventTap); usleep(30_000); up.post(tap: .cghidEventTap)
                 }
                 if dbl && i == 0 { usleep(80_000) }
@@ -1042,8 +1053,15 @@ final class DzEngine {
             }
         }
         // A window lease reads that window. The whole app, menu bar included, is
-        // a read too, and it is where an open menu's items live.
-        if params["appRoot"] as? Bool ?? false { wid = nil }
+        // a read too, and it is where an open menu's items live, but a window
+        // lease must not widen its scope past the window it was granted.
+        if params["appRoot"] as? Bool ?? false {
+            if s.scope == .window {
+                return errorResult("BAD_ARGS", "appRoot is not available on a window lease",
+                                   hint: "Call ax without appRoot to read the leased window.")
+            }
+            wid = nil
+        }
         guard let result = axDump(sessionID: s.id, pid: pid, wid: wid, maxDepth: depth, limit: limit,
                                   deadline: Date().addingTimeInterval(10)) else {
             return errorResult("AX_UNAVAILABLE", "could not read the accessibility tree",
@@ -1092,10 +1110,25 @@ final class DzEngine {
         // in the snapshot it came from. An open menu or a new window renumbers
         // everything, and walking again here turned a stale index into "title
         // mismatch at index 11" with nothing to act on.
-        guard let (nodes, _, _) = AXIndexStore.shared.nodes(sessionID: s.id) else {
+        guard let tree = AXIndexStore.shared.snapshot(sessionID: s.id) else {
             return errorResult("AX_NOT_READ", "press resolves its index against the tree ax returned, and ax has not run",
                                hint: "Call ax, then press the index it printed.")
         }
+        switch s.scope {
+        case .window:
+            guard tree.pid == s.pid, let leased = s.wid, tree.wid == leased else {
+                return errorResult("AX_NOT_READ", "the stored accessibility tree is not for the leased window",
+                                   hint: "Call ax on this lease, then press the index it printed.")
+            }
+        case .app:
+            guard tree.pid == s.pid else {
+                return errorResult("AX_NOT_READ", "the stored accessibility tree is not for this app",
+                                   hint: "Call ax on this lease, then press the index it printed.")
+            }
+        case .foreground:
+            break
+        }
+        let nodes = tree.nodes
         guard idx >= 0, idx < nodes.count else {
             return errorResult("BAD_INDEX", "index \(idx) is out of range 0...\(max(0, nodes.count - 1))",
                                hint: "Call ax again; the tree this index came from had \(nodes.count) nodes.")
@@ -1182,7 +1215,9 @@ final class DzEngine {
             guard let input = params["input"] as? String else {
                 return errorResult("BAD_ARGS", "pass input")
             }
-            target.write(input)
+            guard target.write(input) else {
+                return errorResult("TERMINAL_WRITE_FAILED", "the terminal did not accept the input in time")
+            }
             return toolResultText(jsonText(["ok": true, "session": target.id, "bytes": input.utf8.count]))
 
         case "read":

@@ -49,6 +49,7 @@ final class SessionStore {
         case held(Session)
         case invalidId(reason: String)
         case badRequest(String)
+        case foregroundActive
     }
 
     private func newSession(pid: Int32, scope: LeaseScope, wid: UInt32?, coordSpace: CoordSpace, agent: String?) -> Session {
@@ -61,6 +62,12 @@ final class SessionStore {
 
     func acquire(pid: Int32, scope: LeaseScope, wid: UInt32?, coordSpace: CoordSpace, agent: String?) -> Result<Session, LeaseError> {
         lock.lock(); defer { lock.unlock() }
+        // The foreground grant is a global hard preemption. acquireForeground
+        // installs it under this same lock, so checking here is atomic with
+        // the revoke-and-grant commit in ForegroundCoordinator.approve.
+        if byId.values.contains(where: { $0.scope == .foreground }) {
+            return .failure(.foregroundActive)
+        }
         let existing = byId.values.filter { $0.pid == pid }
         switch scope {
         case .app:
@@ -120,11 +127,16 @@ final class SessionStore {
         // Asking the workspace which app owns a pid walks every running
         // application, which is not work to do while holding the lease lock: the
         // state endpoint and every tool call need it.
-        if s.bid != "?", let now = currentBid(s.pid), now != s.bid {
-            lock.lock()
-            forgetLocked(s)
-            lock.unlock()
-            return .failure(.invalidId(reason: "the pid now belongs to a different app; acquire again"))
+        if s.bid != "?" {
+            // A nil bundle id means the pid was reused by a non-GUI process;
+            // that is a different owner just as much as another app's id.
+            let now = currentBid(s.pid)
+            if now != s.bid {
+                lock.lock()
+                forgetLocked(s)
+                lock.unlock()
+                return .failure(.invalidId(reason: "the pid now belongs to a different app; acquire again"))
+            }
         }
         return .success(s)
     }
@@ -167,7 +179,7 @@ final class SessionStore {
                 continue
             }
             if !pidAlive(s.pid) { forgetLocked(s); continue }
-            if s.bid != "?", let now = currentBid(s.pid), now != s.bid { forgetLocked(s); continue }
+            if s.bid != "?" && currentBid(s.pid) != s.bid { forgetLocked(s); continue }
             live.append(s)
         }
         return live.sorted {

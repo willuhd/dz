@@ -186,6 +186,7 @@ final class ForegroundCoordinator {
     struct Active {
         let requestId: String
         let sessionID: String
+        let token: String
         let agent: String
         let startedAt: Date
     }
@@ -211,12 +212,12 @@ final class ForegroundCoordinator {
         return active?.sessionID
     }
 
-    /// The grant answers to its lease id and to the token the menubar shows,
-    /// which are the same string.
+    /// The grant answers to its lease id and to the token the menubar shows.
     func namesGrant(_ id: String) -> Bool {
         lock.lock(); defer { lock.unlock() }
         guard let a = active else { return false }
-        return a.sessionID.lowercased() == id.lowercased()
+        let v = id.lowercased()
+        return a.sessionID.lowercased() == v || a.token.lowercased() == v
     }
 
     func request(agent: String, reason: String,
@@ -292,7 +293,7 @@ final class ForegroundCoordinator {
             let session = SessionStore.shared.acquireForeground(coordSpace: p.coordSpace,
                                                                 agent: p.agent)
             let a = Active(requestId: p.requestId, sessionID: session.id,
-                           agent: p.agent, startedAt: Date())
+                           token: session.token, agent: p.agent, startedAt: Date())
             humanEpoch = 0
             observedEpoch = 0
             hasObservation = false
@@ -368,9 +369,18 @@ final class ForegroundCoordinator {
     /// Ends the grant when the presented id (or token) is the grant's own.
     func release(id: String) -> Bool {
         lock.lock()
-        guard let a = active, a.sessionID.lowercased() == id.lowercased() else { lock.unlock(); return false }
+        let v = id.lowercased()
+        guard let a = active,
+              a.sessionID.lowercased() == v || a.token.lowercased() == v else {
+            lock.unlock()
+            return false
+        }
+        // Clear the grant under the same lock that checked it, so a new grant
+        // cannot be installed between the check and the teardown.
+        active = nil
         lock.unlock()
-        stop()
+        HumanInputMonitor.shared.stop()
+        teardown(a)
         return true
     }
 

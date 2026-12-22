@@ -107,12 +107,21 @@ final class Sky {
     func beginBackgroundInput(pid: Int32, wid: UInt32) -> Bool {
         let key = "\(pid):\(wid)"
         activationLock.lock()
-        let stale = Date().timeIntervalSince(lastActivation[key] ?? .distantPast) > 1
+        defer { activationLock.unlock() }
+        let now = Date()
+        let stale = now.timeIntervalSince(lastActivation[key] ?? .distantPast) > 1
+        if !stale {
+            lastActivation[key] = now
+            startDeactivationTimer()
+            return true
+        }
+        // Only cache the activation once the window server accepted it; a
+        // failed post must be retried by the next call instead of looking
+        // active for the next second.
+        guard setActive(true, pid: pid, wid: wid) else { return false }
         lastActivation[key] = Date()
         startDeactivationTimer()
-        activationLock.unlock()
-        guard stale else { return true }
-        return setActive(true, pid: pid, wid: wid)
+        return true
     }
 
     private func startDeactivationTimer() {
@@ -126,18 +135,27 @@ final class Sky {
 
     private func deactivateIdle() {
         activationLock.lock()
+        defer { activationLock.unlock() }
         let now = Date()
         let stale = lastActivation.filter { now.timeIntervalSince($0.value) > 1.5 }.map(\.key)
-        for key in stale { lastActivation.removeValue(forKey: key) }
+        var toDeactivate: [(pid: Int32, wid: UInt32)] = []
+        for key in stale {
+            // Re-check under the lock: a concurrent beginBackgroundInput may
+            // have refreshed the key since the stale list was built.
+            guard let stamp = lastActivation[key], now.timeIntervalSince(stamp) > 1.5 else { continue }
+            lastActivation.removeValue(forKey: key)
+            let parts = key.split(separator: ":")
+            guard parts.count == 2, let pid = Int32(parts[0]), let wid = UInt32(parts[1]) else { continue }
+            toDeactivate.append((pid, wid))
+        }
         if lastActivation.isEmpty {
             deactivationTimer?.cancel()
             deactivationTimer = nil
         }
-        activationLock.unlock()
-        for key in stale {
-            let parts = key.split(separator: ":")
-            guard parts.count == 2, let pid = Int32(parts[0]), let wid = UInt32(parts[1]) else { continue }
-            _ = setActive(false, pid: pid, wid: wid)
+        // Post while holding the lock so a reactivation cannot slip between
+        // the staleness check and the deactivation record.
+        for target in toDeactivate {
+            _ = setActive(false, pid: target.pid, wid: target.wid)
         }
     }
 }

@@ -4,10 +4,20 @@ import CoreGraphics
 // MARK: – AX (positional walk, scoped per lease)
 struct AXNode { var idx: Int; var role: String; var title: String; var pos: CGPoint?; var size: CGSize?; var actions: [String]; var ref: AXUIElement }
 
+/// One AX reading and what it was scoped to, so press can refuse a node that
+/// belongs to another window or app than the lease it is acting under.
+struct AXTreeSnapshot {
+    let nodes: [AXNode]
+    let truncated: Bool
+    let timedOut: Bool
+    let pid: Int32
+    let wid: UInt32?
+}
+
 final class AXIndexStore {
     static let shared = AXIndexStore()
     private let lock = NSLock()
-    private var bySession: [String: (nodes: [AXNode], truncated: Bool, timedOut: Bool)] = [:]
+    private var bySession: [String: AXTreeSnapshot] = [:]
 
     func build(sessionID: String, pid: Int32, wid: UInt32?, maxDepth: Int, limit: Int,
                deadline: Date? = nil) -> Bool {
@@ -16,20 +26,35 @@ final class AXIndexStore {
         var timedOut = false
         let app = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(app, 2.0)
+        let scopedWid: UInt32? = (wid ?? 0) == 0 ? nil : wid
         let root: AXUIElement
-        if let wid = wid, wid != 0 {
-            guard let window = axWindowElement(pid: pid, wid: wid) else { return false }
+        if let wid = scopedWid {
+            guard let window = axWindowElement(pid: pid, wid: wid) else {
+                // A failed build must not leave the previous reading usable by
+                // press after the window has gone away.
+                remove(sessionID: sessionID)
+                return false
+            }
             root = window
         } else {
             root = app
         }
         axWalk(root, depth: 0, maxDepth: max(1, min(maxDepth, 64)), limit: max(1, min(limit, 20_000)),
                deadline: deadline, nodes: &nodes, truncated: &truncated, timedOut: &timedOut)
-        lock.lock(); bySession[sessionID] = (nodes, truncated, timedOut); lock.unlock()
+        lock.lock()
+        bySession[sessionID] = AXTreeSnapshot(nodes: nodes, truncated: truncated, timedOut: timedOut,
+                                              pid: pid, wid: scopedWid)
+        lock.unlock()
         return true
     }
 
     func nodes(sessionID: String) -> (nodes: [AXNode], truncated: Bool, timedOut: Bool)? {
+        lock.lock(); defer { lock.unlock() }
+        guard let tree = bySession[sessionID] else { return nil }
+        return (tree.nodes, tree.truncated, tree.timedOut)
+    }
+
+    func snapshot(sessionID: String) -> AXTreeSnapshot? {
         lock.lock(); defer { lock.unlock() }
         return bySession[sessionID]
     }
