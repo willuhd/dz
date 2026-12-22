@@ -158,15 +158,7 @@ final class StreamView: NSView {
     /// lets the compositor map SDR white down to the display's SDR white when
     /// the system engages EDR for a fullscreen presentation. Headroom is a
     /// multiple of SDR white, so 1.0 is SDR-only and 0 means "untagged" (not
-    /// zero headroom). Metal reads colourspace/EDR metadata when a drawable is
-    /// requested, so renderNow calls this before every nextDrawable().
-    ///
-    /// The private Core Animation EDR controls are the final clamp: public
-    /// preferredDynamicRange/contentsHeadroom describe the content as SDR, but
-    /// WindowServer can still treat a fullscreen CAMetalLayer as EDR-capable.
-    /// Setting contentsEDRStrength to 0 and toneMapToStandardDynamicRange to
-    /// true keeps the layer out of EDR even when the display has headroom.
-    /// They are SPI, so each setter is guarded by responds(to:).
+    /// zero headroom).
     @discardableResult
     static func pinToSDR(_ layer: CALayer) -> Bool {
         var changed = false
@@ -202,33 +194,6 @@ final class StreamView: NSView {
                 changed = true
             }
         }
-        if clampEDR(layer) { changed = true }
-        return changed
-    }
-
-    /// Private Core Animation EDR controls. Each selector is checked before
-    /// use so an OS that lacks one is left alone.
-    private static func clampEDR(_ layer: CALayer) -> Bool {
-        var changed = false
-        func set(_ key: String, _ value: Any, current: Any?) {
-            let setter = "set" + key.prefix(1).uppercased() + String(key.dropFirst()) + ":"
-            guard layer.responds(to: NSSelectorFromString(setter)) else { return }
-            if let current = current as? NSNumber, let value = value as? NSNumber, current.isEqual(value) { return }
-            layer.setValue(value, forKey: key)
-            changed = true
-        }
-        let strength = layer.responds(to: NSSelectorFromString("contentsEDRStrength"))
-            ? layer.value(forKey: "contentsEDRStrength") : nil
-        set("contentsEDRStrength", 0.0, current: strength)
-        let tone = layer.responds(to: NSSelectorFromString("toneMapToStandardDynamicRange"))
-            ? layer.value(forKey: "toneMapToStandardDynamicRange") : nil
-        set("toneMapToStandardDynamicRange", true, current: tone)
-        let contentsMax = layer.responds(to: NSSelectorFromString("contentsMaximumDesiredEDR"))
-            ? layer.value(forKey: "contentsMaximumDesiredEDR") : nil
-        set("contentsMaximumDesiredEDR", 1.0, current: contentsMax)
-        let displayMax = layer.responds(to: NSSelectorFromString("displayMaximumDesiredEDR"))
-            ? layer.value(forKey: "displayMaximumDesiredEDR") : nil
-        set("displayMaximumDesiredEDR", 1.0, current: displayMax)
         return changed
     }
 
@@ -279,7 +244,7 @@ final class StreamView: NSView {
     /// Native fullscreen, moving to another display and system HDR policy
     /// changes can all revisit the compositor's presentation choices. The
     /// stream has no extended-range picture to restore, so enforcement is
-    /// always SDR, including when macOS says suppression has ended.
+    /// always SDR.
     ///
     /// The changes are committed in a disabled-actions transaction and flushed
     /// before the next drawable is requested: CALayer changes otherwise commit
@@ -300,9 +265,7 @@ final class StreamView: NSView {
 
     /// Apply the policy immediately and submit a fresh drawable so the
     /// compositor sees the presentation under the restored SDR state. Called
-    /// on fullscreen/backing/screen transitions and by the app delegate when
-    /// macOS 26 asks applications to suppress HDR content (and when it ends
-    /// that request).
+    /// on fullscreen/backing/screen transitions.
     func enforceSDRPresentation() {
         guard Thread.isMainThread else {
             DispatchQueue.main.async { [weak self] in self?.enforceSDRPresentation() }
@@ -666,10 +629,6 @@ final class StreamView: NSView {
         // so one failed build left a black window for the rest of the launch.
         setupIfNeeded()
         guard pipeline != nil else { return }
-        // Audit the SDR contract before asking Metal for the drawable. A
-        // fullscreen Space or display change may have revisited the layer's
-        // presentation defaults since the last draw.
-        applySDRPolicy()
         drawCount += 1
         let drawStart = DispatchTime.now().uptimeNanoseconds / 1000
         updateDrawableSize()

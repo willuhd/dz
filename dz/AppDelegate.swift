@@ -53,35 +53,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         MCPServer.bindAll = MCPServer.expose
         MCPServer.shared.start(port: MCPServer.shared.port)
         SessionController.shared.updateShare()
-        installHighDynamicRangePolicyObservers()
         clog("launched, MCP on 127.0.0.1:\(MCPServer.shared.port)")
-    }
-
-    /// macOS 26 asks applications to suppress HDR content while system UI
-    /// overlays a fullscreen presentation, then tells them when that ends.
-    /// dz's stream is SDR-only: answer both requests by re-stating SDR and
-    /// drawing a fresh frame, never by restoring an extended-range state.
-    private func installHighDynamicRangePolicyObservers() {
-        guard #available(macOS 26.0, *) else { return }
-        let center = NotificationCenter.default
-        center.addObserver(self, selector: #selector(systemShouldBeginSuppressingHDR(_:)),
-                           name: NSApplication.ShouldBeginSuppressingHighDynamicRangeContent.name,
-                           object: nil)
-        center.addObserver(self, selector: #selector(systemShouldEndSuppressingHDR(_:)),
-                           name: NSApplication.ShouldEndSuppressingHighDynamicRangeContent.name,
-                           object: nil)
-    }
-
-    @objc private func systemShouldBeginSuppressingHDR(_ notification: Notification) {
-        DispatchQueue.main.async {
-            SessionController.shared.streamView?.enforceSDRPresentation()
-        }
-    }
-
-    @objc private func systemShouldEndSuppressingHDR(_ notification: Notification) {
-        DispatchQueue.main.async {
-            SessionController.shared.streamView?.enforceSDRPresentation()
-        }
     }
 
     /// The main menu exists so key equivalents work, and so the client window
