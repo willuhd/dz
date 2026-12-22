@@ -1030,6 +1030,11 @@ final class AudioPlayout {
         } else if blocks.count > maxBlocks {
             if let oldest = blocks.keys.min() { close(oldest) }
         }
+        // Older blocks are no longer closed just because a newer one finished,
+        // so expire them here as well as on receive timeouts: a steady stream
+        // never times out, and an incomplete block would otherwise hold the
+        // ordered queue and its bytes for ever.
+        expireLocked(now: now)
         return advance()
     }
 
@@ -1037,9 +1042,14 @@ final class AudioPlayout {
     /// the frame being waited for behind them.
     func expire(now: UInt64 = DispatchTime.now().uptimeNanoseconds) -> [Data] {
         lock.lock(); defer { lock.unlock() }
+        expireLocked(now: now)
+        return advance()
+    }
+
+    /// Closes blocks older than the buffer allows. Caller holds the lock.
+    private func expireLocked(now: UInt64) {
         let stale = blocks.filter { now &- $0.value.first > maxAgeNanos }.keys.sorted()
         for base in stale { close(base) }
-        return advance()
     }
 
     private func complete(_ base: Int64, _ block: Block) -> Bool {
