@@ -15,9 +15,10 @@
 # otherwise the first argument is a git ref (5309ac1) or a path to a page, so a
 # writer's candidate can be shot without touching dz/**.
 #
-# <out> is where the PNGs and JSON land. A relative path is relative to the
-# checkout; keep it in scratch (.agents/tmp/...) - this instrument writes nothing
-# into the tree it measures.
+# <out> is where the PNGs and JSON land. A relative path is resolved against the
+# repository root (not the caller's current directory), so the same command
+# writes to the same place from anywhere; keep it under .agents/tmp/... or pass
+# an absolute path - this instrument writes nothing into the tree it measures.
 #
 # --dpr 2 renders the page at two device pixels per CSS pixel in a WKWebView
 # with pageZoom 2, the only way to see a 0.5 px border as a one pixel line here:
@@ -59,6 +60,8 @@ case "$mode" in
   *) ;;
 esac
 
+# Relative outputs are anchored to the repository root explicitly, never to
+# the caller's cwd, so run.sh and a person's shell agree on where they land.
 case "$out" in
   /*) ;;
   *) out="$repo/$out" ;;

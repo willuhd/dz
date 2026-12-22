@@ -4,13 +4,14 @@ Renders the panel page in a real WebKit and writes, per state, a PNG plus the
 numbers behind it, so "before" and "after" can be compared by measurement
 instead of by opinion.
 
-    sh scripts/ui-verify/harness/shoot.sh HEAD  .agents/tmp/verify/harness/before
-    sh scripts/ui-verify/harness/shoot.sh work  .agents/tmp/verify/harness/after
+    sh scripts/ui-verify/harness/shoot.sh 5309ac1 .agents/tmp/verify/harness/before
+    sh scripts/ui-verify/harness/shoot.sh work    .agents/tmp/verify/harness/after
     sh scripts/ui-verify/harness/compare.sh .agents/tmp/verify/harness/before \
                                           .agents/tmp/verify/harness/after
 
     (.agents/tmp/verify is the default output root; --out / UI_VERIFY_OUT moves it.
-     A relative <out> is relative to the checkout, so keep it out of the tree.)
+     A relative <out> is resolved against the repository root, not the caller's
+     cwd, so keep it under .agents/tmp/... or pass an absolute path.)
 
     sh scripts/ui-verify/harness/shoot.sh 5309ac1 out/head-2x --dpr 2
     sh scripts/ui-verify/harness/shoot.sh 5309ac1 out/one  --only 17-inputs-remote
@@ -18,8 +19,9 @@ instead of by opinion.
     sh scripts/ui-verify/harness/drag.sh HEAD   # one slow slider drag, move by move
     sh scripts/ui-verify/harness/drag.sh work --row "Frame rate" --trigger push
 
-`HEAD` is `git show HEAD:dz/index.html`; `work` is `dz/index.html` from the
-working tree. Both modes are read-only. Nothing here edits `dz/**`.
+`HEAD` is `git show HEAD:dz/index.html` (the current commit; pass `5309ac1`
+for the pinned baseline); `work` is `dz/index.html` from the working tree. Both
+modes are read-only. Nothing here edits `dz/**`.
 
 `--dpr 2` shoots the same states at two device pixels per CSS pixel in a
 WKWebView with `pageZoom = 2` (see "2x" below). `--only a,b` shoots a subset,

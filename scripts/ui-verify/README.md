@@ -20,8 +20,11 @@ be:
    (exit 3) when they differ; the harness records
    `harness.instrumentChangedDuringRun`; the pod test re-hashes the page and
    `dz/MenuUI.swift` (`A6f`).
-2. **"Before" is `5309ac1`, never a remembered state.** `HEAD` in these tools
-   means `git show 5309ac1:dz/index.html`, the pinned baseline; `work` means
+2. **"Before" is `5309ac1`, never a remembered state.** `run.sh --ref HEAD`
+   resolves `HEAD` to the pinned baseline `5309ac1` for every instrument.
+   Standalone `probes.sh` and `podtest/run.sh` also map `HEAD` to `5309ac1`;
+   `lean.sh`, `shoot.sh` and `renderdiff.sh` treat `HEAD` as the current git
+   HEAD, so pass `5309ac1` explicitly when you mean the baseline. `work` means
    `dz/index.html` as it sits on disk.
 
 ## The page is generated: build it before you judge "work"
@@ -53,9 +56,9 @@ its result as its first line. Each instrument says so in its own `--help`/README
 ## Quick start
 
     sh scripts/ui-verify/run.sh                 # probe gate + pod test + leanness, on `work`
-    sh scripts/ui-verify/run.sh --ref HEAD      # the same, on the pinned baseline
-    sh scripts/ui-verify/run.sh --ref 5309ac1   # any git ref, HEAD or work (a page PATH drops lean:
-                                              # it counts a tree, not a page)
+    sh scripts/ui-verify/run.sh --ref HEAD      # the same, on the pinned baseline (HEAD -> 5309ac1)
+    sh scripts/ui-verify/run.sh --ref 5309ac1   # any git ref (HEAD resolves to 5309ac1), or work
+                                              # (a page PATH drops lean: it counts a tree, not a page)
     sh scripts/ui-verify/run.sh --all           # + the 22-state render harness and the two-page diff
     sh scripts/ui-verify/run.sh --out DIR       # wherever the outputs should land
 
@@ -69,7 +72,7 @@ Each instrument also still runs on its own, with the arguments it always had:
 
     sh scripts/ui-verify/probes/probes.sh   work            # 68 assertions
     sh scripts/ui-verify/podtest/run.sh     work            # 30 assertions in a real NSPopover
-    sh scripts/ui-verify/lean/lean.sh       compare 5309ac1 HEAD
+    sh scripts/ui-verify/lean/lean.sh       compare 5309ac1 work
     sh scripts/ui-verify/harness/shoot.sh   work .agents/tmp/verify/harness/after
     sh scripts/ui-verify/harness/compare.sh .agents/tmp/verify/harness/before \
                                           .agents/tmp/verify/harness/after
@@ -83,7 +86,7 @@ Each instrument also still runs on its own, with the arguments it always had:
 | 2 | **harness** — `harness/shoot.sh <ref> <out> [--dpr 2]` | what the page actually renders — 22 states × 33 elements × 21 computed properties, a PNG per state, and the 26 probe verdicts the run derives (hover, press, typed field, editor, confirm, scroll, hairlines) | the popover's glass, the arrow, the native overlays, Retina (1x), keyboard focus, a user scroll, drag |
 | 3 | **tokens** — `tokens/renderdiff.sh <refA> <refB> [--expect F]` | that two pages render the same value by value across the same 22 states — the acceptance instrument for a rewrite | `:hover`/`:focus-visible`/`:active`, typing, scroll, the native window, and pixels (it compares computed values, not images) |
 | 4 | **podtest** — `podtest/run.sh <ref or path>` | that the page behaves inside the container that ships — a real NSPopover running the real `PopoverVC` from `dz/MenuUI.swift`, 30 assertions | the glass, the arrow, the real menubar (there is no status item), hover/typing, the feel of the animation, dpr, keyboard, occlusion |
-| 5 | **lean** — `lean/lean.sh HEAD`, `work`, `compare A B`, `list TAG` | counts: lines, CSS rules, classes, px values, duplicated shapes — per ref, reproducibly | appearance or behaviour, "removable" lines, and any judgement about whether a repeat is a mistake |
+| 5 | **lean** — `lean/lean.sh 5309ac1`, `work`, `compare A B`, `list TAG` | counts: lines, CSS rules, classes, px values, duplicated shapes — per ref, reproducibly | appearance or behaviour, "removable" lines, and any judgement about whether a repeat is a mistake |
 
 The rest of this file is what each README says about its own instrument, gathered
 in one place. Nothing here is new; where the two disagree, the instrument's own
@@ -151,7 +154,7 @@ the end; a change voids the verdict and exits 3.
 
 ## 2 · harness — what the page renders (22 states)
 
-    sh scripts/ui-verify/harness/shoot.sh HEAD .agents/tmp/verify/harness/before
+    sh scripts/ui-verify/harness/shoot.sh 5309ac1 .agents/tmp/verify/harness/before
     sh scripts/ui-verify/harness/shoot.sh work .agents/tmp/verify/harness/after
     sh scripts/ui-verify/harness/compare.sh .agents/tmp/verify/harness/before \
                                          .agents/tmp/verify/harness/after
@@ -324,9 +327,9 @@ met.
 
 ## 5 · lean — leanness counts
 
-    sh scripts/ui-verify/lean/lean.sh HEAD             # the baseline ref
+    sh scripts/ui-verify/lean/lean.sh 5309ac1          # the pinned baseline ref
     sh scripts/ui-verify/lean/lean.sh work             # the page on disk
-    sh scripts/ui-verify/lean/lean.sh compare          # HEAD vs work, delta per row
+    sh scripts/ui-verify/lean/lean.sh compare          # current HEAD vs work, delta per row
     sh scripts/ui-verify/lean/lean.sh compare A B      # any two refs, delta = B - A
     sh scripts/ui-verify/lean/lean.sh list TAG [REF]   # the set behind a row
 

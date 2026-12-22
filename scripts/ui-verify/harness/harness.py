@@ -188,6 +188,7 @@ class Safari:
 
     def __init__(self):
         self.safari_before = safari_pids()
+        self.safari_owned = set()
         self.proc = subprocess.Popen(
             ["/usr/bin/safaridriver", "--mcp"],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -195,10 +196,20 @@ class Safari:
         self._n = 0
         self._rpc("initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
                                  "clientInfo": {"name": "dz-ui-harness", "version": "1"}})
+        self.adopt_safari()
         self.proc.stdin.write(json.dumps({"jsonrpc": "2.0",
                                           "method": "notifications/initialized",
                                           "params": {}}) + "\n")
         self.proc.stdin.flush()
+
+    def adopt_safari(self):
+        """Remember only the Safari instances this run launched.
+
+        A Safari the user opens while the harness is running must not be
+        reaped at the end, so ownership is sampled at the points where
+        safaridriver starts or navigates its own browser, not at close().
+        """
+        self.safari_owned |= safari_pids() - self.safari_before
 
     def _rpc(self, method, params, timeout=120):
         self._n += 1
@@ -224,6 +235,8 @@ class Safari:
 
     def call(self, tool, **args):
         res = self._rpc("tools/call", {"name": tool, "arguments": args})
+        if tool in ("create_tab", "new_session", "navigate_to_url"):
+            self.adopt_safari()
         if "error" in res:
             raise HarnessError("%s failed: %s" % (tool, json.dumps(res["error"])))
         result = res.get("result") or {}
@@ -266,9 +279,9 @@ class Safari:
             self.proc.kill()
         except Exception:
             pass
-        # Killing the driver leaves its Safari instance running; the pid
-        # difference is the only handle on it.
-        for pid in safari_pids() - self.safari_before:
+        # Killing the driver leaves its Safari instance running; only the pids
+        # this run adopted are ours to reap.
+        for pid in self.safari_owned & safari_pids():
             try:
                 os.kill(int(pid), signal.SIGTERM)
             except Exception:

@@ -2,7 +2,7 @@
 # dz ui-verify: run the instruments that need no argument, one summary line each.
 #
 #   sh scripts/ui-verify/run.sh                # the page on disk (work)
-#   sh scripts/ui-verify/run.sh --ref HEAD     # the pinned baseline, git show 5309ac1:dz/index.html
+#   sh scripts/ui-verify/run.sh --ref HEAD     # the pinned baseline (HEAD resolves to 5309ac1 here)
 #   sh scripts/ui-verify/run.sh --ref 5309ac1  # any git ref (a page PATH drops lean)
 #   sh scripts/ui-verify/run.sh --out DIR      # where logs, builds and run dirs land
 #   sh scripts/ui-verify/run.sh --all          # also the 22-state shoot/compare pair and the render diff
@@ -55,6 +55,13 @@ while [ $# -gt 0 ]; do
   esac
 done
 
+# run.sh gives HEAD one meaning for every instrument: the pinned baseline.
+# (Standalone probes/podtest also map HEAD to 5309ac1; lean/harness/tokens use
+# the current git HEAD, so resolve it here before handing the ref to them.)
+case "$REF" in
+  HEAD|head|Head) REF=$BASELINE ;;
+esac
+
 OUT_ROOT=${UI_VERIFY_OUT:-$ROOT/.agents/tmp/verify}
 export UI_VERIFY_OUT="$OUT_ROOT"
 export PYTHONDONTWRITEBYTECODE=1
@@ -68,10 +75,16 @@ fi
 # The page is generated. Say whether the one on disk matches dz/ui/* before any
 # instrument reads it: a stale page is a perfectly valid page, so every "work"
 # verdict would quietly be about the last build.
+PAGE_REFUSED=0
 if [ "$REF" = work ]; then
   CHECK=$(python3 "$ROOT/scripts/gen-index-html.py" --check 2>&1)
-  if [ $? = 0 ]; then
+  RC=$?
+  if [ "$RC" = 0 ]; then
     [ "$QUIET" = 0 ] && printf 'page      %s\n' "$(printf '%s' "$CHECK" | sed 's/^gen-index-html: //')"
+  elif [ "$RC" = 2 ]; then
+    printf 'page      REFUSED: the sources cannot be built (gen-index-html exit 2)\n'
+    printf '          %s\n' "$(printf '%s' "$CHECK" | tail -2 | tr '\n' ' ')"
+    PAGE_REFUSED=1
   else
     printf 'page      WARN stale, build it first: python3 scripts/gen-index-html.py\n'
     printf '          %s\n' "$(printf '%s' "$CHECK" | tail -2 | tr '\n' ' ')"
@@ -81,6 +94,10 @@ fi
 REFUSED=0
 RED=0
 SUMMARY=""
+if [ "$PAGE_REFUSED" = 1 ]; then
+  SUMMARY=" page:REFUSED"
+  REFUSED=1
+fi
 now() { date +%s; }
 
 mark() {           # mark <label> <PASS|FAIL|REFUSED> <text>
