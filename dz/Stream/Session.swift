@@ -1020,6 +1020,8 @@ final class HostSession {
         stateLock.unlock()
         encodeQueue.async { [weak self] in
             guard let self else { return }
+            self.stateLock.lock(); let live = self.running; self.stateLock.unlock()
+            guard live else { return }
             do {
                 // Validation first, and it is the whole transaction: nothing is
                 // torn down until the display and the encoder are known to be
@@ -1492,6 +1494,8 @@ final class HostSession {
             encoder = nil
         }
         senderLock.lock()
+        sender = nil
+        peerAddress = nil
         audioSender?.close()
         audioSender = nil
         audioSenderPort = 0
