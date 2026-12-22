@@ -2290,6 +2290,9 @@ enum SelfTest {
         event.x = 0.51234
         event.y = 0.41235
         event.flags = CGEventFlags.maskCommand.rawValue
+        event.pointerConfined = true
+        event.dx = 2.25
+        event.dy = -1.5
         // Uptime in microseconds; milliseconds have to fit in 32 bits.
         event.timestampMicros = 1_796_198_200_573
         let body = event.packed
@@ -2301,10 +2304,33 @@ enum SelfTest {
             && abs(back.x - event.x) < 0.0001
             && abs(back.y - event.y) < 0.0001
             && back.flags == event.flags
+            && back.pointerConfined
+            && abs(back.dx - event.dx) < 0.001
+            && abs(back.dy - event.dy) < 0.001
             && back.timestampMicros / 1000 == event.timestampMicros / 1000
         let frames = InputEvent.packedSize + 4
         guard same, frames <= 32 else {
             say("  FAIL: packed event changed shape")
+            return false
+        }
+        // Relative motion is summed while it waits for the main thread; an
+        // absolute move is still replaced by the newest position.
+        let coalescer = InputCoalescer()
+        var sent: [InputEvent] = []
+        coalescer.send = { sent.append($0) }
+        var first = InputEvent(kind: .mouseMove)
+        first.pointerConfined = true
+        first.dx = 1.25
+        first.dy = -0.5
+        var second = first
+        second.dx = 2.5
+        second.dy = 1.0
+        coalescer.submit(first)
+        coalescer.submit(second)
+        RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+        guard sent.count == 1, abs(sent[0].dx - 3.75) < 0.001,
+              abs(sent[0].dy - 0.5) < 0.001 else {
+            say("  FAIL: relative motion was not summed: " + String(describing: sent.map { ($0.dx, $0.dy) }))
             return false
         }
         // The packed audio frame is the same shape and the same trap: a peer
