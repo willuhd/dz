@@ -4190,10 +4190,19 @@ enum SelfTest {
         if #available(macOS 26.0, *) {
             // 0 is CoreVideo/Quartz 'untagged', not zero headroom. SDR white
             // is a 1.0 headroom multiple; values between 0 and 1 are undefined.
+            // Automatic tone mapping lets the compositor map SDR white down
+            // when WindowServer engages EDR; the private controls clamp the
+            // layer out of EDR altogether.
+            let strength = layer.responds(to: NSSelectorFromString("contentsEDRStrength"))
+                ? layer.value(forKey: "contentsEDRStrength") as? Double : nil
+            let toneSDR = layer.responds(to: NSSelectorFromString("toneMapToStandardDynamicRange"))
+                ? layer.value(forKey: "toneMapToStandardDynamicRange") as? Bool : nil
+            let edrClamped = (strength ?? 0) == 0 && (toneSDR ?? true) == true
             modernSDR = layer.preferredDynamicRange == .standard && layer.contentsHeadroom == 1
-                && layer.toneMapMode == .never
+                && layer.toneMapMode == .automatic && edrClamped
             modernText = ", preferredDynamicRange " + layer.preferredDynamicRange.rawValue
                 + ", contentsHeadroom " + String(format: "%.1f", layer.contentsHeadroom)
+                + ", toneMapMode " + layer.toneMapMode.rawValue
         }
         say("  renderer colour: " + (sdr ? "EDR off" : "EDR requested")
             + ", colour space " + (actual ?? "unset")
