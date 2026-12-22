@@ -11,15 +11,15 @@
 //  argument that they are small, that they are useless if late, and that the
 //  channel was already ordered and reliable. The argument was right about audio
 //  and wrong about the channel: the control stream also carries input and a
-//  clipboard that accepts twelve megabytes, so a paste put fifty frames a second
-//  - and the pointer - behind a screenshot. Both references carry audio on a UDP
+//  clipboard that accepts twelve megabytes, so a paste put a hundred frames a
+//  second - and the pointer - behind a screenshot. Both references carry audio on a UDP
 //  port of its own with parity across frames, and so does this file now, in the
 //  section at the bottom: its own port, its own framing, a block of frames with
 //  Reed-Solomon parity sized from the loss the link measured, and a playout
 //  buffer that puts arrivals back in order and counts the ones that never came.
 //
 //  What is here above that section is untouched: the codec, its settings, and
-//  the silence gate that stops a quiet system from spending fifty frames a
+//  the silence gate that stops a quiet system from spending a hundred frames a
 //  second on nothing. Nothing below decides *what* to encode, only how an
 //  encoded frame reaches the other end.
 //
@@ -35,11 +35,11 @@ import AVFoundation
 enum AudioSettings {
     static let sampleRate: Int32 = 48_000
     static let channels: Int32 = 2
-    /// 5 ms at 48 kHz. Sunshine's default Opus packet duration is 5 ms;
-    /// 20 ms frames made dz's four-frame parity block span 80 ms and held the
-    /// first three frames for the fourth. At 5 ms the same block spans 20 ms,
-    /// matching the reference latency while keeping four data shards.
-    static let frameSamples = 240
+    /// 10 ms at 48 kHz. Ten milliseconds halves the per-datagram header cost
+    /// of 5 ms frames while keeping a four-frame parity block at 40 ms, short
+    /// enough for interactive audio and still decodable by older peers that
+    /// accept up to 20 ms packets.
+    static let frameSamples = 480
     static let bitrate = 96_000
 }
 
@@ -92,9 +92,9 @@ final class OpusEncoder {
 final class OpusDecoder {
     private var decoder: OpaquePointer?
     private var samples: [Int16]
-    /// Duration of the last packet this decoder accepted. 5ms for this build,
-    /// 20ms for an old host. PLC must fill one frame of the peer's duration,
-    /// not always dz's new 5ms constant.
+    /// Duration of the last packet this decoder accepted. 10 ms for this
+    /// build; older peers may send 5 ms or 20 ms. PLC must fill one frame of
+    /// the peer's duration, not always dz's own constant.
     private var lastFrameSamples = Int(AudioSettings.frameSamples)
 
     init(bitrate: Int = AudioSettings.bitrate) throws {
@@ -108,12 +108,12 @@ final class OpusDecoder {
     /// frame without input, used at a known underrun so a gap becomes softened
     /// audio rather than a hard splice or stale replay.
     /// libopus requires the output capacity passed to opus_decode to hold the
-    /// packet's own duration. dz now sends 5ms/240-sample packets, but a peer
-    /// from before that change still sends 20ms/960-sample packets. Capacity is
-    /// therefore the largest legal 20ms frame; the return value tells us how
-    /// many samples were actually produced (240 for a new sender, 960 for an
-    /// old one). Previously this buffer followed frameSamples, so a new client
-    /// rejected every old host audio packet with OPUS_BUFFER_TOO_SMALL.
+    /// packet's own duration. dz now sends 10 ms/480-sample packets; older
+    /// peers may send 5 ms/240 or 20 ms/960. Capacity is therefore the largest
+    /// legal 20 ms frame; the return value tells us how many samples were
+    /// actually produced. Previously this buffer followed frameSamples, so a
+    /// new client rejected every old host audio packet with
+    /// OPUS_BUFFER_TOO_SMALL.
     static let maxFrameSamples = 960
 
     func conceal() throws -> [Int16] {
@@ -150,18 +150,18 @@ final class AudioPipe {
     /// about -54 dBFS, below anything a speaker, a call or a player produces.
     private static let silencePeak: Int16 = 64
     /// How long sound has to be absent before sending stops, so the tail of a
-    /// phrase is not cut off. Frames are 5 ms: 100 frames is the same 500 ms
+    /// phrase is not cut off. Frames are 10 ms: 50 frames is the same 500 ms
     /// hold the old 25 twenty-millisecond frames gave.
-    private static let silenceHold = 100
+    private static let silenceHold = 50
     private var quietFrames = 0
     private var sending = true
 
     init(bitrate: Int) throws { encoder = try OpusEncoder(bitrate: bitrate) }
 
-    /// Returns one packet for every complete 5 ms frame that is now available.
+    /// Returns one packet for every complete 10 ms frame that is now available.
     ///
     /// ScreenCaptureKit delivers audio continuously whether or not anything is
-    /// playing, so silence would otherwise be encoded and carried at fifty
+    /// playing, so silence would otherwise be encoded and carried at a hundred
     /// messages a second for the whole session. Nothing is sent while the
     /// system is quiet; the receiver simply plays what arrives, and the first
     /// packet after a pause resumes it.
@@ -257,7 +257,7 @@ final class AudioPlayer {
                 self.queuedFrames -= Int(frames)
             }
         }
-        if queuedFrames > Int(AudioSettings.frameSamples) * 80 {
+        if queuedFrames > Int(AudioSettings.sampleRate) * 2 / 5 {
             queuedFrames = 0
             player.stop()
             player.play()
@@ -369,12 +369,12 @@ enum AudioInput {
 ///
 /// Audio used to ride the control stream, which is ordered, reliable, and shared
 /// with the clipboard: one pasted screenshot is a twelve megabyte frame on that
-/// stream, and fifty audio frames a second queued behind it. This is the same
+/// stream, and a hundred audio frames a second queued behind it. This is the same
 /// Opus payload on a socket of its own, with sixteen bytes of header in front of
 /// it - a sequence number, the capture stamp, and the shard's place in its block.
 ///
-/// A datagram holds one Opus frame. At these settings a frame is about 250
-/// bytes, so nothing is fragmented and nothing waits behind anything.
+/// A datagram holds one Opus frame. At these settings a 10 ms frame is about
+/// 120 bytes, so nothing is fragmented and nothing waits behind anything.
 ///
 /// A block ends one of two ways. It filled, and its parity leaves with the last
 /// frame; or the stream went quiet mid-block, and a close marker says so - a
@@ -394,10 +394,9 @@ enum AudioWire {
     ///
     /// The block is the price parity charges: all of a block's parity leaves as
     /// the block closes, so the first frame of a block can be rebuilt no sooner
-    /// than its last. Four 5 ms frames is a 20 ms span, matching the reference
-    /// client's 5 ms Opus frames and four data shards. The first frames still
-    /// wait for the block close (~15 ms), not the 60 ms a 20 ms frame size
-    /// charged; parity is still a minimum one shard per block when FEC is on.
+    /// than its last. Four 10 ms frames is a 40 ms span; the first frames wait
+    /// for the block close (~30 ms), and parity is still a minimum one shard
+    /// per block when FEC is on.
     static let blockFrames = 4
     /// A datagram no larger than this never depends on IP fragmentation. An Opus
     /// frame at even the profile's 512 kbit/s ceiling (1.3 kB) fits.
@@ -943,7 +942,7 @@ final class AudioPlayout {
     /// -1 sentinel also dropped the first block's mid-block data shards.
     /// Entries at or below `nextSequence` are pruned by advance().
     private var closedBases: Set<Int64> = []
-    /// Sixteen bits wrap every twenty-two minutes at fifty frames a second, so
+    /// Sixteen bits wrap every eleven minutes at a hundred frames a second, so
     /// the wire's sequence is unwrapped on arrival and everything after that
     /// compares one monotonic count.
     private var highest: Int64 = -1
