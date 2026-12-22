@@ -36,10 +36,10 @@ function clearApplyError(){
 }
 const setDraft = (key, value) => { draft.settings[key] = value; clearApplyError(); };
 
-async function postJSON(path, body){
+async function postJSON(path, body, signal){
   const headers = {'Content-Type':'application/json'};
   if (window.__DZ_UI_TOKEN) headers['X-Dz-UI-Token'] = window.__DZ_UI_TOKEN;
-  return fetch(path, {method:'POST', headers, body:JSON.stringify(body || {})});
+  return fetch(path, {method:'POST', headers, body:JSON.stringify(body || {}), signal});
 }
 function el(tag, cls, text){
   const n = document.createElement(tag);
@@ -116,14 +116,27 @@ document.addEventListener('pointerdown', ev => {
 // Release can happen outside the range (the drag does not stop at its edge), so
 // the end is heard on the document; a window that goes away ends it too, or a
 // release the page never sees would leave it holding the next repaint forever.
+function flushDeferred(){
+  if (!deferredRender || inUse() || aboutAnimating || !state) return;
+  deferredRender = false;
+  lastSig = signature(state);
+  render(state);
+}
 function releaseSlider(){
   if (!sliderHeld) return;
   sliderHeld = null;
-  if (deferredRender) { deferredRender = false; refresh(); }
+  flushDeferred();
 }
 document.addEventListener('pointerup', releaseSlider, true);
 document.addEventListener('pointercancel', releaseSlider, true);
 window.addEventListener('blur', releaseSlider);
+document.addEventListener('focusout', () => {
+  setTimeout(() => {
+    if (inUse()) return;
+    if (deferredRender) flushDeferred();
+    else refresh(true);
+  }, 0);
+});
 // Measured from the parts rather than from the whole document. Measuring the
 // document made the size depend on the size of the view it was measured in,
 // which is a loop: resize, measure, resize.
@@ -361,7 +374,11 @@ function toggleAbout(){
     fadeAboutContent(false, 0);
     requestAnimationFrame(() => fadeAboutContent(true, 220));
     requestAnimationFrame(postAboutIcon);
-    setTimeout(()=>{ aboutAnimating = false; }, 400);
+    setTimeout(()=>{
+      if (gen !== aboutGen) return;
+      aboutAnimating = false;
+      flushDeferred();
+    }, 400);
     return;
   }
   // Out: the back button goes first, then the wordmark slides home. Everything
@@ -388,6 +405,7 @@ function toggleAbout(){
   const land = () => {
     if (gen !== aboutGen) return;
     aboutClosing = false;
+    aboutAnimating = false;
     $('about-inline').hidden = true;
     postAboutIcon();
     if (incoming) { incoming.style.transition = ''; incoming.style.opacity = ''; }
@@ -398,6 +416,7 @@ function toggleAbout(){
     mark.style.visibility = '';
     mark.setAttribute('aria-label','About dz');
     render(state);
+    flushDeferred();
   };
   if (name && laid && to) {
     requestAnimationFrame(()=>{
@@ -423,7 +442,17 @@ function renderActions(s){
   const hosting = sess.role === 'host';
   const remoting = sess.role === 'client';
 
-  const post = (path, body) => async ev => { ev.target.disabled = true; await postJSON(path, body); await refresh(true); };
+  const post = (path, body) => async ev => {
+    const btn = ev.target;
+    btn.disabled = true;
+    try {
+      const r = await postJSON(path, body);
+      if (r.ok) await refresh(true);
+    } catch (e) {
+    } finally {
+      if (btn.isConnected) btn.disabled = false;
+    }
+  };
   const stopSession = () => postJSON('/api/session',{action:'stop'}).then(()=>refresh(true));
   // Picking a display is a mode of its own: the list is a question, and the
   // button that asked it is the way to withdraw it.
@@ -488,6 +517,7 @@ function hostEditor(host){
 function renderMain(s){
   const P = $('panel-main'); P.replaceChildren();
   const sess = s.session || {role:'idle'};
+  if (sess.role !== 'client') resetSessionDraft();
   const remote = s.remote || {expose:false};
   const sharing = !!remote.expose;
   const hosting = sess.role === 'host';
@@ -635,11 +665,22 @@ function rangeRow(o){
   const inForce = () => draft.settings[key] !== undefined ? draft.settings[key] : o.value;
   const shown = inForce();
   const range = el('input'); range.type='range';
-  range.min=String(o.min); range.max=String(o.max); range.step=String(o.step); range.value=String(shown);
+  const minAllowed = Math.min(o.min, shown);
+  const maxAllowed = o.typed === undefined ? undefined : Math.max(o.typed, shown);
+  range.min=String(minAllowed); range.max=String(Math.max(o.max, shown));
+  range.step=String(o.step); range.value=String(shown);
   const set = v => { setDraft(key, v); if (o.onSet) o.onSet(v); };
   // What this row can express at all: a typed number below its floor is not a
   // smaller stop, it is no stop - and the floor is the one the host accepts.
-  const canExpress = v => Number.isFinite(v) && v >= o.min;
+  const canExpress = v => Number.isFinite(v) && v >= minAllowed
+    && (maxAllowed === undefined || v <= maxAllowed);
+  const snap = v => {
+    let s = snapToStep(v, o.step);
+    if (o.min === 0 && v > 0 && s === 0) s = o.step;
+    if (s < minAllowed) s = minAllowed;
+    if (maxAllowed !== undefined && s > maxAllowed) s = maxAllowed;
+    return s;
+  };
   // A zero stop is the mode of a number that can be typed, so it only exists
   // where there is a box to put the word in.
   const word = o.typed === undefined || o.zero === undefined ? null : el('div','value', o.zero);
@@ -649,7 +690,25 @@ function rangeRow(o){
     field = el('div','value', paint(shown));
   } else {
     field = el('input'); field.type='number'; field.className='value';
-    field.min=String(o.min); field.max=String(o.typed); field.step=String(o.step); field.value=String(shown);
+    field.min=String(minAllowed); field.max=String(maxAllowed); field.step=String(o.step); field.value=String(shown);
+    const commit = () => {
+      const v = field.valueAsNumber;
+      if (!canExpress(v)) {
+        const on = snap(inForce());
+        if (draft.settings[key] !== undefined && draft.settings[key] !== on) set(on);
+        field.value = String(on);
+        range.value = String(on);
+        settle(on);
+        return;
+      }
+      const snapped = snap(v);
+      if (draft.settings[key] !== snapped) set(snapped);
+      range.max = String(Math.max(o.max, snapped));
+      field.max = String(Math.max(o.typed, snapped));
+      field.value = String(snapped);
+      range.value = String(snapped);
+      settle(snapped);
+    };
     // valueAsNumber, not Number(value): an emptied box is NaN here and 0 there,
     // and a box with no number in it must not read as the zero stop.
     field.addEventListener('input', ()=>{
@@ -662,21 +721,17 @@ function rangeRow(o){
       // instead (and the box is put back on blur, below).
       range.max = String(Math.max(o.max, v));
       field.max = String(Math.max(o.typed, v));
-      range.value = String(v);
+      range.value = String(snap(v));
       // Settled on every admitted value, the zero stop included: 0 IS the mode, so
       // the row has to say the word from the first digit rather than from the blur.
       settle(v);
     });
     // A box left holding something this row will not send - empty, not a number, or
     // under the floor - is put back on the stop that is in force: what it shows is
-    // then exactly what Apply sends.
-    field.addEventListener('change', ()=>{
-      const v = field.valueAsNumber;
-      if (canExpress(v)) { settle(v); return; }
-      const on = inForce();
-      field.value = String(on);
-      settle(on);
-    });
+    // then exactly what Apply sends. A value off the step grid is snapped here so
+    // the box and the thumb cannot disagree.
+    field.addEventListener('change', commit);
+    field.addEventListener('blur', commit);
   }
   settle(shown);
   range.addEventListener('input', ()=>{
@@ -708,11 +763,18 @@ const snapToStep = (v, step) => Math.round(v / step) * step;
 // The settings a session owns. The MCP port is this machine's own, not the
 // host's, so it is not one of them and survives the sessions.
 const SESSION_KEYS = ['resolutionScale', 'bitrate', 'frameRate', 'audioKbps'];
+function resetSessionDraft(){
+  for (const k of SESSION_KEYS) delete draft.settings[k];
+  draft.anchor = null;
+  draft.cap = 0;
+  draft.adaptive = false;
+}
 // One session's profile seeds the control, once. After that the control is the
 // page's: a repaint, a retune, or a host that steps its own encoder down may
 // not move it.
 function seedBitrate(sess, stream){
-  const anchor = (sess.hostId || '') + '|' + (sess.profileName || '');
+  const anchor = (sess.hostId || (sess.hostState && sess.hostState.hostName) || '')
+    + '|' + (sess.profileName || '');
   if (draft.anchor === anchor) return;
   // A different session is a different host's profile: a number dragged or typed
   // against the last one is not this one's, and it would be applied here if it
@@ -736,8 +798,6 @@ const bitrateStop = () => draft.settings.bitrate !== undefined
 function renderSettings(s, P){
   const sess = s.session || {role:'idle'};
   const client = sess.role === 'client';
-  // Nothing is connected: the next session seeds the bitrate control afresh.
-  if (!client) draft.anchor = null;
 
   const stream = sess.settings || s.stream || {};
   const hostState = sess.hostState || null;
@@ -753,7 +813,7 @@ function renderSettings(s, P){
     : Math.round(savedScale / 5) * 5;
 
   const atScale = n => Math.round(nativeWidth*n/100/2)*2 + ' × ' + Math.round(nativeHeight*n/100/2)*2;
-  if (client && display) P.append(rangeRow({label:'Resolution', min:25, max:100, step:5,
+  if (client && display) P.append(rangeRow({label:'Resolution', min:10, max:100, step:5,
     key:'resolutionScale', value:scaleNow, format:atScale}));
 
   let fps = 0, audio = 0;
@@ -766,8 +826,8 @@ function renderSettings(s, P){
     P.append(rangeRow({label:'Bitrate', min:BITRATE.min, max:BITRATE.max, step:BITRATE.step,
                        key:'bitrate', value:bitrateStop(), typed:200, zero:'Auto',
                        onSet: v => { if (v > 0) draft.cap = v; }}),
-             rangeRow({label:'Frame rate', min:5, max:60, step:1, key:'frameRate', value:fps, typed:240}),
-             rangeRow({label:'Audio rate', min:0, max:448, step:16, key:'audioKbps', value:audio,
+             rangeRow({label:'Frame rate', min:5, max:240, step:1, key:'frameRate', value:fps, typed:240}),
+             rangeRow({label:'Audio rate', min:0, max:512, step:16, key:'audioKbps', value:audio,
                        format:n => n === 0 ? 'off' : n + ' kbps'}));
     const loss = lossPercent(sess);
     const fec = el('div','field');
@@ -786,7 +846,12 @@ function renderSettings(s, P){
   const portRow = el('div','field');
   const port = el('input'); port.type='number'; port.min='1024'; port.max='65535';
   port.value = String(draft.settings.port !== undefined ? draft.settings.port : portInForce(s));
-  port.addEventListener('input', ()=>{ setDraft('port', Number(port.value)); });
+  const validPort = v => Number.isInteger(v) && v >= 1024 && v <= 65535;
+  port.addEventListener('input', ()=>{
+    const v = port.valueAsNumber;
+    if (validPort(v)) setDraft('port', v);
+    else { delete draft.settings.port; clearApplyError(); }
+  });
   // Built from that shared state, not from the node that started it: a repaint in
   // the middle of the loop rebuilds this row, and the replacement has to say the
   // same thing and stay inoperable.
@@ -798,6 +863,13 @@ function renderSettings(s, P){
   portRow.append(el('div','label','MCP port'), port, apply); P.append(portRow);
   if (applyError) { const note = el('div','hint error', applyError); note.id = 'apply-error'; P.append(note); }
 
+  function restoreHostBitrate(){
+    const hostStream = (state && state.session && state.session.settings) || stream || {};
+    const cap = snapToStep(mbps(hostStream.bitrate), BITRATE.step);
+    draft.cap = cap > 0 ? cap : BITRATE.step;
+    draft.adaptive = !!hostStream.adaptive;
+  }
+
   async function applySettings(){
     // Not `apply.disabled`: that is one node's, and a rebuild has already replaced
     // it. One Apply at a time is the page's state.
@@ -807,60 +879,101 @@ function renderSettings(s, P){
     apply.disabled = true;
     apply.classList.remove('primary');
     apply.textContent = 'Applying';
-    const scale = draft.settings.resolutionScale !== undefined ? draft.settings.resolutionScale : scaleNow;
-    const wantedPort = Number(draft.settings.port !== undefined ? draft.settings.port : portInForce(s));
+    const stop = new AbortController();
+    const deadline = setTimeout(() => stop.abort(), 12000);
     let ok = true;
+    let navigated = false;
+    let wantedPort = null;
+    let failure = '';
 
-    if (client) {
-      // The stop is the mode; the cap is a number either way, so a user sitting
-      // on Auto still sends the ceiling they meant.
-      const stop = bitrateStop();
-      const adaptive = stop === 0;
-      const cap = adaptive ? draft.cap : stop;
-      const patch = {
-        resolutionScale: scale / 100,
-        width: Math.round(nativeWidth * scale / 100 / 2) * 2,
-        height: Math.round(nativeHeight * scale / 100 / 2) * 2,
-        bitrate: Math.round(cap * 1000000),
-        adaptive: adaptive,
-        frameRate: Number(draft.settings.frameRate !== undefined ? draft.settings.frameRate : fps),
-        audioKbps: Number(draft.settings.audioKbps !== undefined ? draft.settings.audioKbps : audio)
-      };
-      const sent = await postJSON('/api/settings', patch);
-      ok = sent.ok;
-      // The host is authoritative, so wait for it to report the change back
-      // rather than assuming the click did anything.
-      if (ok) {
-        let confirmed = false;
-        for (let i = 0; i < 12; i++) {
-          await new Promise(r => setTimeout(r, 200));
-          const fresh = await (await fetch('/api/state', {cache:'no-store'})).json();
-          state = fresh;
-          const now = (fresh.session && fresh.session.settings) || {};
-          if (now.width === patch.width && now.frameRate === patch.frameRate
-              && !!now.adaptive === adaptive
-              && Math.round((now.bitrate||0)/10000) === Math.round(patch.bitrate/10000)) {
-            confirmed = true; break;
+    try {
+      const portValue = port.valueAsNumber;
+      if (!validPort(portValue)) {
+        failure = 'Port must be a whole number from 1024 to 65535.';
+        throw new Error(failure);
+      }
+      wantedPort = portValue;
+
+      if (client) {
+        // The stop is the mode; the cap is a number either way, so a user sitting
+        // on Auto still sends the ceiling they meant.
+        const rawScale = Number(draft.settings.resolutionScale !== undefined ? draft.settings.resolutionScale : scaleNow);
+        const scale = Math.min(100, Math.max(10, snapToStep(Number.isFinite(rawScale) ? rawScale : scaleNow, 5)));
+        const rawFps = Number(draft.settings.frameRate !== undefined ? draft.settings.frameRate : fps);
+        const frameRate = Math.min(240, Math.max(1, Math.round(Number.isFinite(rawFps) ? rawFps : fps)));
+        const rawAudio = Number(draft.settings.audioKbps !== undefined ? draft.settings.audioKbps : audio);
+        const audioKbps = Math.min(512, Math.max(0,
+          Math.round((Number.isFinite(rawAudio) ? rawAudio : audio) / 16) * 16));
+        const stopValue = bitrateStop();
+        const adaptive = stopValue === 0;
+        const cap = Math.min(200, Math.max(BITRATE.step,
+          snapToStep(adaptive ? draft.cap : stopValue, BITRATE.step)));
+        const patch = {
+          resolutionScale: scale / 100,
+          width: Math.round(nativeWidth * scale / 100 / 2) * 2,
+          height: Math.round(nativeHeight * scale / 100 / 2) * 2,
+          bitrate: Math.round(cap * 1000000),
+          adaptive: adaptive,
+          frameRate: frameRate,
+          audioKbps: audioKbps
+        };
+        const sent = await postJSON('/api/settings', patch, stop.signal);
+        ok = sent.ok;
+        // The host is authoritative, so wait for it to report the change back
+        // rather than assuming the click did anything.
+        if (ok) {
+          let confirmed = false;
+          for (let i = 0; i < 12; i++) {
+            await new Promise(r => setTimeout(r, 200));
+            const res = await fetch('/api/state', {cache:'no-store', signal:stop.signal});
+            if (!res.ok) continue;
+            const fresh = await res.json();
+            state = fresh;
+            const now = (fresh.session && fresh.session.settings) || {};
+            if (now.width === patch.width && now.height === patch.height
+                && Math.abs((now.resolutionScale === undefined ? 1 : now.resolutionScale)
+                            - patch.resolutionScale) <= 0.005
+                && now.frameRate === patch.frameRate
+                && !!now.adaptive === adaptive
+                && Math.round((now.bitrate||0)/10000) === Math.round(patch.bitrate/10000)
+                && now.audioKbps === patch.audioKbps) {
+              confirmed = true; break;
+            }
           }
+          ok = confirmed;
         }
-        ok = confirmed;
+        // What the host took is the page's policy from here on. A refusal leaves
+        // it alone, so the control goes back to the number that is in force.
+        if (ok) { draft.adaptive = adaptive; draft.cap = cap; }
       }
-      // What the host took is the page's policy from here on. A refusal leaves
-      // it alone, so the control goes back to the number that is in force.
-      if (ok) { draft.adaptive = adaptive; draft.cap = cap; }
+
+      if (ok && wantedPort !== portInForce(s)) {
+        const moved = await postJSON('/api/port',{port:wantedPort}, stop.signal);
+        if (!moved.ok) ok = false;
+        else navigated = true;
+      }
+    } catch (err) {
+      ok = false;
+      if (!failure) failure = (err && err.name === 'AbortError')
+        ? 'The settings were not applied (timed out).'
+        : 'The settings were not applied.';
+    } finally {
+      clearTimeout(deadline);
+      applying = false;
     }
 
-    if (ok && wantedPort !== portInForce(s)) {
-      const moved = await postJSON('/api/port',{port:wantedPort});
-      if (!moved.ok) ok = false;
-      else {
-        // A navigation that does not happen must not leave the row saying Applying.
-        applying = false;
-        location.replace('http://127.0.0.1:' + wantedPort + '/');
-        return;
+    if (navigated) {
+      // A navigation that does not happen must not leave the row saying Applying.
+      const btn = $('apply-settings');
+      if (btn) {
+        btn.textContent = 'Apply'; btn.classList.remove('destructive');
+        btn.classList.add('primary'); btn.disabled = false;
       }
+      location.replace('http://127.0.0.1:' + wantedPort + '/');
+      return;
     }
 
+    if (!ok) restoreHostBitrate();
     // The outcome has to outlive the repaint that reports it - and there may be no
     // repaint at all: refresh() paints only a changed signature, which a refusal
     // never produces and a success produces only when something really changed. So
@@ -868,12 +981,16 @@ function renderSettings(s, P){
     // render below is what a refusal gets instead of a repaint: without it the note
     // would wait for the next unrelated one. The timer looks the button up by id, so
     // it resets whichever node is on screen.
-    applying = false;
     applyNotice = {ok, text: ok ? 'Applied' : 'Failed'};
-    applyError = ok ? '' : 'The settings were not applied.';
+    applyError = ok ? '' : (failure || 'The settings were not applied.');
     draft.settings = {};
     await refresh(true);
-    render(state);   // a failure repainted nothing: this is what puts the note on screen
+    if (inUse() || aboutAnimating) {
+      deferredRender = true;
+    } else if (state) {
+      lastSig = signature(state);
+      render(state);   // a failure repainted nothing: this is what puts the note on screen
+    }
     setTimeout(() => {
       applyNotice = null;
       const btn = $('apply-settings');
@@ -898,10 +1015,10 @@ function updateStats(s){
 
 function signature(s){
   return JSON.stringify({
-    ax:s.ax, scr:s.scr, port:s.port,
+    ax:s.ax, scr:s.scr, port:s.port, appIcon:s.appIcon, version:s.version,
     hosts:(s.hosts||[]).map(h=>[h.id,h.alias,h.address]),
-    displays:(s.displays||[]).map(d=>[d.id,d.width,d.height,d.name,d.scale]),
-    remote:s.remote?[s.remote.expose, s.remote.address]:null,
+    displays:(s.displays||[]).map(d=>[d.id,d.width,d.height,d.name,d.scale,d.main]),
+    remote:s.remote?[s.remote.expose, s.remote.address, s.remote.token]:null,
     session:s.session?{role:s.session.role,hostId:s.session.hostId,profileName:s.session.profileName,
                        settings:s.session.settings,configured:s.session.configured,
                        hostState:s.session.hostState,error:s.session.error}:null,
@@ -909,8 +1026,8 @@ function signature(s){
     // on the leases. Keying on apps instead flipped the signature once a second
     // on lastActivity alone, rebuilding every row under the pointer while a real
     // change of leases could go unpainted.
-    sessions:(s.sessions||[]).map(x=>[x.id,x.pid,x.wid,x.scope,x.token,x.agent]),
-    fg:s.foreground?[s.foreground.mode,s.foreground.requestId,s.foreground.observation,s.foreground.agent]:null
+    sessions:(s.sessions||[]).map(x=>[x.id,x.pid,x.wid,x.scope,x.token,x.agent,x.app,x.windowTitle,x.icon]),
+    fg:s.foreground?[s.foreground.mode,s.foreground.requestId,s.foreground.agent]:null
   });
 }
 function render(s){
@@ -918,7 +1035,8 @@ function render(s){
   // element that is moving. On the way out the element that moves is in the head,
   // so the panel underneath is laid out immediately - which is what lets the
   // popover resize while the wordmark travels, the same way it does going in.
-  if (aboutAnimating) return;
+  if (aboutAnimating) { deferredRender = true; return; }
+  deferredRender = false;
   // The about panel is a mode, not a panel: while it is open nothing else is
   // laid out, so the morph has a stable target to land on.
   if (aboutOpen) {
@@ -927,6 +1045,7 @@ function render(s){
     requestAnimationFrame(postHeight);
     return;
   }
+  if (!s) return;
   if (!aboutClosing) $('about-inline').hidden = true;
   renderPerms(s);
   renderActions(s);
@@ -951,8 +1070,10 @@ async function refresh(force){
   const stop = new AbortController();
   const deadline = setTimeout(() => stop.abort(), 4000);
   let s;
-  try { s = await (await fetch('/api/state', {cache:'no-store', signal:stop.signal})).json(); }
-  catch (err) {
+  try {
+    const res = await fetch('/api/state', {cache:'no-store', signal:stop.signal});
+    if (res.ok) s = await res.json();
+  } catch (err) {
     // A poll that failed or ran out of time is not news: the page keeps showing
     // what it last knew rather than blanking itself.
   }
@@ -964,14 +1085,18 @@ async function refresh(force){
       // Never rebuild a panel underneath someone who is typing or dragging, but
       // do not record it as drawn either: the next refresh has to try again, or a
       // pending approval card can stay invisible for ever. A render held back
-      // here is painted as soon as the slider is released (releaseSlider above).
-      if (!inUse()) {
+      // here is painted as soon as the control is released (releaseSlider and
+      // focusout above).
+      if (!inUse() && !aboutAnimating) {
         lastSig = sig;
         render(s);
-      } else if (sliderHeld) {
-        // A state push that arrived mid-drag. The release paints it.
+      } else {
         deferredRender = true;
       }
+    } else if (deferredRender && !inUse() && !aboutAnimating) {
+      deferredRender = false;
+      lastSig = sig;
+      render(s);
     } else {
       updateStats(s);
     }
