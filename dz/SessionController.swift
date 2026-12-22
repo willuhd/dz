@@ -26,6 +26,8 @@ final class SessionController: NSObject {
     /// instrument measures the real window rather than a copy of one.
     private(set) var window: NSWindow?
     private var windowIsClosing = false
+    private var pointerTouchBarButton: NSButton?
+    private static let pointerLockTouchBarItem = NSTouchBarItem.Identifier("com.willuhd.dz.pointerLock")
     /// Held separately so closing never has to message a window that AppKit
     /// has already taken apart.
     private(set) var streamView: StreamView?
@@ -327,6 +329,12 @@ final class SessionController: NSObject {
     func togglePointerLock() {
         guard let view = streamView else { return }
         view.pointerCapture = view.pointerCapture == .locked ? .free : .locked
+        updatePointerTouchBar()
+    }
+
+    private func updatePointerTouchBar() {
+        let locked = streamView?.pointerCapture == .locked
+        pointerTouchBarButton?.title = locked ? "Release Pointer" : "Lock Pointer"
     }
 
     func setProfileName(_ name: String) {
@@ -441,6 +449,11 @@ final class SessionController: NSObject {
         window.animationBehavior = .none
         window.contentView = view
         streamView = view
+        view.onPointerCaptureChange = { [weak self] _ in self?.updatePointerTouchBar() }
+        let touchBar = NSTouchBar()
+        touchBar.delegate = self
+        touchBar.defaultItemIdentifiers = [Self.pointerLockTouchBarItem]
+        window.touchBar = touchBar
         // Control-Option-F toggles fullscreen, Control-Option-R releases the
         // pointer and leaves it. Both are handled here, so the host never sees
         // them and the user always has a way out of a captured session.
@@ -524,7 +537,9 @@ final class SessionController: NSObject {
         windowIsClosing = false
         streamView?.prepareForTeardown()
         streamView = nil
+        window?.touchBar = nil
         window = nil
+        pointerTouchBarButton = nil
         // Back to the menubar-only app when the client window is gone.
         NSApp.setActivationPolicy(.accessory)
         onChange?()
@@ -539,6 +554,26 @@ final class SessionController: NSObject {
         alert.alertStyle = .warning
         alert.addButton(withTitle: "OK")
         alert.runModal()
+    }
+}
+
+extension SessionController: NSTouchBarDelegate {
+    func touchBar(_ touchBar: NSTouchBar, makeItemForIdentifier identifier: NSTouchBarItem.Identifier) -> NSTouchBarItem? {
+        guard identifier == Self.pointerLockTouchBarItem else { return nil }
+        let item = NSCustomTouchBarItem(identifier: identifier)
+        let locked = streamView?.pointerCapture == .locked
+        let button = NSButton(title: locked ? "Release Pointer" : "Lock Pointer",
+                              target: self,
+                              action: #selector(touchBarTogglePointerLock))
+        button.bezelStyle = .rounded
+        item.view = button
+        item.customizationLabel = "Pointer Lock"
+        pointerTouchBarButton = button
+        return item
+    }
+
+    @objc private func touchBarTogglePointerLock() {
+        togglePointerLock()
     }
 }
 

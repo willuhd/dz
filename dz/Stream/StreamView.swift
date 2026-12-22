@@ -780,8 +780,12 @@ final class StreamView: NSView {
     var onInput: ((InputEvent) -> Void)?
 
     /// Locked confines and hides the cursor for games; free is ordinary desktop use.
+    var onPointerCaptureChange: ((PointerCapture) -> Void)?
     var pointerCapture: PointerCapture = .free {
-        didSet { applyPointerCapture() }
+        didSet {
+            applyPointerCapture()
+            onPointerCaptureChange?(pointerCapture)
+        }
     }
     private var pointerLockActive = false
     private var savedCursorPosition: CGPoint?

@@ -5248,6 +5248,9 @@ enum SelfTest {
         if !window.collectionBehavior.contains(.fullScreenPrimary) {
             fail("the client window cannot enter a native fullscreen Space")
         }
+        if window.touchBar == nil || (window.touchBar?.defaultItemIdentifiers.isEmpty ?? true) {
+            fail("the client window has no Touch Bar pointer control")
+        }
         if SessionController.shared.isFullScreen { fail("a new window started fullscreen") }
         say("  regular app, titled resizable window, fullScreenPrimary")
         SessionController.shared.stop()
