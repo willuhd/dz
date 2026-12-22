@@ -161,8 +161,34 @@ extension ClipboardPayload {
 }
 
 extension ClipboardPayload {
+    /// The JSON-escaped width of a string, matching JSONEncoder: quotes,
+    /// backslashes and slashes double, control characters become `\u00XX`, and
+    /// everything else is emitted as UTF-8.
+    private static func jsonEscapedCount(_ text: String) -> Int {
+        var count = 0
+        for scalar in text.unicodeScalars {
+            switch scalar.value {
+            case 0x22, 0x5C, 0x2F: count += 2
+            case 0x08, 0x0C, 0x0A, 0x0D, 0x09: count += 2
+            case 0x00..<0x20: count += 6
+            case 0x00..<0x80: count += 1
+            case 0x80..<0x800: count += 2
+            case 0x800..<0x10000: count += 3
+            default: count += 4
+            }
+        }
+        return count
+    }
+
     /// What this clip costs the JSON form, which is the size the cap is about.
-    var jsonEstimate: Int { (text?.utf8.count ?? 0) + (imagePNG?.count ?? 0) * 4 / 3 }
+    /// Escaping is counted at its encoded width so a clip of control characters
+    /// cannot pass a raw-byte estimate and then encode past the frame cap.
+    var jsonEstimate: Int {
+        let textBytes = text.map(Self.jsonEscapedCount) ?? 0
+        let imageBytes = imagePNG.map { 4 * (($0.count + 2) / 3) } ?? 0
+        // Envelope keys, stamp, quotes and the four-byte frame length.
+        return textBytes + imageBytes + 128
+    }
 
     /// Whether the clip is offered to the peer at all.
     ///
