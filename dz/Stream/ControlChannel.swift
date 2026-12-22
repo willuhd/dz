@@ -184,10 +184,6 @@ final class ControlChannel {
         }
         guard client >= 0 else { throw ControlError.socket(errno) }
 
-        var host = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
-        if inet_ntop(AF_INET, &caddr.sin_addr, &host, socklen_t(INET_ADDRSTRLEN)) != nil {
-            onConnected?(String(cString: host))
-        }
         var one: Int32 = 1
         setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
         setNoDelay(client)
@@ -195,7 +191,10 @@ final class ControlChannel {
         lock.lock()
         // A new client retires the old connection completely. Overwriting the
         // fd without closing it left the previous reader alive, appending its
-        // bytes into this connection's shared framing buffer.
+        // bytes into this connection's shared framing buffer. Install the new
+        // fd before onConnected runs: the host's callback immediately sends
+        // hostState, and that write must reach this client rather than being
+        // dropped (first connection) or sent to the previous one (reconnect).
         let previous = connFd
         connFd = client
         connectionGeneration &+= 1
@@ -206,7 +205,15 @@ final class ControlChannel {
         }
         lock.unlock()
 
-        readLoop(client)
+        var host = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+        if inet_ntop(AF_INET, &caddr.sin_addr, &host, socklen_t(INET_ADDRSTRLEN)) != nil {
+            onConnected?(String(cString: host))
+        }
+
+        lock.lock()
+        let stillCurrent = connFd == client
+        lock.unlock()
+        if stillCurrent { readLoop(client) }
 
         // Exactly one owner closes each accepted descriptor. A failed writer or
         // close() may already have closed it through closeLocked; closing the
@@ -230,6 +237,13 @@ final class ControlChannel {
             self.lock.unlock()
             guard fd >= 0 else { return }
             self.readLoop(fd)
+            // EOF, error or corruption ends the reader. Retire the connection
+            // so isConnected reflects it and the descriptor is not leaked.
+            // Only close if this reader still owns the installed fd; a
+            // reconnect may have replaced it while readLoop was returning.
+            self.lock.lock()
+            if self.connFd == fd { self.closeLocked() }
+            self.lock.unlock()
         }
     }
 
@@ -375,11 +389,22 @@ final class ControlChannel {
                 // Only the connection currently installed owns the buffer and
                 // may deliver messages.
                 guard connFd == fd else { lock.unlock(); return }
+                let generation = connectionGeneration
                 buffer.append(contentsOf: chunk[0..<n])
                 var corrupted = false
                 let messages = ControlFraming.drain(&buffer, corrupted: &corrupted)
                 lock.unlock()
-                for message in messages { onMessage?(message) }
+                for message in messages {
+                    // A reconnect can install a new connection and clear the
+                    // buffer while these messages are being delivered. Verify
+                    // this reader still owns the connection before handing
+                    // each message to the session.
+                    lock.lock()
+                    let current = connFd == fd && connectionGeneration == generation
+                    lock.unlock()
+                    guard current else { return }
+                    onMessage?(message)
+                }
                 if corrupted {
                     NSLog("dz: control stream is corrupt; dropping the client")
                     return
