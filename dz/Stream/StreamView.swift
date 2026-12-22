@@ -61,6 +61,11 @@ final class StreamView: NSView {
     private let device: MTLDevice?
     private let queue: MTLCommandQueue?
     private var metalLayer: CAMetalLayer?
+    /// Direct-to-Display scanout of an opaque Metal layer in native fullscreen
+    /// can engage an EDR-capable panel's headroom on Intel macOS 15 even when
+    /// the layer is SDR. Marking the layer non-opaque forces WindowServer to
+    /// composite it instead of scanning it straight to the display.
+    private var fullScreenCompositing = false
     private var pipeline: MTLRenderPipelineState?
     private var textureCache: CVMetalTextureCache?
 
@@ -247,6 +252,7 @@ final class StreamView: NSView {
         // Also asserted at the point the drawable is configured: SDR is a
         // property of this renderer, not a default inherited from the display.
         Self.pinToSDR(metalLayer)
+        updateFullScreenCompositing()
         // Left at its default, which lets nextDrawable give up and return nil.
         // Turning the timeout off makes a window that is not being composited -
         // a Space switch, a minimised window, a sleeping display - park the main
@@ -460,19 +466,60 @@ final class StreamView: NSView {
     /// have their own view callback below.
     @objc private func windowPresentationChanged(_ notification: Notification) {
         guard let window = notification.object as? NSWindow, window == self.window else { return }
-        logEDRState("transition/\(notification.name.rawValue)")
+        let name = notification.name
+        let fullScreen: Bool?
+        switch name {
+        case NSWindow.willEnterFullScreenNotification, NSWindow.didEnterFullScreenNotification,
+             NSWindow.willExitFullScreenNotification:
+            fullScreen = true
+        case NSWindow.didExitFullScreenNotification:
+            fullScreen = false
+        default:
+            fullScreen = nil
+        }
+        updateFullScreenCompositing(fullScreen: fullScreen)
         enforceSDRPresentation()
         // AppKit can revisit the window/layer state after the transition
         // notification. Re-assert once the run loop settles and again after
         // the fullscreen animation.
         DispatchQueue.main.async { [weak self] in
-            self?.logEDRState("settled")
+            self?.updateFullScreenCompositing(fullScreen: fullScreen)
             self?.enforceSDRPresentation()
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
-            self?.logEDRState("after")
+            self?.updateFullScreenCompositing(fullScreen: fullScreen)
             self?.enforceSDRPresentation()
         }
+    }
+
+    /// Whether this Mac needs the fullscreen compositing workaround for its
+    /// current display. Only Intel Macs on an EDR-capable panel have shown the
+    /// Direct-to-Display brightness lift; Apple Silicon and SDR panels keep
+    /// the direct path.
+    private var shouldCompositeFullScreen: Bool {
+#if arch(x86_64)
+        guard let screen = window?.screen ?? NSScreen.main else { return true }
+        return screen.maximumPotentialExtendedDynamicRangeColorComponentValue > 1.0
+#else
+        return false
+#endif
+    }
+
+    /// Switch the Metal layer between direct scanout (opaque) and WindowServer
+    /// compositing (non-opaque). The picture is unchanged; the layer already
+    /// presents opaque pixels.
+    private func updateFullScreenCompositing(fullScreen: Bool? = nil) {
+        let inFullScreen = fullScreen ?? (window?.styleMask.contains(.fullScreen) ?? false)
+        let composite = inFullScreen && shouldCompositeFullScreen
+        let opaque = !composite
+        guard let metalLayer,
+              metalLayer.isOpaque != opaque || fullScreenCompositing != composite else { return }
+        fullScreenCompositing = composite
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        metalLayer.isOpaque = opaque
+        CATransaction.commit()
+        CATransaction.flush()
     }
 
     /// A display-mode or screen-parameters change can alter EDR headroom on

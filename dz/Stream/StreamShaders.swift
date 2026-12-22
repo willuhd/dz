@@ -36,7 +36,7 @@ enum StreamShaders {
     fragment float4 fragment_main(VertexOut in [[stage_in]],
                                   texture2d<float> tex [[texture(0)]]) {
         constexpr sampler s(coord::normalized, filter::linear, address::clamp_to_edge);
-        return tex.sample(s, in.uv);
+        return float4(tex.sample(s, in.uv).rgb, 1.0);
     }
     """
 }
