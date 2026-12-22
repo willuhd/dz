@@ -91,7 +91,6 @@ final class StreamView: NSView {
     /// shape's drawable. The gate itself is updated synchronously under
     /// `stateLock`, so a main-thread hand-off cannot race a deferred update.
     private var expectedFrameSize: (width: Int, height: Int)?
-    private var geometrySwitchPending = false
     /// Show the status line even though frames have been drawn.
     private var statusForced = false
     /// Set by teardown. Any frame still in flight is dropped rather than
@@ -150,24 +149,82 @@ final class StreamView: NSView {
     /// State the SDR contract on every layer that presents this stream.
     ///
     /// The stream is 8-bit SDR. Standard dynamic range keeps Core Animation
-    /// from expanding the drawable to display headroom; "never" keeps its
-    /// automatic tone mapper out of an SDR signal altogether. Headroom is a
+    /// from expanding the drawable to display headroom; automatic tone mapping
+    /// lets the compositor map SDR white down to the display's SDR white when
+    /// the system engages EDR for a fullscreen presentation. Headroom is a
     /// multiple of SDR white, so 1.0 is SDR-only and 0 means "untagged" (not
     /// zero headroom). Metal reads colourspace/EDR metadata when a drawable is
     /// requested, so renderNow calls this before every nextDrawable().
-    static func pinToSDR(_ layer: CALayer) {
-        layer.wantsExtendedDynamicRangeContent = false
+    ///
+    /// The private Core Animation EDR controls are the final clamp: public
+    /// preferredDynamicRange/contentsHeadroom describe the content as SDR, but
+    /// WindowServer can still treat a fullscreen CAMetalLayer as EDR-capable.
+    /// Setting contentsEDRStrength to 0 and toneMapToStandardDynamicRange to
+    /// true keeps the layer out of EDR even when the display has headroom.
+    /// They are SPI, so each setter is guarded by responds(to:).
+    @discardableResult
+    static func pinToSDR(_ layer: CALayer) -> Bool {
+        var changed = false
+        if layer.wantsExtendedDynamicRangeContent {
+            layer.wantsExtendedDynamicRangeContent = false
+            changed = true
+        }
         if #available(macOS 15.0, *) {
-            layer.toneMapMode = .never
+            if layer.toneMapMode != .automatic {
+                layer.toneMapMode = .automatic
+                changed = true
+            }
         }
         if #available(macOS 26.0, *) {
-            layer.preferredDynamicRange = .standard
-            layer.contentsHeadroom = 1
+            if layer.preferredDynamicRange != .standard {
+                layer.preferredDynamicRange = .standard
+                changed = true
+            }
+            if layer.contentsHeadroom != 1 {
+                layer.contentsHeadroom = 1
+                changed = true
+            }
         }
         if let metal = layer as? CAMetalLayer {
-            metal.colorspace = Self.sdrColorSpace
-            metal.edrMetadata = nil
+            let current = metal.colorspace?.name as String?
+            let wanted = Self.sdrColorSpace?.name as String?
+            if current != wanted {
+                metal.colorspace = Self.sdrColorSpace
+                changed = true
+            }
+            if metal.edrMetadata != nil {
+                metal.edrMetadata = nil
+                changed = true
+            }
         }
+        if clampEDR(layer) { changed = true }
+        return changed
+    }
+
+    /// Private Core Animation EDR controls. Each selector is checked before
+    /// use so an OS that lacks one is left alone.
+    private static func clampEDR(_ layer: CALayer) -> Bool {
+        var changed = false
+        func set(_ key: String, _ value: Any, current: Any?) {
+            let setter = "set" + key.prefix(1).uppercased() + String(key.dropFirst()) + ":"
+            guard layer.responds(to: NSSelectorFromString(setter)) else { return }
+            if let current = current as? NSNumber, let value = value as? NSNumber, current.isEqual(value) { return }
+            layer.setValue(value, forKey: key)
+            changed = true
+        }
+        let strength = layer.responds(to: NSSelectorFromString("contentsEDRStrength"))
+            ? layer.value(forKey: "contentsEDRStrength") : nil
+        set("contentsEDRStrength", 0.0, current: strength)
+        let tone = layer.responds(to: NSSelectorFromString("toneMapToStandardDynamicRange"))
+            ? layer.value(forKey: "toneMapToStandardDynamicRange") : nil
+        set("toneMapToStandardDynamicRange", true, current: tone)
+        let contentsMax = layer.responds(to: NSSelectorFromString("contentsMaximumDesiredEDR"))
+            ? layer.value(forKey: "contentsMaximumDesiredEDR") : nil
+        set("contentsMaximumDesiredEDR", 1.0, current: contentsMax)
+        let displayMax = layer.responds(to: NSSelectorFromString("displayMaximumDesiredEDR"))
+            ? layer.value(forKey: "displayMaximumDesiredEDR") : nil
+        set("displayMaximumDesiredEDR", 1.0, current: displayMax)
+        return changed
     }
 
     override func makeBackingLayer() -> CALayer {
@@ -179,6 +236,9 @@ final class StreamView: NSView {
 
     private func setupIfNeeded() {
         guard pipeline == nil, let device, let metalLayer = layer as? CAMetalLayer else { return }
+        if responds(to: NSSelectorFromString("setWantsExtendedDynamicRange:")) {
+            setValue(false, forKey: "wantsExtendedDynamicRange")
+        }
         self.metalLayer = metalLayer
         metalLayer.device = device
         metalLayer.pixelFormat = .bgra8Unorm
@@ -214,13 +274,22 @@ final class StreamView: NSView {
     /// changes can all revisit the compositor's presentation choices. The
     /// stream has no extended-range picture to restore, so enforcement is
     /// always SDR, including when macOS says suppression has ended.
+    ///
+    /// The changes are committed in a disabled-actions transaction and flushed
+    /// before the next drawable is requested: CALayer changes otherwise commit
+    /// at the end of the run loop, after the drawable has already been made.
     private func applySDRPolicy() {
-        if let metalLayer { Self.pinToSDR(metalLayer) }
-        if let statusLayer { Self.pinToSDR(statusLayer) }
-        guard let window else { return }
-        if window.colorSpace?.localizedName != NSColorSpace.sRGB.localizedName {
+        var changed = false
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        if let metalLayer { changed = Self.pinToSDR(metalLayer) || changed }
+        if let statusLayer { changed = Self.pinToSDR(statusLayer) || changed }
+        if let window, window.colorSpace?.localizedName != NSColorSpace.sRGB.localizedName {
             window.colorSpace = .sRGB
+            changed = true
         }
+        CATransaction.commit()
+        if changed { CATransaction.flush() }
     }
 
     /// Apply the policy immediately and submit a fresh drawable so the
@@ -236,6 +305,39 @@ final class StreamView: NSView {
         guard !tornDown else { return }
         applySDRPolicy()
         renderNow()
+    }
+
+    /// Optional diagnostic for the Intel client: `DZ_EDR_LOG=1` prints the
+    /// display headroom and the presentation layer's EDR state on transitions.
+    private func logEDRState(_ tag: String) {
+        guard ProcessInfo.processInfo.environment["DZ_EDR_LOG"] == "1" else { return }
+        let screen = window?.screen ?? NSScreen.main
+        let potential = screen?.maximumPotentialExtendedDynamicRangeColorComponentValue ?? 0
+        let current = screen?.maximumExtendedDynamicRangeColorComponentValue ?? 0
+        var suppress = -1
+        if #available(macOS 26.0, *) {
+            suppress = NSApp.applicationShouldSuppressHighDynamicRangeContent ? 1 : 0
+        }
+        let strength = metalLayer?.responds(to: NSSelectorFromString("contentsEDRStrength")) == true
+            ? metalLayer?.value(forKey: "contentsEDRStrength") : nil
+        let toneSDR = metalLayer?.responds(to: NSSelectorFromString("toneMapToStandardDynamicRange")) == true
+            ? metalLayer?.value(forKey: "toneMapToStandardDynamicRange") : nil
+        var pref = "?"
+        var headroom: CGFloat = -1
+        var toneMode = "?"
+        if #available(macOS 26.0, *) {
+            pref = metalLayer?.preferredDynamicRange.rawValue ?? "?"
+            headroom = metalLayer?.contentsHeadroom ?? -1
+        }
+        if #available(macOS 15.0, *) {
+            toneMode = metalLayer?.toneMapMode.rawValue ?? "?"
+        }
+        let policy = NSApp.activationPolicy() == .regular ? "regular" : "accessory"
+        let full = window?.styleMask.contains(.fullScreen) == true ? 1 : 0
+        NSLog("dz: EDR[%@] potential=%.3f current=%.3f suppress=%d strength=%@ toneSDR=%@ pref=%@ headroom=%.2f toneMode=%@ policy=%@ full=%d",
+              tag, potential, current, suppress,
+              String(describing: strength ?? "nil"), String(describing: toneSDR ?? "nil"),
+              pref, headroom, toneMode, policy, full)
     }
 
     /// Releases the Metal objects while the layer they belong to is still
@@ -263,7 +365,6 @@ final class StreamView: NSView {
         currentTrace = nil
         pendingTrace = nil
         expectedFrameSize = nil
-        geometrySwitchPending = false
         lastFrameWidth = 0
         lastFrameHeight = 0
         frameAspect = 16.0 / 9.0
@@ -360,7 +461,19 @@ final class StreamView: NSView {
     /// have their own view callback below.
     @objc private func windowPresentationChanged(_ notification: Notification) {
         guard let window = notification.object as? NSWindow, window == self.window else { return }
+        logEDRState("transition/\(notification.name.rawValue)")
         enforceSDRPresentation()
+        // AppKit can revisit the window/layer state after the transition
+        // notification. Re-assert once the run loop settles and again after
+        // the fullscreen animation.
+        DispatchQueue.main.async { [weak self] in
+            self?.logEDRState("settled")
+            self?.enforceSDRPresentation()
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+            self?.logEDRState("after")
+            self?.enforceSDRPresentation()
+        }
     }
 
     /// A display-mode or screen-parameters change can alter EDR headroom on
@@ -368,6 +481,7 @@ final class StreamView: NSView {
     @objc private func screenParametersChanged(_ notification: Notification) {
         guard window != nil else { return }
         enforceSDRPresentation()
+        DispatchQueue.main.async { [weak self] in self?.enforceSDRPresentation() }
     }
 
 
@@ -394,8 +508,7 @@ final class StreamView: NSView {
             expectedFrameSize = (width, height)
             let pictureMatchesTarget = currentFrame != nil
                 && lastFrameWidth == width && lastFrameHeight == height
-            geometrySwitchPending = !pictureMatchesTarget
-            waitingForReplacement = geometrySwitchPending
+            waitingForReplacement = !pictureMatchesTarget
         }
         stateLock.unlock()
         guard changed else { return }
@@ -420,7 +533,6 @@ final class StreamView: NSView {
             stateLock.unlock()
             return
         }
-        if geometrySwitchPending { geometrySwitchPending = false }
         // A frame still waiting to be drawn is about to be replaced: it was
         // decoded, converted and will never be shown. Counting it here is what
         // separates presented frames from decoded ones.
@@ -627,6 +739,9 @@ final class StreamView: NSView {
     }
 
     override var acceptsFirstResponder: Bool { true }
+
+    /// A click that activates the window is still a click on the remote Mac.
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()

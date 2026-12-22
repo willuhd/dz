@@ -193,6 +193,10 @@ final class ScreenSource: NSObject, SCStreamOutput, SCStreamDelegate {
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer,
                 of type: SCStreamOutputType) {
         guard type == .screen, sampleBuffer.isValid else { return }
+        streamLock.lock()
+        let current = self.stream
+        streamLock.unlock()
+        guard current === stream else { return }
         // .idle means the screen did not change; sending it again would spend
         // bits on a picture the client already has.
         if let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false)

@@ -29,6 +29,11 @@ final class SessionController: NSObject {
     /// Held separately so closing never has to message a window that AppKit
     /// has already taken apart.
     private(set) var streamView: StreamView?
+    /// The last shape the stream reported, so leaving fullscreen can refit the
+    /// restored window to the picture that is actually arriving.
+    private var currentStreamSize = NSSize(width: 16, height: 16)
+    /// Invalidates an in-flight connect or host start when the session stops.
+    private var sessionGeneration: UInt64 = 0
     private var statsTimer: DispatchSourceTimer?
     private(set) var activeHostID: String?
     private(set) var activeProfileName: String?
@@ -60,36 +65,38 @@ final class SessionController: NSObject {
         }
         switch role {
         case .host:
-            out["frames"] = host?.framesSent ?? 0
-            out["packets"] = host?.packetsSent ?? 0
-            out["bytes"] = host?.bytesSent ?? 0
-            out["fps"] = host?.measuredFps ?? 0
-            out["skipped"] = host?.framesSkipped ?? 0
-            out["mbps"] = host?.measuredMbps ?? 0
+            let c = host?.counters ?? HostCounters()
+            out["frames"] = c.frames
+            out["packets"] = c.packets
+            out["bytes"] = c.bytes
+            out["fps"] = c.fps
+            out["skipped"] = c.skipped
+            out["mbps"] = c.mbps
             out["skippedIdentical"] = host?.skippedIdenticalCount ?? 0
             out["skippedBusy"] = host?.skippedBusyCount ?? 0
             out["effectiveFec"] = host?.currentFEC ?? 0
-            out["received"] = host?.packetsSent ?? 0
+            out["received"] = c.packets
             out["skippedCadence"] = host?.skippedCadenceCount ?? 0
         case .client:
             // What was decoded, and what the display actually showed. The panel
             // paints "Received" from receivedFps, so the presented pair travels
             // beside it rather than replacing it: the two are different numbers
             // and the page owns its own labels.
-            out["frames"] = client?.framesDecoded ?? 0
-            out["decoded"] = client?.framesDecoded ?? 0
-            out["presented"] = client?.framesPresented ?? 0
-            out["coalesced"] = client?.framesCoalesced ?? 0
-            out["presentedFps"] = client?.presentedFps ?? 0
-            out["coalescedFps"] = client?.coalescedFps ?? 0
-            out["received"] = client?.packetsReceived ?? 0
+            let c = client?.liveCounters ?? ClientCounters()
+            out["frames"] = c.decoded
+            out["decoded"] = c.decoded
+            out["presented"] = c.presented
+            out["coalesced"] = c.coalesced
+            out["presentedFps"] = c.presentedFps
+            out["coalescedFps"] = c.coalescedFps
+            out["received"] = c.packets
             // The measured round trip, not a one-way latency: the panel used to
             // be handed the difference between two machines' clocks here.
             out["rttMs"] = client?.rttMs ?? 0
             out["rttPeakMs"] = client?.rttPeakMs ?? 0
             out["rttSamples"] = client?.rttSamples ?? 0
-            out["videoResets"] = client?.videoResets ?? 0
-            out["receivedFps"] = client?.receivedFps ?? 0
+            out["videoResets"] = c.videoResets
+            out["receivedFps"] = c.receivedFps
             if let counters = client?.linkCounters {
                 out["dropped"] = counters.dropped
                 out["repaired"] = counters.recovered
@@ -101,7 +108,7 @@ final class SessionController: NSObject {
             // given-up frame or a late one is visible. Same shape as the video
             // numbers above, and here rather than in the page because the page
             // is a generated document: this is the data the panel is handed.
-            out["audioUDP"] = client?.hostState?.audioUDP == true
+            out["audioUDP"] = c.hostState?.audioUDP == true
             if let audio = client?.audioPath {
                 out["audioReceived"] = audio.received
                 out["audioDelivered"] = audio.delivered
@@ -111,14 +118,14 @@ final class SessionController: NSObject {
                 out["audioBuffered"] = audio.buffered
                 out["audioBlocks"] = audio.blocks
             }
-            if let stats = client?.hostStats {
+            if let stats = c.hostStats {
                 out["sent"] = stats.packetsSent
                 out["mbps"] = stats.mbps
                 out["fps"] = stats.fps
                 out["skipped"] = stats.framesSkipped
                 out["targetFps"] = stats.targetFps
                 out["effectiveFec"] = stats.fecOverhead ?? 0
-                out["received"] = client?.packetsReceived ?? 0
+                out["received"] = c.packets
             }
         case .none:
             break
@@ -130,16 +137,13 @@ final class SessionController: NSObject {
         guard let role else { return "Idle" }
         switch role {
         case .host:
-            let f = host?.framesSent ?? 0
-            let p = host?.packetsSent ?? 0
-            return "Hosting: \(f) frames, \(p) packets"
+            let c = host?.counters ?? HostCounters()
+            return "Hosting: \(c.frames) frames, \(c.packets) packets"
         case .client:
             // Named as what they are: frames that reached the display, frames a
             // newer one replaced before they did, and frames the decoder refused.
-            let p = client?.framesPresented ?? 0
-            let c = client?.framesCoalesced ?? 0
-            let d = client?.framesDropped ?? 0
-            return "Connected: \(p) presented, \(c) coalesced, \(d) dropped"
+            let c = client?.liveCounters ?? ClientCounters()
+            return "Connected: \(c.presented) presented, \(c.coalesced) coalesced, \(c.dropped) dropped"
         }
     }
 
@@ -149,6 +153,8 @@ final class SessionController: NSObject {
         guard role == nil else { return }
         lastError = nil
         hostState = nil
+        sessionGeneration &+= 1
+        let generation = sessionGeneration
         do {
             let session = try HostSession(settings: settings, displayID: displayID)
             // The session owns this closure, so capturing it strongly made a
@@ -168,8 +174,9 @@ final class SessionController: NSObject {
                     try await session.start()
                 } catch {
                     await MainActor.run {
-                        self?.present(error, title: "Could not start sharing")
-                        self?.stop()
+                        guard let self, self.sessionGeneration == generation else { return }
+                        self.present(error, title: "Could not start sharing")
+                        self.stop()
                     }
                 }
             }
@@ -194,6 +201,8 @@ final class SessionController: NSObject {
             return
         }
         let clean = (try? settings.validated()) ?? settings
+        sessionGeneration &+= 1
+        let generation = sessionGeneration
         // The connect goes off the main thread: a name that resolves but never
         // answers would otherwise hold the menubar and the panel until the
         // kernel gave up. The session itself is built on main, because its view
@@ -203,11 +212,17 @@ final class SessionController: NSObject {
                 let channel = try ControlChannel(host: address, port: 47901)
                 DispatchQueue.main.async {
                     guard let self else { channel.close(); return }
-                    guard self.role == nil else { channel.close(); return }
+                    guard self.sessionGeneration == generation, self.role == nil else {
+                        channel.close()
+                        return
+                    }
                     self.finishConnect(channel: channel, settings: clean)
                 }
             } catch {
-                DispatchQueue.main.async { self?.present(error, title: "Could not connect") }
+                DispatchQueue.main.async {
+                    guard let self, self.sessionGeneration == generation else { return }
+                    self.present(error, title: "Could not connect")
+                }
             }
         }
     }
@@ -337,7 +352,8 @@ final class SessionController: NSObject {
     /// kept and the height is derived from the new shape; only a shape that
     /// does not fit the screen is scaled down, and the window stays where it
     /// was centred. In fullscreen the window is the screen's shape already: the
-    /// view letterboxes inside it and the aspect below is the whole job.
+    /// view letterboxes inside it, so the window is left alone and the size is
+    /// remembered for the exit.
     ///
     /// Returns whether the window was resized, because a resize draws the
     /// current frame itself. The view's frame-size callback uses that to avoid
@@ -346,9 +362,10 @@ final class SessionController: NSObject {
     @discardableResult
     func applyStreamSize(_ size: NSSize) -> Bool {
         guard size.width > 1, size.height > 1 else { return false }
+        currentStreamSize = size
         guard let window else { return false }
-        window.contentAspectRatio = size
         guard !isFullScreen else { return false }
+        window.contentAspectRatio = size
 
         let content = window.contentLayoutRect.size
         guard content.width > 1, content.height > 1 else { return false }
@@ -388,6 +405,7 @@ final class SessionController: NSObject {
     /// activating dz, so running the gate never flashes a client window over
     /// the user's desktop.
     func showWindow(for view: StreamView, size streamSize: NSSize, show: Bool = true) {
+        currentStreamSize = streamSize
         let size = fitted(streamSize)
         // A regular app while the client window is open: it owns a menu bar and
         // a Dock tile, so a native fullscreen Space reveals the user's menu bar
@@ -481,6 +499,7 @@ final class SessionController: NSObject {
     }
 
     func stop() {
+        sessionGeneration &+= 1
         statsTimer?.cancel()
         statsTimer = nil
         host?.stop()
@@ -491,6 +510,7 @@ final class SessionController: NSObject {
         activeHostID = nil
         activeProfileName = nil
         hostState = nil
+        currentStreamSize = NSSize(width: 16, height: 16)
         if !windowIsClosing { window?.orderOut(nil) }
         windowIsClosing = false
         streamView?.prepareForTeardown()
@@ -529,6 +549,18 @@ extension SessionController: NSWindowDelegate {
             view?.prepareForTeardown()
             if self.role == .client { self.stop() }
             self.window = nil
+        }
+    }
+
+    func windowDidExitFullScreen(_ notification: Notification) {
+        // AppKit restores the pre-fullscreen frame. If the stream changed shape
+        // while fullscreen, that frame still has the old aspect; refit it to
+        // the picture that is actually arriving now.
+        DispatchQueue.main.async { [weak self] in
+            guard let self, let window = self.window else { return }
+            _ = self.applyStreamSize(self.currentStreamSize)
+            self.streamView?.enforceSDRPresentation()
+            if let view = self.streamView { window.makeFirstResponder(view) }
         }
     }
 }

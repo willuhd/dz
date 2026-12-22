@@ -20,6 +20,31 @@ import AppKit
 
 // MARK: - Host
 
+/// A consistent read of the host's counters for the panel.
+struct HostCounters {
+    var frames = 0
+    var packets = 0
+    var bytes = 0
+    var skipped = 0
+    var fps: Double = 0
+    var mbps: Double = 0
+}
+
+/// A consistent read of the client's counters for the panel.
+struct ClientCounters {
+    var decoded = 0
+    var presented = 0
+    var coalesced = 0
+    var dropped = 0
+    var packets = 0
+    var receivedFps: Double = 0
+    var presentedFps: Double = 0
+    var coalescedFps: Double = 0
+    var videoResets = 0
+    var hostStats: SessionStats? = nil
+    var hostState: HostSessionState? = nil
+}
+
 final class HostSession {
     private let videoPort: UInt16
     private let controlPort: UInt16
@@ -48,6 +73,13 @@ final class HostSession {
     /// waiting to run, so a display switch or a disconnect can cancel it.
     private var captureFailures = 0
     private var captureRetry: DispatchWorkItem?
+    /// Host display reconfiguration: the shared display can change resolution
+    /// or aspect while a session is running, and ScreenCaptureKit keeps the
+    /// old output size unless the pipeline is rebuilt.
+    private var displayObserver: NSObjectProtocol?
+    private var displayChangeWork: DispatchWorkItem?
+    private static let displayNameLock = NSLock()
+    private static var displayNameCache: [CGDirectDisplayID: String] = [:]
 
     private let converter: I420Converter
     private let injector: InputInjector
@@ -184,16 +216,44 @@ final class HostSession {
     private var lastEncodeAt = Date.distantPast
     private var statsTimer: DispatchSourceTimer?
 
+    /// Display geometry from CoreGraphics, which is safe off the main thread.
+    /// AppKit's NSScreen is main-thread-only and can be stale while a display
+    /// is being reconfigured; names are cached from the main thread when
+    /// available and fall back to the display id elsewhere.
     static func availableDisplays() -> [HostDisplay] {
-        NSScreen.screens.map { screen in
-            let id = (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value ?? 0
-            let scale = screen.backingScaleFactor
-            let width = max(1, Int((screen.frame.width * scale).rounded()))
-            let height = max(1, Int((screen.frame.height * scale).rounded()))
-            let name = screen.localizedName.isEmpty ? "Display \(id)" : screen.localizedName
+        var count: UInt32 = 0
+        guard CGGetActiveDisplayList(0, nil, &count) == .success, count > 0 else { return [] }
+        var ids = [CGDirectDisplayID](repeating: 0, count: Int(count))
+        guard CGGetActiveDisplayList(count, &ids, &count) == .success else { return [] }
+        let names = displayNames()
+        return ids.prefix(Int(count)).map { id in
+            let mode = CGDisplayCopyDisplayMode(id)
+            let pixelWidth = mode?.pixelWidth ?? 0
+            let pixelHeight = mode?.pixelHeight ?? 0
+            let bounds = CGDisplayBounds(id)
+            let width = pixelWidth > 0 ? pixelWidth : max(1, Int(bounds.width.rounded()))
+            let height = pixelHeight > 0 ? pixelHeight : max(1, Int(bounds.height.rounded()))
+            let scale = bounds.width > 0 ? Double(width) / Double(bounds.width) : 1
+            let name = names[id] ?? "Display \(id)"
             return HostDisplay(id: id, name: name, width: width, height: height,
-                               scale: scale, main: screen == NSScreen.main)
+                               scale: scale, main: CGDisplayIsMain(id) != 0)
         }
+    }
+
+    private static func displayNames() -> [CGDirectDisplayID: String] {
+        if Thread.isMainThread {
+            var names: [CGDirectDisplayID: String] = [:]
+            for screen in NSScreen.screens {
+                let id = (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value ?? 0
+                if id != 0, !screen.localizedName.isEmpty { names[id] = screen.localizedName }
+            }
+            displayNameLock.lock()
+            displayNameCache = names
+            displayNameLock.unlock()
+            return names
+        }
+        displayNameLock.lock(); defer { displayNameLock.unlock() }
+        return displayNameCache
     }
 
     /// The ports are defaults, overridable so an instrument can run a session
@@ -258,10 +318,17 @@ final class HostSession {
         return congestion.overhead(keyframe: false)
     }
 
+    var counters: HostCounters {
+        stateLock.lock(); defer { stateLock.unlock() }
+        return HostCounters(frames: framesSent, packets: packetsSent, bytes: bytesSent,
+                            skipped: framesSkipped, fps: measuredFps, mbps: measuredMbps)
+    }
+
     var state: HostSessionState {
+        let displayList = displays
         stateLock.lock(); defer { stateLock.unlock() }
         var state = HostSessionState(hostName: HostName.current(),
-                                     displays: displays,
+                                     displays: displayList,
                                      displayID: displayID,
                                      settings: settings,
                                      configured: configured,
@@ -294,6 +361,12 @@ final class HostSession {
 
     func start() async throws {
         stateLock.lock(); running = true; stateLock.unlock()
+        if displayObserver == nil {
+            displayObserver = NotificationCenter.default.addObserver(
+                forName: NSApplication.didChangeScreenParametersNotification,
+                object: nil, queue: .main
+            ) { [weak self] _ in self?.scheduleDisplayReconfigure() }
+        }
         let channel = try ControlChannel.listen(port: controlPort)
         control = channel
         channel.onMessage = { [weak self] message in
@@ -455,6 +528,30 @@ final class HostSession {
         onStateChange?()
     }
 
+    private func scheduleDisplayReconfigure() {
+        displayChangeWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in self?.reconfigureForDisplayChange() }
+        displayChangeWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: work)
+    }
+
+    /// The shared display changed mode, resolution, or arrangement. Rebuild
+    /// capture and encoder at the new pixel size; if only another display came
+    /// or went, just publish the refreshed list.
+    private func reconfigureForDisplayChange() {
+        stateLock.lock()
+        let current = settings
+        let id = displayID
+        stateLock.unlock()
+        let expected = try? settingsForDisplay(current, display: id)
+        if let expected, expected.width == current.width, expected.height == current.height {
+            _ = control?.send(hostState: state)
+            onStateChange?()
+            return
+        }
+        acceptConfiguration(current, on: id)
+    }
+
     /// Stops capture and audio because there is no one to send to.
     ///
     /// The session stays alive and keeps listening, so the next client simply
@@ -487,6 +584,9 @@ final class HostSession {
         }
         stateLock.lock()
         configured = false
+        // Retire any capture start that is still in flight, so its completion
+        // cannot mark the suspended pipeline configured again.
+        captureGeneration &+= 1
         // Nothing to capture for, so nothing to retry: a stream that was being
         // restarted would otherwise keep trying until its attempts ran out.
         captureRetry?.cancel()
@@ -569,14 +669,28 @@ final class HostSession {
             var next = self.settings
             let ceiling = self.profileBitrate
             let current = self.appliedBitrate
+            let generation = self.captureGeneration
+            let active = self.configured && self.running
             self.stateLock.unlock()
-            guard ceiling > 0, bitrate > 0 else { return }
+            guard active, self.currentSender() != nil, ceiling > 0, bitrate > 0 else { return }
             next.bitrate = min(ceiling, max(100_000, bitrate))
             guard next.bitrate != current, let replacement = try? AV1Encoder(settings: next) else { return }
+            // A stop or rebuild may have retired this pipeline while the
+            // replacement was being built.
+            self.stateLock.lock()
+            let stillActive = self.configured && self.running && self.captureGeneration == generation
+            self.stateLock.unlock()
+            guard stillActive, self.currentSender() != nil else {
+                _ = try? replacement.finish()
+                return
+            }
             // The old encoder is told the stream has ended, so its last
             // pictures still go out and it does not deinit with one outstanding.
             _ = try? self.encoder?.finish()
             self.encoder = replacement
+            self.lastFrameSignature = 0
+            self.lastEncodeAt = .distantPast
+            self.lastEncodeMicros = 0
             self.applyPacing(next)
             // Then the parity. applyPacing has just re-seeded the pacer with the
             // PROFILE's ratio, which is not what the next frames are built with,
@@ -773,6 +887,14 @@ final class HostSession {
         stateLock.lock()
         let port = clientClipboardPort
         stateLock.unlock()
+        if port == 0 {
+            senderLock.lock()
+            clipboardSender?.close()
+            clipboardSender = nil
+            clipboardSenderPort = 0
+            senderLock.unlock()
+            return
+        }
         // Off the control thread, which carries input: a connect that has to
         // wait for its deadline is seconds of the very thread this connection
         // exists to keep free.
@@ -1056,6 +1178,8 @@ final class HostSession {
         encoder = nextEncoder
         source = nextSource
         lastEncodeMicros = 0
+        lastFrameSignature = 0
+        lastEncodeAt = .distantPast
         applyPacing(accepted)
         nextSource.onFrame = { [weak self] buffer in
             guard let self else { return }
@@ -1081,7 +1205,7 @@ final class HostSession {
             guard let self else { return }
             self.stateLock.lock()
             let current = self.captureGeneration
-            let stillCurrent = current == generation
+            let stillCurrent = current == generation && self.running && self.configured
             if stillCurrent {
                 self.captureFailures = 0
                 self.configured = true
@@ -1153,14 +1277,14 @@ final class HostSession {
             }
             guard let self else { return }
             self.stateLock.lock()
-            let still = self.captureGeneration
-            self.captureFailures = 0
-            if still == generation {
+            let still = self.captureGeneration == generation && self.running
+            if still {
+                self.captureFailures = 0
                 self.configured = true
                 self.configurationError = nil
             }
             self.stateLock.unlock()
-            guard still == generation else { source.stop(); return }
+            guard still else { source.stop(); return }
             NSLog("dz: capture restarted on display %u", target)
             _ = self.control?.send(hostState: self.state)
             self.onStateChange?()
@@ -1339,11 +1463,20 @@ final class HostSession {
     func stop() {
         stateLock.lock()
         running = false
+        // Retire any capture start still in flight so it cannot mark the
+        // stopped session configured or leave a stream running.
+        captureGeneration &+= 1
         // A retry that fired now would start capture for a session that is
         // going away.
         captureRetry?.cancel()
         captureRetry = nil
         stateLock.unlock()
+        if let displayObserver {
+            NotificationCenter.default.removeObserver(displayObserver)
+            self.displayObserver = nil
+        }
+        displayChangeWork?.cancel()
+        displayChangeWork = nil
         clipboard.stop()
         statsTimer?.cancel()
         statsTimer = nil
@@ -1367,6 +1500,10 @@ final class HostSession {
         clipboardSenderPort = 0
         senderLock.unlock()
         control?.close()
+    }
+
+    deinit {
+        if let displayObserver { NotificationCenter.default.removeObserver(displayObserver) }
     }
 }
 
@@ -1444,6 +1581,8 @@ final class ClientSession {
     private let audioQueue = DispatchQueue(label: "dz.audio.decode", qos: .userInteractive)
     private let loopFinished = DispatchSemaphore(value: 0)
     private var loopRunning = false
+    private let audioLoopFinished = DispatchSemaphore(value: 0)
+    private var audioLoopRunning = false
     private var lastKeyframeRequest = Date.distantPast
     /// When a whole frame last came out, used to notice a stall.
     private var lastFrameAt = Date()
@@ -1502,8 +1641,29 @@ final class ClientSession {
     private var awaitingSince: Date?
     private var nextKeyframeRequestAt = Date.distantPast
     /// The receive-side counters, for the panel: what the link actually did.
+    /// The assembler is owned by the receive loop, so it copies its counters
+    /// here under stateLock; readers never touch the assembler.
+    private var linkSnapshot = (received: 0, dataReceived: 0, recovered: 0, dropped: 0,
+                                malformed: 0, erased: 0, released: 0, gated: 0, gaps: 0)
     var linkCounters: (dropped: Int, recovered: Int, gated: Int, gaps: Int) {
-        (assembler.dropped, assembler.recovered, gatedFrames, assembler.gaps)
+        stateLock.lock(); defer { stateLock.unlock() }
+        return (linkSnapshot.dropped, linkSnapshot.recovered,
+                linkSnapshot.gated, linkSnapshot.gaps)
+    }
+
+    /// Called on the receive loop after it changes the assembler.
+    private func captureLinkSnapshot() {
+        stateLock.lock()
+        linkSnapshot.received = assembler.received
+        linkSnapshot.dataReceived = assembler.dataReceived
+        linkSnapshot.recovered = assembler.recovered
+        linkSnapshot.dropped = assembler.dropped
+        linkSnapshot.malformed = assembler.malformed
+        linkSnapshot.erased = assembler.erased
+        linkSnapshot.released = assembler.released
+        linkSnapshot.gated = gatedFrames
+        linkSnapshot.gaps = assembler.gaps
+        stateLock.unlock()
     }
     private var lastExpireMicros: UInt64 = 0
     /// The measured round trip. Written from the control channel's own thread
@@ -1676,79 +1836,84 @@ final class ClientSession {
     private func startLinkReport() {
         let timer = DispatchSource.makeTimerSource(queue: DispatchQueue(label: "dz.link.report"))
         timer.schedule(deadline: .now() + 1, repeating: 1)
-        timer.setEventHandler { [weak self] in
-            guard let self else { return }
-            let received = self.assembler.received
-            let dataReceived = self.assembler.dataReceived
-            let recovered = self.assembler.recovered
-            let dropped = self.assembler.dropped
-            let malformed = self.assembler.malformed
-            let resets = self.videoResets
-            // The two numbers the host's controller is built on: fragments the
-            // link lost, and frames that reached the decoder.
-            let erased = self.assembler.erased
-            let released = self.assembler.released
-            // The audio path's counters, taken on the same tick. The host has
-            // no other way to learn that a datagram reached this end, and the
-            // numbers themselves are what a person needs to see when the path
-            // is bad: how many frames were rebuilt, given up on, and arrived too
-            // late to use.
-            let audio = self.audioPlayout.stats
-            // Both sets of counters start at zero when the session does, so the
-            // first window's delta is the totals themselves and the first report
-            // is a measurement like every other one. Swallowing it left the host
-            // with no audio number at all for the second after it opened the
-            // socket, and its liveness window - which is one second long - read
-            // that second as a stall and closed a socket that had dropped
-            // nothing.
-            let last = self.reportedCounters ?? (received: 0, dataReceived: 0, recovered: 0, dropped: 0,
-                                                 malformed: 0, resets: 0, erased: 0, released: 0)
-            let lastAudio = self.reportedAudio ?? (received: 0, recovered: 0, underruns: 0, late: 0)
-            self.reportedAudio = (audio.received, audio.recovered, audio.underruns, audio.late)
-            self.reportedCounters = (received, dataReceived, recovered, dropped, malformed, resets, erased, released)
-            // A rebuild replaces the assembler, so its counters restart at
-            // zero. Subtracting across that turns into four billion frames
-            // dropped and slams parity to the ceiling.
-            func delta(_ now: Int, _ before: Int) -> UInt32 {
-                now >= before ? UInt32(truncatingIfNeeded: now - before) : 0
-            }
-            var report = LinkReport(received: delta(received, last.received),
-                                    recovered: delta(recovered, last.recovered),
-                                    dropped: delta(dropped, last.dropped),
-                                    malformed: delta(malformed, last.malformed),
-                                    resets: delta(resets, last.resets))
-            report.erased = delta(erased, last.erased)
-            report.dataReceived = delta(dataReceived, last.dataReceived)
-            report.released = delta(released, last.released)
-            report.audio = delta(audio.received, lastAudio.received)
-            report.audioRecovered = delta(audio.recovered, lastAudio.recovered)
-            report.audioUnderruns = delta(audio.underruns, lastAudio.underruns)
-            report.audioLate = delta(audio.late, lastAudio.late)
-            self.stateLock.lock()
-            let hostStats = self.hostStats
-            self.stateLock.unlock()
-            // A report is only meaningful once the host has told us what it is
-            // sending; before that there is nothing to compare it against.
-            if hostStats != nil { _ = self.control.send(link: report) }
-            // The audio path's own report to this side: nothing else on this end
-            // reads the playout's counters, and a silent session used to leave
-            // no trace of why. One line every five seconds, and only while the
-            // path is doing something worth reporting.
-            if audio.received > 0, audio.underruns + audio.recovered + audio.late > 0 {
-                let second = Int(Date().timeIntervalSince1970)
-                if second % 5 == 0, second != self.lastAudioLog {
-                    self.lastAudioLog = second
-                    NSLog("dz: audio received=%d delivered=%d repaired=%d underruns=%d late=%d",
-                          Int32(truncatingIfNeeded: audio.received),
-                          Int32(truncatingIfNeeded: audio.delivered),
-                          Int32(truncatingIfNeeded: audio.recovered),
-                          Int32(truncatingIfNeeded: audio.underruns),
-                          Int32(truncatingIfNeeded: audio.late))
-                }
-            }
-        }
+        timer.setEventHandler { [weak self] in self?.sendLinkReport() }
         timer.resume()
         linkReportTimer = timer
+    }
+
+    /// Runs on the report timer. The receive loop copies the assembler's
+    /// counters into linkSnapshot under stateLock, so this never touches the
+    /// assembler while the receive loop is mutating it.
+    private func sendLinkReport() {
+        stateLock.lock()
+        let alive = running
+        let snapshot = linkSnapshot
+        let resets = videoResets
+        let hostStats = hostStats
+        stateLock.unlock()
+        guard alive else { return }
+        let received = snapshot.received
+        let dataReceived = snapshot.dataReceived
+        let recovered = snapshot.recovered
+        let dropped = snapshot.dropped
+        let malformed = snapshot.malformed
+        let erased = snapshot.erased
+        let released = snapshot.released
+        // The audio path's counters, taken on the same tick. The host has
+        // no other way to learn that a datagram reached this end, and the
+        // numbers themselves are what a person needs to see when the path
+        // is bad: how many frames were rebuilt, given up on, and arrived too
+        // late to use.
+        let audio = audioPlayout.stats
+        // Both sets of counters start at zero when the session does, so the
+        // first window's delta is the totals themselves and the first report
+        // is a measurement like every other one. Swallowing it left the host
+        // with no audio number at all for the second after it opened the
+        // socket, and its liveness window - which is one second long - read
+        // that second as a stall and closed a socket that had dropped
+        // nothing.
+        let last = reportedCounters ?? (received: 0, dataReceived: 0, recovered: 0, dropped: 0,
+                                        malformed: 0, resets: 0, erased: 0, released: 0)
+        let lastAudio = reportedAudio ?? (received: 0, recovered: 0, underruns: 0, late: 0)
+        reportedAudio = (audio.received, audio.recovered, audio.underruns, audio.late)
+        reportedCounters = (received, dataReceived, recovered, dropped, malformed, resets, erased, released)
+        // A rebuild replaces the assembler, so its counters restart at
+        // zero. Subtracting across that turns into four billion frames
+        // dropped and slams parity to the ceiling.
+        func delta(_ now: Int, _ before: Int) -> UInt32 {
+            now >= before ? UInt32(truncatingIfNeeded: now - before) : 0
+        }
+        var report = LinkReport(received: delta(received, last.received),
+                                recovered: delta(recovered, last.recovered),
+                                dropped: delta(dropped, last.dropped),
+                                malformed: delta(malformed, last.malformed),
+                                resets: delta(resets, last.resets))
+        report.erased = delta(erased, last.erased)
+        report.dataReceived = delta(dataReceived, last.dataReceived)
+        report.released = delta(released, last.released)
+        report.audio = delta(audio.received, lastAudio.received)
+        report.audioRecovered = delta(audio.recovered, lastAudio.recovered)
+        report.audioUnderruns = delta(audio.underruns, lastAudio.underruns)
+        report.audioLate = delta(audio.late, lastAudio.late)
+        // A report is only meaningful once the host has told us what it is
+        // sending; before that there is nothing to compare it against.
+        if hostStats != nil { _ = control.send(link: report) }
+        // The audio path's own report to this side: nothing else on this end
+        // reads the playout's counters, and a silent session used to leave
+        // no trace of why. One line every five seconds, and only while the
+        // path is doing something worth reporting.
+        if audio.received > 0, audio.underruns + audio.recovered + audio.late > 0 {
+            let second = Int(Date().timeIntervalSince1970)
+            if second % 5 == 0, second != lastAudioLog {
+                lastAudioLog = second
+                NSLog("dz: audio received=%d delivered=%d repaired=%d underruns=%d late=%d",
+                      Int32(truncatingIfNeeded: audio.received),
+                      Int32(truncatingIfNeeded: audio.delivered),
+                      Int32(truncatingIfNeeded: audio.recovered),
+                      Int32(truncatingIfNeeded: audio.underruns),
+                      Int32(truncatingIfNeeded: audio.late))
+            }
+        }
     }
 
     /// Decodes one Opus frame and plays it. An empty frame is the playout's
@@ -1812,16 +1977,19 @@ final class ClientSession {
         DispatchQueue.main.async { [weak self] in self?.onStateChange?() }
     }
 
-    private func acceptHostState(_ state: HostSessionState) {
+    private func acceptHostState(_ incoming: HostSessionState) {
+        var state = incoming
+        // A peer can send any numbers in hostState. Clamp them before they
+        // reach the assembler's age arithmetic or the geometry gate.
+        state.settings = (try? state.settings.validated()) ?? StreamSettings()
         stateLock.lock()
-        let changedSize = effectiveSettings?.width != state.settings.width
-            || effectiveSettings?.height != state.settings.height
+        let target = (width: state.settings.width, height: state.settings.height)
+        let changedSize = effectiveSettings?.width != target.width
+            || effectiveSettings?.height != target.height
         hostState = state
         effectiveSettings = state.settings
-        if changedSize || expectedVideoSize == nil
-            || expectedVideoSize!.width != state.settings.width
-            || expectedVideoSize!.height != state.settings.height {
-            expectedVideoSize = (state.settings.width, state.settings.height)
+        if expectedVideoSize?.width != target.width || expectedVideoSize?.height != target.height {
+            expectedVideoSize = target
             expectedSizeSetAt = Date()
             // A frame already waiting for the main thread belongs to the old
             // stream and must not paint over the switch.
@@ -1838,7 +2006,7 @@ final class ClientSession {
         // after this state must not race a still-deferred main-thread update
         // and be rejected against the shape that is being replaced. The last
         // valid picture stays on screen until that replacement is handed over.
-        view.expectGeometry(width: state.settings.width, height: state.settings.height)
+        view.expectGeometry(width: target.width, height: target.height)
         stateLock.unlock()
         if let error = state.error {
             DispatchQueue.main.async { [weak view] in view?.setStatus(error) }
@@ -1921,8 +2089,12 @@ final class ClientSession {
         _ = control.send(configure: requestedSettings)
         startRoundTripProbe()
         if audioReceiver != nil {
+            stateLock.lock(); audioLoopRunning = true; stateLock.unlock()
             DispatchQueue(label: "dz.audio.receive", qos: .userInteractive).async { [weak self] in
-                self?.audioReceiveLoop()
+                guard let self else { return }
+                self.audioReceiveLoop()
+                self.stateLock.lock(); self.audioLoopRunning = false; self.stateLock.unlock()
+                self.audioLoopFinished.signal()
             }
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 6) { [weak self] in
@@ -1952,6 +2124,7 @@ final class ClientSession {
             guard let packet = receiver.receive(timeout: 0.2) else {
                 assembler.expireStale()
                 decodeInOrder(assembler.pull())
+                captureLinkSnapshot()
                 // Nothing on the video socket at all: this is the case the
                 // heartbeat exists to make meaningful.
                 self.considerRecovery()
@@ -1972,6 +2145,7 @@ final class ClientSession {
             stateLock.unlock()
             decodeInOrder(assembler.ingest(packet))
             while let ready = assembler.pull() { decodeInOrder(ready) }
+            captureLinkSnapshot()
             // Expiry used to happen only when no packet arrived, so on a lossy
             // link with a steady flow a frame that never completed blocked
             // every frame behind it forever. That is the retry loop that never
@@ -1980,6 +2154,7 @@ final class ClientSession {
                 lastExpireMicros = nowMicros
                 assembler.expireStale()
                 while let ready = assembler.pull() { decodeInOrder(ready) }
+                captureLinkSnapshot()
                 // The stall check only needs to run on this tick: doing it per
                 // packet took a lock and read the clock a thousand times a
                 // second to reach the same answer.
@@ -2013,6 +2188,17 @@ final class ClientSession {
     var frameCounts: (decoded: Int, presented: Int, coalesced: Int, dropped: Int) {
         stateLock.lock(); defer { stateLock.unlock() }
         return (framesDecoded, framesPresented, framesCoalesced, framesDropped)
+    }
+
+    /// One locked read of everything the panel shows for a client session.
+    var liveCounters: ClientCounters {
+        stateLock.lock(); defer { stateLock.unlock() }
+        return ClientCounters(decoded: framesDecoded, presented: framesPresented,
+                              coalesced: framesCoalesced, dropped: framesDropped,
+                              packets: packetsReceived, receivedFps: receivedFps,
+                              presentedFps: presentedFps, coalescedFps: coalescedFps,
+                              videoResets: videoResets, hostStats: hostStats,
+                              hostState: hostState)
     }
 
     /// The clock for the frames still in the ring, oldest first. Read by the
@@ -2188,13 +2374,15 @@ final class ClientSession {
                 let frameWidth = CVPixelBufferGetWidth(bgra)
                 let frameHeight = CVPixelBufferGetHeight(bgra)
                 stateLock.lock()
-                if let expected = expectedVideoSize,
-                   expected.width != frameWidth || expected.height != frameHeight {
+                let matchesExpected = expectedVideoSize.map {
+                    $0.width == frameWidth && $0.height == frameHeight
+                } ?? false
+                if !matchesExpected {
                     // Frames from the stream before a switch can still be on
                     // the wire. They are dropped while the switch settles; if
                     // the host really changed shape without saying so, the
                     // frames become the new truth after the settle window.
-                    if Date().timeIntervalSince(expectedSizeSetAt) < 1.5 {
+                    if expectedVideoSize != nil, Date().timeIntervalSince(expectedSizeSetAt) < 1.5 {
                         stateLock.unlock()
                         return
                     }
@@ -2205,10 +2393,6 @@ final class ClientSession {
                     // so the adopted frame is not rejected against the old shape.
                     // expectGeometry takes its own lock and schedules only the
                     // UI status for main; it is safe while stateLock is held.
-                    view.expectGeometry(width: frameWidth, height: frameHeight)
-                } else if expectedVideoSize == nil {
-                    expectedVideoSize = (frameWidth, frameHeight)
-                    expectedSizeSetAt = Date()
                     view.expectGeometry(width: frameWidth, height: frameHeight)
                 }
                 traceSeq &+= 1
@@ -2283,10 +2467,15 @@ final class ClientSession {
         linkReportTimer = nil
         rttTimer?.cancel()
         rttTimer = nil
-        stateLock.lock(); running = false; let wasRunning = loopRunning; loopRunning = false
+        stateLock.lock()
+        running = false
+        let wasRunning = loopRunning
+        loopRunning = false
+        let wasAudio = audioLoopRunning
         stateLock.unlock()
         control.close()
         if wasRunning { _ = loopFinished.wait(timeout: .now() + 2) }
+        if wasAudio { _ = audioLoopFinished.wait(timeout: .now() + 0.5) }
         // The receive sockets hold their ports. Without this a second session in
         // the same launch cannot bind them.
         receiver.close()
