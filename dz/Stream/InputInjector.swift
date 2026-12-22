@@ -29,6 +29,12 @@ final class InputInjector {
     private var clickCount = 1
     private var lastClickTime = Date.distantPast
     private var lastClickPoint = CGPoint.zero
+    /// Buttons currently down, so a drag posts the right dragged event type.
+    private var heldButtons: Set<UInt32> = []
+    /// Fractional relative motion carried between events; macOS delta fields
+    /// are integers, so dropping the remainder loses slow movement.
+    private var fractionalDX: Double = 0
+    private var fractionalDY: Double = 0
 
     /// Coordinates arrive normalised to the session area, 0...1.
     private var screenBounds: CGRect
@@ -77,14 +83,13 @@ final class InputInjector {
         let event = Self.sanitised(event)
         InputLog.post(event)
         switch event.kind {
-        case .mouseMove:
-            post(type: .mouseMoved, at: destination(for: event), button: .left, event: event)
-        case .mouseDrag:
-            post(type: .leftMouseDragged, at: destination(for: event), button: .left, event: event)
+        case .mouseMove, .mouseDrag:
+            injectMotion(event)
         case .mouseDown, .mouseUp:
-            let button = CGMouseButton(rawValue: UInt32(event.code)) ?? .left
+            let button = button(for: event.code)
             let down = event.kind == .mouseDown
-            let location = point(event.x, event.y)
+            if down { heldButtons.insert(button.rawValue) } else { heldButtons.remove(button.rawValue) }
+            let location = event.pointerConfined ? currentCursorLocation() : point(event.x, event.y)
             if down {
                 let now = Date()
                 let close = now.timeIntervalSince(lastClickTime) < NSEvent.doubleClickInterval
@@ -111,29 +116,67 @@ final class InputInjector {
         }
     }
 
-    /// Where a motion event should land.
-    ///
-    /// In locked mode the client confines its cursor and reports deltas, so the
-    /// absolute position it sends is meaningless; the cursor has to be moved by
-    /// the delta from where it currently is. Free mode is the opposite.
-    private func destination(for event: InputEvent) -> CGPoint {
-        guard event.dx != 0 || event.dy != 0 else { return point(event.x, event.y) }
-        let current = CGEvent(source: source)?.location ?? .zero
-        var next = CGPoint(x: current.x + event.dx, y: current.y + event.dy)
-        next.x = min(max(next.x, screenBounds.minX), screenBounds.maxX - 1)
-        next.y = min(max(next.y, screenBounds.minY), screenBounds.maxY - 1)
-        return next
+    /// Relative motion: accumulate fractional deltas, move the host cursor by
+    /// the integer part unless the host app has hidden/locked it, and always
+    /// carry the integer delta on the event so GLFW/Minecraft can read it.
+    private func injectMotion(_ event: InputEvent) {
+        let relative = event.pointerConfined || event.dx != 0 || event.dy != 0
+        if !relative {
+            fractionalDX = 0
+            fractionalDY = 0
+            let type: CGEventType = event.kind == .mouseDrag ? dragType(for: event.code) : .mouseMoved
+            post(type: type, at: point(event.x, event.y), button: button(for: event.code), event: event)
+            return
+        }
+        fractionalDX += event.dx
+        fractionalDY += event.dy
+        let dx = fractionalDX.rounded(.towardZero)
+        let dy = fractionalDY.rounded(.towardZero)
+        fractionalDX -= dx
+        fractionalDY -= dy
+        if event.kind == .mouseMove, dx == 0, dy == 0 { return }
+        // Keep the host cursor where it is and carry the motion on the delta
+        // fields. A locked game reads the deltas; moving the location as well
+        // would bump the cursor against the screen edge and add warp noise.
+        let location = currentCursorLocation()
+        let type: CGEventType = event.kind == .mouseDrag ? dragType(for: event.code) : .mouseMoved
+        post(type: type, at: location, button: button(for: event.code), event: event,
+             deltaX: Int64(dx), deltaY: Int64(dy))
+    }
+
+    private func currentCursorLocation() -> CGPoint {
+        CGEvent(source: source)?.location ?? .zero
+    }
+
+    private func button(for code: UInt16) -> CGMouseButton {
+        CGMouseButton(rawValue: UInt32(code)) ?? .left
+    }
+
+    private func dragType(for code: UInt16) -> CGEventType {
+        let requested = button(for: code)
+        if heldButtons.contains(requested.rawValue) {
+            switch requested {
+            case .right: return .rightMouseDragged
+            case .center: return .otherMouseDragged
+            default: return .leftMouseDragged
+            }
+        }
+        if heldButtons.contains(CGMouseButton.left.rawValue) { return .leftMouseDragged }
+        if heldButtons.contains(CGMouseButton.right.rawValue) { return .rightMouseDragged }
+        if heldButtons.contains(CGMouseButton.center.rawValue) { return .otherMouseDragged }
+        return .leftMouseDragged
     }
 
     private func post(type: CGEventType, at location: CGPoint, button: CGMouseButton,
-                      event: InputEvent, clickState: Int = 1) {
+                      event: InputEvent, clickState: Int = 1,
+                      deltaX: Int64 = 0, deltaY: Int64 = 0) {
         guard let cg = CGEvent(mouseEventSource: source, mouseType: type,
                                mouseCursorPosition: location, mouseButton: button) else { return }
         cg.flags = CGEventFlags(rawValue: event.flags)
         if clickState > 1 { cg.setIntegerValueField(.mouseEventClickState, value: Int64(clickState)) }
-        if event.dx != 0 || event.dy != 0 {
-            cg.setIntegerValueField(.mouseEventDeltaX, value: Int64(event.dx))
-            cg.setIntegerValueField(.mouseEventDeltaY, value: Int64(event.dy))
+        if deltaX != 0 || deltaY != 0 {
+            cg.setIntegerValueField(.mouseEventDeltaX, value: deltaX)
+            cg.setIntegerValueField(.mouseEventDeltaY, value: deltaY)
         }
         tag(cg)
         cg.post(tap: .cghidEventTap)
@@ -192,7 +235,7 @@ final class InputInjector {
     private func injectScroll(_ event: InputEvent) {
         guard let cg = CGEvent(scrollWheelEvent2Source: source, units: .pixel, wheelCount: 2,
                                wheel1: Int32(event.dy), wheel2: Int32(event.dx), wheel3: 0) else { return }
-        cg.location = point(event.x, event.y)
+        cg.location = event.pointerConfined ? currentCursorLocation() : point(event.x, event.y)
         cg.flags = CGEventFlags(rawValue: event.flags)
         if event.continuous {
             cg.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1)

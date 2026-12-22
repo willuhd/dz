@@ -137,6 +137,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         full.keyEquivalentModifierMask = [.control, .command]
         full.target = self
         view.addItem(full)
+        let lock = NSMenuItem(title: "Lock Pointer", action: #selector(togglePointerLockFromMenu),
+                              keyEquivalent: "l")
+        lock.keyEquivalentModifierMask = [.control, .option]
+        lock.target = self
+        view.addItem(lock)
         let viewItem = NSMenuItem()
         viewItem.submenu = view
         main.addItem(viewItem)
@@ -148,10 +153,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         SessionController.shared.toggleFullScreen()
     }
 
+    @objc private func togglePointerLockFromMenu() {
+        SessionController.shared.togglePointerLock()
+    }
+
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
-        guard menuItem.action == #selector(toggleFullScreenFromMenu) else { return true }
-        menuItem.title = SessionController.shared.isFullScreen ? "Exit Full Screen" : "Enter Full Screen"
-        return SessionController.shared.window != nil
+        if menuItem.action == #selector(toggleFullScreenFromMenu) {
+            menuItem.title = SessionController.shared.isFullScreen ? "Exit Full Screen" : "Enter Full Screen"
+            return SessionController.shared.window != nil
+        }
+        if menuItem.action == #selector(togglePointerLockFromMenu) {
+            let locked = SessionController.shared.streamView?.pointerCapture == .locked
+            menuItem.title = locked ? "Release Pointer" : "Lock Pointer"
+            return SessionController.shared.window != nil
+        }
+        return true
     }
 
     /// Left click opens the lease popover; right click opens session control.

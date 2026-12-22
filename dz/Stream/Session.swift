@@ -1520,8 +1520,18 @@ final class InputCoalescer {
 
     func submit(_ event: InputEvent) {
         let continues = event.kind == .mouseMove || event.kind == .mouseDrag
-        if continues, let last = pending.last, last.kind == event.kind {
-            pending[pending.count - 1] = event
+        if continues, let last = pending.last, last.kind == event.kind,
+           last.code == event.code, last.pointerConfined == event.pointerConfined {
+            if event.pointerConfined {
+                // Relative motion is a sum of deltas; replacing the last event
+                // would throw away every movement before the newest one.
+                var merged = event
+                merged.dx = last.dx + event.dx
+                merged.dy = last.dy + event.dy
+                pending[pending.count - 1] = merged
+            } else {
+                pending[pending.count - 1] = event
+            }
         } else {
             pending.append(event)
         }
@@ -1534,7 +1544,23 @@ final class InputCoalescer {
         scheduled = false
         let events = pending
         pending.removeAll(keepingCapacity: true)
-        for event in events { send?(event) }
+        for event in events {
+            if event.pointerConfined, event.kind == .mouseMove || event.kind == .mouseDrag,
+               abs(event.dx) > 8_000 || abs(event.dy) > 8_000 {
+                var remainingX = event.dx
+                var remainingY = event.dy
+                while abs(remainingX) > 0.001 || abs(remainingY) > 0.001 {
+                    var piece = event
+                    piece.dx = max(-8_000, min(8_000, remainingX))
+                    piece.dy = max(-8_000, min(8_000, remainingY))
+                    remainingX -= piece.dx
+                    remainingY -= piece.dy
+                    send?(piece)
+                }
+            } else {
+                send?(event)
+            }
+        }
     }
 }
 

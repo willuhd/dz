@@ -323,6 +323,12 @@ final class SessionController: NSObject {
         client.releasePointer()
     }
 
+    /// Locks the client pointer for games (relative motion) or releases it.
+    func togglePointerLock() {
+        guard let view = streamView else { return }
+        view.pointerCapture = view.pointerCapture == .locked ? .free : .locked
+    }
+
     func setProfileName(_ name: String) {
         let clean = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty else { return }
@@ -448,6 +454,9 @@ final class SessionController: NSObject {
                 return true
             case 15:  // R: release the pointer and leave fullscreen
                 self.escapeSessionWindow()
+                return true
+            case 37:  // L: lock or release the pointer
+                self.togglePointerLock()
                 return true
             default:
                 return false

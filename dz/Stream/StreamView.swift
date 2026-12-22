@@ -356,8 +356,7 @@ final class StreamView: NSView {
         removeInputTap()
         removeKeyFallback()
         // Never leave the pointer hidden behind us.
-        CGAssociateMouseAndMouseCursorPosition(1)
-        NSCursor.unhide()
+        pointerCapture = .free
         onInput = nil
         onLocalShortcut = nil
         stateLock.lock()
@@ -737,6 +736,12 @@ final class StreamView: NSView {
     var pointerCapture: PointerCapture = .free {
         didSet { applyPointerCapture() }
     }
+    private var pointerLockActive = false
+    private var savedCursorPosition: CGPoint?
+    private var cgCursorHidden = false
+    private var nsCursorHidden = false
+    private var suppressMotionUntil = Date.distantPast
+    private var heldButtons: Set<UInt16> = []
 
     override var acceptsFirstResponder: Bool { true }
 
@@ -746,6 +751,7 @@ final class StreamView: NSView {
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         window?.makeFirstResponder(self)
+        window?.acceptsMouseMovedEvents = true
         setupIfNeeded()
         updateDrawableSize()
         renderNow()
@@ -774,6 +780,10 @@ final class StreamView: NSView {
             center.addObserver(self, selector: #selector(screenParametersChanged(_:)),
                                name: NSApplication.didChangeScreenParametersNotification,
                                object: nil)
+            center.addObserver(self, selector: #selector(windowResignedKey(_:)),
+                               name: NSWindow.didResignKeyNotification, object: window)
+            center.addObserver(self, selector: #selector(applicationResignedActive(_:)),
+                               name: NSApplication.didResignActiveNotification, object: nil)
         }
     }
 
@@ -828,6 +838,7 @@ final class StreamView: NSView {
                event.modifierFlags.contains(.control), event.modifierFlags.contains(.option) {
                 if event.keyCode == 3 { _ = self.onLocalShortcut?(3); return nil }
                 if event.keyCode == 15 { _ = self.onLocalShortcut?(15); return nil }
+                if event.keyCode == 37 { _ = self.onLocalShortcut?(37); return nil }
             }
             let kind: InputEvent.Kind = event.type == .keyDown ? .keyDown
                 : (event.type == .keyUp ? .keyUp : .flagsChanged)
@@ -852,18 +863,81 @@ final class StreamView: NSView {
         inputTap = nil
     }
 
+    private var currentDisplayID: CGDirectDisplayID {
+        if let screen = window?.screen,
+           let number = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber {
+            return CGDirectDisplayID(number.uint32Value)
+        }
+        return CGMainDisplayID()
+    }
+
+    private func warpCursorToPictureCenter() {
+        guard let window else { return }
+        let rect = pictureRect
+        let viewPoint = NSPoint(x: rect.midX, y: rect.midY)
+        let windowPoint = convert(viewPoint, to: nil)
+        let screenPoint = window.convertToScreen(NSRect(origin: windowPoint, size: .zero)).origin
+        let mainHeight = CGDisplayBounds(CGMainDisplayID()).height
+        CGWarpMouseCursorPosition(CGPoint(x: screenPoint.x, y: mainHeight - screenPoint.y))
+    }
+
+    private func releaseHeldButtons() {
+        for button in heldButtons {
+            var out = InputEvent(kind: .mouseUp)
+            out.code = button
+            out.pointerConfined = true
+            out.timestampMicros = DispatchTime.now().uptimeNanoseconds / 1000
+            onInput?(out)
+        }
+        heldButtons.removeAll()
+    }
+
     private func applyPointerCapture() {
         switch pointerCapture {
         case .locked:
+            guard !pointerLockActive, let window, window.isVisible else { return }
+            if !window.isKeyWindow { window.makeKey() }
+            pointerLockActive = true
+            savedCursorPosition = CGEvent(source: nil)?.location
+            warpCursorToPictureCenter()
             CGAssociateMouseAndMouseCursorPosition(0)
-            NSCursor.hide()
+            if !nsCursorHidden {
+                NSCursor.hide()
+                nsCursorHidden = true
+            }
+            if !cgCursorHidden {
+                CGDisplayHideCursor(currentDisplayID)
+                cgCursorHidden = true
+            }
+            suppressMotionUntil = Date().addingTimeInterval(0.15)
         case .free:
+            guard pointerLockActive else { return }
+            pointerLockActive = false
             CGAssociateMouseAndMouseCursorPosition(1)
-            // Unhide is counted; a hide left over from an earlier state would
-            // otherwise keep the pointer invisible after unlocking.
-            NSCursor.unhide()
+            if cgCursorHidden {
+                CGDisplayShowCursor(currentDisplayID)
+                cgCursorHidden = false
+            }
+            if nsCursorHidden {
+                NSCursor.unhide()
+                nsCursorHidden = false
+            }
             NSCursor.setHiddenUntilMouseMoves(false)
+            if let saved = savedCursorPosition {
+                CGWarpMouseCursorPosition(saved)
+                savedCursorPosition = nil
+            }
+            suppressMotionUntil = Date().addingTimeInterval(0.15)
+            releaseHeldButtons()
         }
+    }
+
+    @objc private func windowResignedKey(_ notification: Notification) {
+        if pointerCapture == .locked { pointerCapture = .free }
+    }
+
+    @objc private func applicationResignedActive(_ notification: Notification) {
+        if pointerCapture == .locked { pointerCapture = .free }
     }
 
     /// Where the picture actually sits inside the view.
@@ -962,6 +1036,7 @@ final class StreamView: NSView {
         out.x = x
         out.y = y
         if pointerCapture == .locked {
+            out.pointerConfined = true
             out.dx = Double(event.deltaX)
             out.dy = Double(event.deltaY)
         }
@@ -973,14 +1048,23 @@ final class StreamView: NSView {
     override func keyUp(with event: NSEvent) { onInput?(keyEvent(.keyUp, event)) }
     override func flagsChanged(with event: NSEvent) { onInput?(keyEvent(.flagsChanged, event)) }
 
-    override func mouseMoved(with event: NSEvent) { onInput?(mouseEvent(.mouseMove, event)) }
-    override func mouseDragged(with event: NSEvent) { onInput?(mouseEvent(.mouseDrag, event)) }
-    override func mouseDown(with event: NSEvent) { onInput?(mouseEvent(.mouseDown, event)) }
-    override func mouseUp(with event: NSEvent) { onInput?(mouseEvent(.mouseUp, event)) }
-    override func rightMouseDown(with event: NSEvent) { onInput?(mouseEvent(.mouseDown, event, button: 1)) }
-    override func rightMouseUp(with event: NSEvent) { onInput?(mouseEvent(.mouseUp, event, button: 1)) }
-    override func otherMouseDown(with event: NSEvent) { onInput?(mouseEvent(.mouseDown, event, button: 2)) }
-    override func otherMouseUp(with event: NSEvent) { onInput?(mouseEvent(.mouseUp, event, button: 2)) }
+    private func sendMouse(_ kind: InputEvent.Kind, _ event: NSEvent, button: UInt16 = 0) {
+        if kind == .mouseMove || kind == .mouseDrag {
+            if pointerCapture == .locked, Date() < suppressMotionUntil { return }
+        }
+        onInput?(mouseEvent(kind, event, button: button))
+    }
+
+    override func mouseMoved(with event: NSEvent) { sendMouse(.mouseMove, event) }
+    override func mouseDragged(with event: NSEvent) { sendMouse(.mouseDrag, event) }
+    override func rightMouseDragged(with event: NSEvent) { sendMouse(.mouseDrag, event, button: 1) }
+    override func otherMouseDragged(with event: NSEvent) { sendMouse(.mouseDrag, event, button: 2) }
+    override func mouseDown(with event: NSEvent) { heldButtons.insert(0); sendMouse(.mouseDown, event) }
+    override func mouseUp(with event: NSEvent) { heldButtons.remove(0); sendMouse(.mouseUp, event) }
+    override func rightMouseDown(with event: NSEvent) { heldButtons.insert(1); sendMouse(.mouseDown, event, button: 1) }
+    override func rightMouseUp(with event: NSEvent) { heldButtons.remove(1); sendMouse(.mouseUp, event, button: 1) }
+    override func otherMouseDown(with event: NSEvent) { heldButtons.insert(2); sendMouse(.mouseDown, event, button: 2) }
+    override func otherMouseUp(with event: NSEvent) { heldButtons.remove(2); sendMouse(.mouseUp, event, button: 2) }
 
     override func scrollWheel(with event: NSEvent) {
         var out = mouseEvent(.scroll, event)

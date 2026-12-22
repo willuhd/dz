@@ -46,8 +46,8 @@ struct InputEvent: Codable, Equatable {
     var continuous: Bool = false
     /// Pinch amount for a magnification gesture.
     var magnification: Double = 0
-    /// Whether the host app has confined the pointer, reported back to the
-    /// client so it can lock its own without the user choosing.
+    /// Client -> host: this event is relative/locked pointer motion. The host
+    /// uses the current cursor location and the delta fields instead of x/y.
     var pointerConfined: Bool = false
     /// Held-down repeats, so the host can repeat at its own rate.
     var isRepeat: Bool = false
