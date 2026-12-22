@@ -81,7 +81,6 @@ final class InputInjector {
 
     func inject(_ event: InputEvent) {
         let event = Self.sanitised(event)
-        InputLog.post(event)
         switch event.kind {
         case .mouseMove, .mouseDrag:
             injectMotion(event)

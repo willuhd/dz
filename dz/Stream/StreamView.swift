@@ -313,39 +313,6 @@ final class StreamView: NSView {
         renderNow()
     }
 
-    /// Optional diagnostic for the Intel client: `DZ_EDR_LOG=1` prints the
-    /// display headroom and the presentation layer's EDR state on transitions.
-    private func logEDRState(_ tag: String) {
-        guard ProcessInfo.processInfo.environment["DZ_EDR_LOG"] == "1" else { return }
-        let screen = window?.screen ?? NSScreen.main
-        let potential = screen?.maximumPotentialExtendedDynamicRangeColorComponentValue ?? 0
-        let current = screen?.maximumExtendedDynamicRangeColorComponentValue ?? 0
-        var suppress = -1
-        if #available(macOS 26.0, *) {
-            suppress = NSApp.applicationShouldSuppressHighDynamicRangeContent ? 1 : 0
-        }
-        let strength = metalLayer?.responds(to: NSSelectorFromString("contentsEDRStrength")) == true
-            ? metalLayer?.value(forKey: "contentsEDRStrength") : nil
-        let toneSDR = metalLayer?.responds(to: NSSelectorFromString("toneMapToStandardDynamicRange")) == true
-            ? metalLayer?.value(forKey: "toneMapToStandardDynamicRange") : nil
-        var pref = "?"
-        var headroom: CGFloat = -1
-        var toneMode = "?"
-        if #available(macOS 26.0, *) {
-            pref = metalLayer?.preferredDynamicRange.rawValue ?? "?"
-            headroom = metalLayer?.contentsHeadroom ?? -1
-        }
-        if #available(macOS 15.0, *) {
-            toneMode = metalLayer?.toneMapMode.rawValue ?? "?"
-        }
-        let policy = NSApp.activationPolicy() == .regular ? "regular" : "accessory"
-        let full = window?.styleMask.contains(.fullScreen) == true ? 1 : 0
-        NSLog("dz: EDR[%@] potential=%.3f current=%.3f suppress=%d strength=%@ toneSDR=%@ pref=%@ headroom=%.2f toneMode=%@ policy=%@ full=%d",
-              tag, potential, current, suppress,
-              String(describing: strength ?? "nil"), String(describing: toneSDR ?? "nil"),
-              pref, headroom, toneMode, policy, full)
-    }
-
     /// Releases the Metal objects while the layer they belong to is still
     /// alive.
     ///
@@ -898,7 +865,6 @@ final class StreamView: NSView {
             out.flags = self.cgFlags(event.modifierFlags)
             out.isRepeat = event.isARepeat
             out.timestampMicros = DispatchTime.now().uptimeNanoseconds / 1000
-            InputLog.capture(out)
             self.onInput?(out)
             return nil
         }
@@ -1136,7 +1102,6 @@ final class StreamView: NSView {
         out.phase = scrollPhase(event.phase)
         out.flags = cgFlags(event.modifierFlags)
         out.timestampMicros = DispatchTime.now().uptimeNanoseconds / 1000
-        InputLog.capture(out)
         onInput?(out)
     }
 

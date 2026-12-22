@@ -96,7 +96,6 @@ final class InputTap {
 
         if event.type == Self.gestureType {
             if let input = gestureEvent(from: event) {
-                InputLog.capture(input)
                 onEvent?(input)
             }
             // Swallow every phase of a captured gesture: passing the later
@@ -111,7 +110,6 @@ final class InputTap {
         }
 
         guard let input = keyEvent(from: event) else { return Unmanaged.passUnretained(event) }
-        InputLog.capture(input)
         onEvent?(input)
         return nil
     }
