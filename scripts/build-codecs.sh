@@ -2,8 +2,8 @@
 #
 # Builds the three codec libraries dz links, as universal binaries.
 #
-# This script installs nothing. It needs cmake, ninja, meson, nasm, curl, tar
-# and patch on PATH and says so plainly when one is missing, because which
+# This script installs nothing. It needs cmake, ninja, meson, nasm, curl, tar,
+# patch and shasum on PATH and says so plainly when one is missing, because which
 # package manager provides it is a property of the machine, not of this repository.
 #
 # SVT-AV1 is built with dz's tracked patch in scripts/patches. The patch makes
@@ -23,7 +23,16 @@ set -eo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 T="$ROOT/.agents/tools"
-MIRROR="$DZ_MIRROR"
+MIRROR="${DZ_MIRROR:-}"
+if [ -n "$MIRROR" ]; then
+  MIRROR="$(printf '%s' "$MIRROR" | sed 's:/*$::')/"
+fi
+
+NATIVE_ARCH="$(uname -m)"
+case "$NATIVE_ARCH" in
+  arm64|x86_64) ;;
+  *) echo "error: unsupported architecture: $NATIVE_ARCH" >&2; exit 1 ;;
+esac
 
 DAV1D_VER="1.5.1"
 SVT_VER="3.1.2"
@@ -46,11 +55,17 @@ done
 
 note() { echo "  $*"; }
 
+if [ "$UNIVERSAL" = 1 ]; then
+  REQUIRED_ARCHS="arm64 x86_64"
+else
+  REQUIRED_ARCHS="$NATIVE_ARCH"
+fi
+
 missing=""
-for tool in cmake ninja meson curl tar patch; do
+for tool in cmake ninja meson curl tar patch shasum; do
   command -v "$tool" >/dev/null 2>&1 || missing="$missing $tool"
 done
-if [ "$UNIVERSAL" = 1 ] && ! command -v nasm >/dev/null 2>&1; then
+if { [ "$UNIVERSAL" = 1 ] || [ "$NATIVE_ARCH" = "x86_64" ]; } && ! command -v nasm >/dev/null 2>&1; then
   missing="$missing nasm"
 fi
 if [ -n "$missing" ]; then
@@ -64,28 +79,85 @@ fi
 mkdir -p "$T"
 cd "$T"
 
+lib_has_archs() {
+  local lib="$1"; shift
+  [ -n "$lib" ] && [ -f "$lib" ] || return 1
+  local archs
+  archs="$(lipo -archs "$lib" 2>/dev/null)" || return 1
+  for want in "$@"; do
+    case " $archs " in
+      *" $want "*) ;;
+      *) return 1 ;;
+    esac
+  done
+  return 0
+}
+
+dav1d_lib() {
+  local expected="dav1d-$DAV1D_VER/build/src/libdav1d.7.dylib"
+  if [ -f "$expected" ]; then printf '%s\n' "$expected"; return 0; fi
+  find "dav1d-$DAV1D_VER/build/src" -maxdepth 1 -type f -name 'libdav1d.*.dylib' 2>/dev/null | sort | head -1 || true
+}
+
+dav1d_slice_lib() {
+  local arch="$1"
+  local expected="dav1d-$DAV1D_VER/build-$arch/src/libdav1d.7.dylib"
+  if [ -f "$expected" ]; then printf '%s\n' "$expected"; return 0; fi
+  find "dav1d-$DAV1D_VER/build-$arch/src" -maxdepth 1 -type f -name 'libdav1d.*.dylib' 2>/dev/null | sort | head -1 || true
+}
+
+svt_lib() {
+  local expected="SVT-AV1-$SVT_VER/Bin/Release/libSvtAv1Enc.3.dylib"
+  if [ -f "$expected" ]; then printf '%s\n' "$expected"; return 0; fi
+  local best="" f base
+  for f in "SVT-AV1-$SVT_VER/Bin/Release"/libSvtAv1Enc.*.dylib; do
+    [ -f "$f" ] || continue
+    base="$(basename "$f")"
+    if [ -z "$best" ] || [ "${#base}" -lt "${#best}" ]; then best="$base"; fi
+  done
+  [ -n "$best" ] && printf 'SVT-AV1-%s/Bin/Release/%s\n' "$SVT_VER" "$best"
+  return 0
+}
+
+svt_soname_from() {
+  local base="$1"
+  local rest="${base#libSvtAv1Enc.}"
+  local major="${rest%%.*}"
+  if [ "$major" != "$rest" ] && [ -n "$major" ]; then
+    printf 'libSvtAv1Enc.%s.dylib\n' "$major"
+  else
+    printf '%s\n' "$base"
+  fi
+}
+
+opus_lib() {
+  local expected="opus-$OPUS_VER/build/libopus.dylib"
+  if [ -f "$expected" ]; then printf '%s\n' "$expected"; return 0; fi
+  find "opus-$OPUS_VER/build" -maxdepth 1 -name 'libopus*.dylib' 2>/dev/null | sort | head -1 || true
+}
+
 build_dav1d_slice() {
   arch="$1"
   ( cd "dav1d-$DAV1D_VER"
     rm -rf "build-$arch"
-    if [ "$arch" = "x86_64" ]; then
-      # meson cannot take two -arch flags in one invocation, so the second
-      # slice is described by a cross file instead.
-      cat > cross-x86_64.txt <<'CROSS'
+    if [ "$arch" != "$NATIVE_ARCH" ]; then
+      # meson cannot take two -arch flags in one invocation, so a slice for
+      # the other architecture is described by a cross file instead.
+      cat > "cross-$arch.txt" <<CROSS
 [binaries]
-c = ['clang', '-arch', 'x86_64']
-cpp = ['clang++', '-arch', 'x86_64']
+c = ['clang', '-arch', '$arch']
+cpp = ['clang++', '-arch', '$arch']
 ar = 'ar'
 strip = 'strip'
 
 [host_machine]
 system = 'darwin'
-cpu_family = 'x86_64'
-cpu = 'x86_64'
+cpu_family = '$arch'
+cpu = '$arch'
 endian = 'little'
 CROSS
       CC=clang meson setup "build-$arch" --buildtype=release \
-        --cross-file cross-x86_64.txt \
+        --cross-file "cross-$arch.txt" \
         -Denable_tests=false -Denable_tools=false -Dbitdepths=8 >/dev/null
     else
       CC=clang meson setup "build-$arch" --buildtype=release \
@@ -94,10 +166,10 @@ CROSS
     ninja -C "build-$arch" >/dev/null )
 }
 
-if [ "$FORCE" = 1 ] || [ ! -f "dav1d-$DAV1D_VER/build/src/libdav1d.dylib" ]; then
+if [ "$FORCE" = 1 ] || ! lib_has_archs "$(dav1d_lib)" $REQUIRED_ARCHS; then
   note "building dav1d $DAV1D_VER"
   if [ ! -d "dav1d-$DAV1D_VER" ]; then
-    curl -sSL -o dav1d.tar.gz "$MIRROR""https://github.com/videolan/dav1d/archive/refs/tags/$DAV1D_VER.tar.gz"
+    curl -fsSL -o dav1d.tar.gz "$MIRROR""https://github.com/videolan/dav1d/archive/refs/tags/$DAV1D_VER.tar.gz"
     tar xzf dav1d.tar.gz && rm dav1d.tar.gz
   fi
   # Slices are built before the installed library is replaced, so a failed
@@ -108,39 +180,49 @@ if [ "$FORCE" = 1 ] || [ ! -f "dav1d-$DAV1D_VER/build/src/libdav1d.dylib" ]; the
     build_dav1d_slice arm64
     note "  x86_64"
     build_dav1d_slice x86_64
+    arm_lib="$(dav1d_slice_lib arm64)"
+    x86_lib="$(dav1d_slice_lib x86_64)"
+    soname="$(basename "$arm_lib")"
     mkdir -p "dav1d-$DAV1D_VER/build/src"
-    lipo -create "dav1d-$DAV1D_VER/build-arm64/src/libdav1d.7.dylib" \
-                 "dav1d-$DAV1D_VER/build-x86_64/src/libdav1d.7.dylib" \
-                 -output "dav1d-$DAV1D_VER/build/src/libdav1d.7.dylib.new"
+    lipo -create "$arm_lib" "$x86_lib" \
+         -output "dav1d-$DAV1D_VER/build/src/$soname.new"
   else
-    build_dav1d_slice arm64
+    note "  $NATIVE_ARCH"
+    build_dav1d_slice "$NATIVE_ARCH"
+    native_lib="$(dav1d_slice_lib "$NATIVE_ARCH")"
+    soname="$(basename "$native_lib")"
     mkdir -p "dav1d-$DAV1D_VER/build/src"
-    cp "dav1d-$DAV1D_VER/build-arm64/src/libdav1d.7.dylib" \
-       "dav1d-$DAV1D_VER/build/src/libdav1d.7.dylib.new"
+    cp "$native_lib" "dav1d-$DAV1D_VER/build/src/$soname.new"
   fi
-  mv -f "dav1d-$DAV1D_VER/build/src/libdav1d.7.dylib.new" \
-        "dav1d-$DAV1D_VER/build/src/libdav1d.7.dylib"
-  ln -sf libdav1d.7.dylib "dav1d-$DAV1D_VER/build/src/libdav1d.dylib"
+  mv -f "dav1d-$DAV1D_VER/build/src/$soname.new" \
+        "dav1d-$DAV1D_VER/build/src/$soname"
+  ln -sf "$soname" "dav1d-$DAV1D_VER/build/src/libdav1d.dylib"
   rm -rf "dav1d-$DAV1D_VER/build-arm64" "dav1d-$DAV1D_VER/build-x86_64"
 fi
 
 # One cached dependency is not enough to know it is the binary this tree
 # intends to run. Fetch first, then prove the pinned source is patched, and
 # rebuild whenever this run had to apply the patch.
-need_svt=0
-expected_svt_patch=$(shasum -a 256 "$SVT_PATCH" 2>/dev/null | awk '{print $1}')
-if [ "$FORCE" = 1 ] || [ ! -f "SVT-AV1-$SVT_VER/Bin/Release/libSvtAv1Enc.3.dylib" ] \
-   || [ ! -f "$SVT_STAMP" ] || [ "$(cat "$SVT_STAMP" 2>/dev/null)" != "$expected_svt_patch" ]; then
-  need_svt=1
-fi
-if [ ! -d "SVT-AV1-$SVT_VER" ]; then
-  curl -sSL -o svt.tar.gz "$MIRROR""https://github.com/AOMediaCodec/SVT-AV1/archive/refs/tags/v$SVT_VER.tar.gz"
-  tar xzf svt.tar.gz && rm svt.tar.gz
-  need_svt=1
-fi
 if [ ! -f "$SVT_PATCH" ]; then
   echo "error: missing SVT-AV1 patch: $SVT_PATCH" >&2
   exit 1
+fi
+expected_svt_patch=$(shasum -a 256 "$SVT_PATCH" 2>/dev/null | awk '{print $1}' || true)
+if [ -z "$expected_svt_patch" ]; then
+  echo "error: could not hash SVT-AV1 patch: $SVT_PATCH" >&2
+  exit 1
+fi
+need_svt=0
+svt_cached="$(svt_lib)"
+svt_stamp="$(cat "$SVT_STAMP" 2>/dev/null || true)"
+if [ "$FORCE" = 1 ] || ! lib_has_archs "$svt_cached" $REQUIRED_ARCHS \
+   || [ -z "$svt_stamp" ] || [ "$svt_stamp" != "$expected_svt_patch" ]; then
+  need_svt=1
+fi
+if [ ! -d "SVT-AV1-$SVT_VER" ]; then
+  curl -fsSL -o svt.tar.gz "$MIRROR""https://github.com/AOMediaCodec/SVT-AV1/archive/refs/tags/v$SVT_VER.tar.gz"
+  tar xzf svt.tar.gz && rm svt.tar.gz
+  need_svt=1
 fi
 # -f is required: without it Apple's patch treats "previously applied" as a
 # prompt and exits 0, so an unpatched tree would look patched.
@@ -183,7 +265,9 @@ if [ "$need_svt" = 1 ]; then
       exit 1
     fi
     local built="Bin/Release/libSvtAv1Enc.3.1.2.dylib"
-    [ -f "$built" ] || built="$(find Bin/Release -name 'libSvtAv1Enc.*.dylib' ! -name '*.3.dylib' | head -1)"
+    if [ ! -f "$built" ]; then
+      built="$(find Bin/Release -maxdepth 1 -name 'libSvtAv1Enc.*.dylib' ! -name 'libSvtAv1Enc.dylib' 2>/dev/null | sort | head -1 || true)"
+    fi
     if [ ! -f "$built" ]; then
       echo "SVT-AV1: no library produced for $arch" >&2
       exit 1
@@ -192,23 +276,32 @@ if [ "$need_svt" = 1 ]; then
   }
   ( cd "SVT-AV1-$SVT_VER"
     rm -rf build
-    svt_build_slice arm64 "$T/svt-arm64.dylib"
     if [ "$UNIVERSAL" = 1 ]; then
+      svt_build_slice arm64 "$T/svt-arm64.dylib"
+      first_built="$(find Bin/Release -maxdepth 1 -name 'libSvtAv1Enc.*.dylib' ! -name 'libSvtAv1Enc.dylib' 2>/dev/null | sort | head -1 || true)"
+      svt_soname="$(svt_soname_from "$(basename "$first_built")")"
       svt_build_slice x86_64 "$T/svt-x86_64.dylib"
       lipo -create "$T/svt-arm64.dylib" "$T/svt-x86_64.dylib" \
-           -output "Bin/Release/libSvtAv1Enc.3.dylib.new"
+           -output "Bin/Release/$svt_soname.new"
     else
-      cp "$T/svt-arm64.dylib" "Bin/Release/libSvtAv1Enc.3.dylib.new"
+      svt_build_slice "$NATIVE_ARCH" "$T/svt-$NATIVE_ARCH.dylib"
+      first_built="$(find Bin/Release -maxdepth 1 -name 'libSvtAv1Enc.*.dylib' ! -name 'libSvtAv1Enc.dylib' 2>/dev/null | sort | head -1 || true)"
+      svt_soname="$(svt_soname_from "$(basename "$first_built")")"
+      cp "$T/svt-$NATIVE_ARCH.dylib" "Bin/Release/$svt_soname.new"
     fi
-    mv -f "Bin/Release/libSvtAv1Enc.3.dylib.new" "Bin/Release/libSvtAv1Enc.3.dylib"
-    ln -sf libSvtAv1Enc.3.dylib "Bin/Release/libSvtAv1Enc.dylib"
+    if [ -z "$svt_soname" ]; then
+      echo "SVT-AV1: could not determine the built library name" >&2
+      exit 1
+    fi
+    mv -f "Bin/Release/$svt_soname.new" "Bin/Release/$svt_soname"
+    ln -sf "$svt_soname" "Bin/Release/libSvtAv1Enc.dylib"
     rm -rf build-arm64 build-x86_64 build-arm64.log build-x86_64.log )
 
     # A C-only library is exactly the failure this exists to catch, so it is
     # refused rather than installed.
-    svt_lib="SVT-AV1-$SVT_VER/Bin/Release/libSvtAv1Enc.3.dylib"
-    if lipo -archs "$svt_lib" | grep -q arm64; then
-      count=$(nm -arch arm64 "$svt_lib" 2>/dev/null | grep -ci neon || true)
+    svt_lib_path="$(svt_lib)"
+    if lipo -archs "$svt_lib_path" | grep -q arm64; then
+      count=$(nm -arch arm64 "$svt_lib_path" 2>/dev/null | grep -ci neon || true)
       if [ "$count" -eq 0 ]; then
         echo "SVT-AV1 was built without arm64 assembly, which is about four times slower. Refusing it." >&2
         exit 1
@@ -218,14 +311,13 @@ if [ "$need_svt" = 1 ]; then
   printf '%s\n' "$expected_svt_patch" > "$SVT_STAMP"
 fi
 
-if [ "$FORCE" = 1 ] || [ ! -f "opus-$OPUS_VER/build/libopus.dylib" ]; then
+if [ "$FORCE" = 1 ] || ! lib_has_archs "$(opus_lib)" $REQUIRED_ARCHS; then
   note "building opus $OPUS_VER"
   if [ ! -d "opus-$OPUS_VER" ]; then
-    curl -sSL -o opus.tar.gz "$MIRROR""https://github.com/xiph/opus/releases/download/v$OPUS_VER/opus-$OPUS_VER.tar.gz"
+    curl -fsSL -o opus.tar.gz "$MIRROR""https://github.com/xiph/opus/releases/download/v$OPUS_VER/opus-$OPUS_VER.tar.gz"
     tar xzf opus.tar.gz && rm opus.tar.gz
   fi
-  archs="arm64"
-  [ "$UNIVERSAL" = 1 ] && archs="arm64;x86_64"
+  if [ "$UNIVERSAL" = 1 ]; then archs="arm64;x86_64"; else archs="$NATIVE_ARCH"; fi
   ( cd "opus-$OPUS_VER"
     rm -rf build
     cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
@@ -236,6 +328,6 @@ fi
 
 echo
 echo "codecs ready in $T"
-note "dav1d:   $(lipo -archs "dav1d-$DAV1D_VER/build/src/libdav1d.7.dylib")"
-note "SVT-AV1: $(lipo -archs "SVT-AV1-$SVT_VER/Bin/Release/libSvtAv1Enc.3.dylib")"
-note "opus:    $(lipo -archs "opus-$OPUS_VER/build/libopus.dylib")"
+note "dav1d:   $(lipo -archs "$(dav1d_lib)")"
+note "SVT-AV1: $(lipo -archs "$(svt_lib)")"
+note "opus:    $(lipo -archs "$(opus_lib)")"
