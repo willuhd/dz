@@ -2889,8 +2889,20 @@ enum SelfTest {
         Thread.sleep(forTimeInterval: 0.1)
         gapAssembler.expireStale()
         while let data = gapAssembler.pull() { afterGap.append(UInt32(data[data.startIndex])) }
-        guard afterGap.contains(2) || afterGap.contains(3) || afterGap.contains(4) else {
-            say("  FAIL: a lost frame stalled the stream: " + String(describing: afterGap))
+        // Deltas after a gap reference a picture the decoder never had; they
+        // must be dropped, not released as if they were valid.
+        guard !afterGap.contains(2), !afterGap.contains(3), !afterGap.contains(4) else {
+            say("  FAIL: a delta after a gap was released: " + String(describing: afterGap))
+            return false
+        }
+        // The next keyframe starts a new chain and is released.
+        var recovered: [UInt32] = []
+        for part in frame(5, keyframe: true) {
+            if let data = gapAssembler.ingest(part) { recovered.append(UInt32(data[data.startIndex])) }
+            while let data = gapAssembler.pull() { recovered.append(UInt32(data[data.startIndex])) }
+        }
+        guard recovered.contains(5) else {
+            say("  FAIL: a keyframe after a gap was not released: " + String(describing: recovered))
             return false
         }
 
