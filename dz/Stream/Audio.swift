@@ -202,6 +202,11 @@ final class AudioPlayer {
     private var started = false
     private let queue = DispatchQueue(label: "dz.audio.play")
     private var queuedFrames = 0
+    /// True once stop() has run. Playback work queued behind stop (the
+    /// session's audio decode queue is asynchronous) must not restart the
+    /// engine or player, so every play checks this on the same serial queue
+    /// that owns all AVAudioEngine/player/started state.
+    private var stopped = false
 
     init() {
         // Float, not Int16: the engine's mixer is happiest with the standard
@@ -218,7 +223,7 @@ final class AudioPlayer {
 
     func play(_ samples: [Int16]) {
         queue.sync {
-            guard let format, !samples.isEmpty else { return }
+            guard !stopped, let format, !samples.isEmpty else { return }
             playLocked(samples, format: format)
         }
     }
@@ -248,6 +253,7 @@ final class AudioPlayer {
         player.scheduleBuffer(buffer) { [weak self] in
             guard let self else { return }
             self.queue.async {
+                guard !self.stopped else { return }
                 self.queuedFrames -= Int(frames)
             }
         }
@@ -259,12 +265,16 @@ final class AudioPlayer {
     }
 
     func stop() {
-        player.stop()
-        engine.stop()
+        // Serialize with play/playLocked and drain any playback already in
+        // progress. Setting stopped on the same queue makes later play() calls
+        // a no-op instead of restarting the engine after teardown.
         queue.sync {
+            stopped = true
+            player.stop()
+            engine.stop()
             queuedFrames = 0
+            started = false
         }
-        started = false
     }
 }
 
@@ -797,12 +807,18 @@ struct AudioLiveness: Equatable {
 
 /// One-way audio receiver: the client's socket on the audio port.
 final class AudioReceiver {
+    /// Guarded by `lock`: receive() holds it across recv, so close() waits for
+    /// the in-flight recv to return (at most the receive timeout) instead of
+    /// closing the fd under a blocked recv and risking fd reuse. scratch,
+    /// appliedTimeout and malformed are owned by the same lock.
+    private let lock = NSLock()
     private var fd: Int32 = -1
     private var scratch = [UInt8](repeating: 0, count: AudioWire.maxDatagram)
     private var appliedTimeout: TimeInterval = -1
     /// Datagrams the link dropped are invisible here; datagrams the port
     /// rejected are not, and a malformed one is counted rather than fatal.
-    private(set) var malformed = 0
+    private var malformedCount = 0
+    var malformed: Int { lock.lock(); defer { lock.unlock() }; return malformedCount }
 
     init(port: UInt16) throws {
         fd = socket(AF_INET, SOCK_DGRAM, 0)
@@ -830,6 +846,7 @@ final class AudioReceiver {
 
     /// Blocks until a datagram arrives or the timeout expires.
     func receive(timeout: TimeInterval) -> AudioPacket? {
+        lock.lock(); defer { lock.unlock() }
         guard fd >= 0 else { return nil }
         if timeout != appliedTimeout {
             var tv = timeval(tv_sec: Int(timeout),
@@ -841,13 +858,14 @@ final class AudioReceiver {
         guard count > 0 else { return nil }
         let datagram = scratch.withUnsafeBufferPointer { Data(bytes: $0.baseAddress!, count: count) }
         guard let packet = AudioPacket.decode(datagram) else {
-            malformed += 1
+            malformedCount += 1
             return nil
         }
         return packet
     }
 
     func close() {
+        lock.lock(); defer { lock.unlock() }
         if fd >= 0 { Darwin.close(fd); fd = -1 }
     }
 
@@ -918,11 +936,13 @@ final class AudioPlayout {
     private var ready: [Int64: Data] = [:]
     private var nextSequence: Int64 = 0
     private var started = false
-    /// The highest block that has been handed on. A shard for a block at or
-    /// below it is a straggler from audio that has already played (or been given
-    /// up on), and starting a block for it would hold one of the eight slots
-    /// this has for a block nobody is waiting for.
-    private var closedThrough: Int64 = -1
+    /// Bases of blocks that have been closed (completed, expired or evicted).
+    /// A shard for one of these is a straggler and must not reopen the block.
+    /// This used to be one high-water mark (`closedThrough`), which dropped
+    /// data for an older block still open when a newer block closed, and whose
+    /// -1 sentinel also dropped the first block's mid-block data shards.
+    /// Entries at or below `nextSequence` are pruned by advance().
+    private var closedBases: Set<Int64> = []
     /// Sixteen bits wrap every twenty-two minutes at fifty frames a second, so
     /// the wire's sequence is unwrapped on arrival and everything after that
     /// compares one monotonic count.
@@ -963,8 +983,15 @@ final class AudioPlayout {
             started = true
             nextSequence = base
         }
-        if packet.isData, base <= closedThrough {
+        // A data shard for a frame already handed on or a block already closed
+        // is late. Parity and the close marker for a closed block are ignored
+        // without opening a block for something that has already finished.
+        let closed = base < nextSequence || closedBases.contains(base)
+        if packet.isData, closed {
             stat.late += 1
+            return advance()
+        }
+        if !packet.isData, closed {
             return advance()
         }
         var block = blocks[base] ?? Block(dataCount: packet.dataCount, first: now)
@@ -993,13 +1020,13 @@ final class AudioPlayout {
         }
         blocks[base] = block
 
-        // A block that can be completed is completed now. So is every block
-        // older than it: their parity left before this block's first frame did,
-        // so nothing more is coming for them.
+        // A block that can be completed is completed now. Older blocks are not
+        // closed just because a newer one finished: a reordered link can
+        // deliver a newer block before an older block's parity, and closing the
+        // older block here discarded frames its parity could still rebuild.
+        // Let it complete or expire on its own.
         if complete(base, block) {
             close(base)
-            // Materialised first: closing mutates the dictionary it came from.
-            for older in blocks.keys.filter({ $0 < base }) { close(older) }
         } else if blocks.count > maxBlocks {
             if let oldest = blocks.keys.min() { close(oldest) }
         }
@@ -1025,7 +1052,7 @@ final class AudioPlayout {
     /// forgets the block.
     private func close(_ base: Int64) {
         guard let block = blocks.removeValue(forKey: base) else { return }
-        closedThrough = max(closedThrough, base)
+        closedBases.insert(base)
         var shards: [UInt8: Data] = block.data
         let missing = (0..<block.dataCount).filter { shards[$0] == nil }
         if !missing.isEmpty, !block.parity.isEmpty {
@@ -1076,6 +1103,12 @@ final class AudioPlayout {
             stat.underruns += 1
             if emitConcealmentMarkers { out.append(Data()) }
             nextSequence += 1
+        }
+        // A closed block at or below nextSequence is rejected by the
+        // nextSequence test from now on; drop its marker so this set stays
+        // bounded by the reordering window.
+        if !closedBases.isEmpty {
+            closedBases = Set(closedBases.filter { $0 >= nextSequence })
         }
         return out
     }

@@ -66,11 +66,17 @@ final class AudioSource: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     func stop() {
-        stateLock.lock()
-        generation &+= 1
-        let running = stream
-        stream = nil
-        stateLock.unlock()
+        // Serialize with the capture callback queue: a callback already in
+        // flight finishes before stop() returns, and the generation bump
+        // prevents any later callback from delivering to the session.
+        var running: SCStream?
+        queue.sync {
+            stateLock.lock()
+            generation &+= 1
+            running = stream
+            stream = nil
+            stateLock.unlock()
+        }
         guard let running else { return }
         Task { try? await running.stopCapture() }
     }
@@ -81,14 +87,30 @@ final class AudioSource: NSObject, SCStreamOutput, SCStreamDelegate {
         // A retired stream can deliver buffered samples while stopCapture is
         // still in flight. Only the currently published stream may feed the
         // session; otherwise old audio can enter a new client's AudioPipe.
-        stateLock.lock(); let current = self.stream === stream; stateLock.unlock()
+        stateLock.lock()
+        let current = self.stream === stream
+        let gen = generation
+        stateLock.unlock()
         guard current else { return }
+        // Re-check immediately before the callback: stop() may have retired
+        // this stream while the sample was being validated.
+        stateLock.lock()
+        let stillCurrent = self.stream === stream && generation == gen
+        stateLock.unlock()
+        guard stillCurrent else { return }
         onAudio?(sampleBuffer)
     }
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {
-        stateLock.lock(); let current = self.stream === stream; stateLock.unlock()
+        stateLock.lock()
+        let current = self.stream === stream
+        let gen = generation
+        stateLock.unlock()
         guard current else { return }
+        stateLock.lock()
+        let stillCurrent = self.stream === stream && generation == gen
+        stateLock.unlock()
+        guard stillCurrent else { return }
         onError?(error)
     }
 }
