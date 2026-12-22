@@ -7,6 +7,7 @@
 # last build instead of the sources.
 #
 #   sh scripts/build-ui.sh                      # generate, then verify
+#   sh scripts/build-ui.sh --check              # verify only, writes nothing
 #   python3 scripts/gen-index-html.py --check   # verify only, writes nothing
 #
 # Freshness is decided by the generator, not by mtime: --check compares the bytes on
@@ -15,9 +16,22 @@
 #
 # The generator's exit codes are the three answers this script exists to separate:
 # 0 = the page on disk is what the sources build; 1 = the page is stale; 2 = the
-# sources cannot be built at all. Both failures print why and exit 1 here, because a
-# build that stops has to say which of the two happened.
+# sources cannot be built at all. With --check the generator's own code is returned
+# (nothing is written); otherwise both failures print why and exit 1 here, because
+# a build that stops has to say which of the two happened.
 set -u
+CHECK=0
+for arg in "$@"; do
+    case "$arg" in
+        --check) CHECK=1 ;;
+        -h|--help)
+            sed -n '2,12p' "$0"
+            exit 0 ;;
+        *)
+            echo "build-ui: unknown option: $arg" >&2
+            exit 2 ;;
+    esac
+done
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 PYTHONDONTWRITEBYTECODE=1
 export PYTHONDONTWRITEBYTECODE
@@ -32,6 +46,9 @@ fi
 if [ ! -f "$GEN" ]; then
     echo "build-ui: missing the generator: $GEN" >&2
     exit 1
+fi
+if [ "$CHECK" = 1 ]; then
+    exec "$PY" "$GEN" --check
 fi
 if [ ! -f "$PAGE" ]; then
     echo "build-ui: $PAGE does not exist: it is a generated, committed file; restore it or run" >&2

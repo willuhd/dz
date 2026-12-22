@@ -348,8 +348,9 @@ def main(argv):
             sys.stdout.write("gen-index-html: %s is up to date (%s)\n" % (rel, summary(args.ui_dir, page)))
         return 0
 
-    # write through a neighbour and rename, so a half-written page is impossible
-    tmp = args.out + ".tmp-%d" % os.getpid()
+    # write through a fixed neighbour and rename, so a half-written page is
+    # impossible and the Xcode shell phase can declare the temp path as an output
+    tmp = args.out + ".tmp"
     try:
         with open(tmp, "wb") as fh:
             fh.write(data)

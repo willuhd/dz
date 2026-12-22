@@ -162,6 +162,7 @@
 			);
 			outputPaths = (
 				"$(SRCROOT)/dz/index.html",
+				"$(SRCROOT)/dz/index.html.tmp",
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/sh;
