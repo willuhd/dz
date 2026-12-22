@@ -71,7 +71,7 @@ func toolDefs() -> [[String: Any]] {
         ["name": "key", "description": "Press one key with modifiers, for what typing cannot do: shortcuts, arrows, escape, function keys. Name the key where there is a name.", "inputSchema": obj(["acquisitionId": idProp, "key": ["type": "string", "description": "A key by name: return, escape, tab, space, delete, up, down, left, right, home, end, pageup, pagedown, f1 to f12, a-z, 0-9"], "code": ["type": "number", "description": "A raw macOS virtual key code, for a key with no name"], "shift": ["type": "boolean"], "ctrl": ["type": "boolean"], "alt": ["type": "boolean"], "cmd": ["type": "boolean", "description": "Command"], "fn": ["type": "boolean"], "char": ["type": "string", "description": "Post this text with the key, for a key that carries a character"], "holdMs": ["type": "number", "description": "How long to hold it. Default 300 ms in the background, 50 ms with a foreground grant."]], required: ["acquisitionId"])],
         ["name": "scroll", "description": "Scroll the target at a point. Positive dy scrolls the content up.", "inputSchema": obj(buttons.merging(["dx": ["type": "number"], "dy": ["type": "number"]]) { $1 }, required: ["acquisitionId"])],
         ["name": "drag", "description": "Press, move and release, for sliders, selections and drag-and-drop.", "inputSchema": obj(["acquisitionId": idProp, "wid": widProp, "fromX": ["type": "number"], "fromY": ["type": "number"], "toX": ["type": "number"], "toY": ["type": "number"], "from": atProp, "to": ["type": "string", "description": "The end point as 'x,y'"], "steps": ["type": "number"], "stepMs": ["type": "number"], "startHoldMs": ["type": "number"], "endHoldMs": ["type": "number"], "coordSpace": coordProp], required: ["acquisitionId"])],
-        ["name": "ax", "description": "The accessibility tree: exact controls, roles, positions and the actions each offers, which is cheaper and more reliable than pixels. One node per line, [index] ROLE \"title\" at x,y size w,h actions=..., and the first line says what was read: scope=app includes the menu bar, scope=window is that window only. The indexes belong to this reading; press resolves against it.", "inputSchema": obj(["acquisitionId": idProp, "wid": widProp, "depth": ["type": "number", "description": "How deep to walk. 8 by default"], "maxNodes": ["type": "number", "description": "Cap on nodes returned. 4000 by default"], "appRoot": ["type": "boolean", "description": "Read the whole app, menu bar included, even on a window lease"], "format": ["type": "string", "enum": ["text", "json"], "description": "text is one line per node; json puts the same nodes in structuredContent"]], required: ["acquisitionId"])],
+        ["name": "ax", "description": "The accessibility tree: exact controls, roles, positions and the actions each offers, which is cheaper and more reliable than pixels. One node per line, [index] ROLE \"title\" at x,y size w,h actions=..., and the first line says what was read: scope=app includes the menu bar, scope=window is that window only. The indexes belong to this reading; press resolves against it.", "inputSchema": obj(["acquisitionId": idProp, "wid": widProp, "depth": ["type": "number", "description": "How deep to walk. 8 by default"], "maxNodes": ["type": "number", "description": "Cap on nodes returned. 4000 by default"], "appRoot": ["type": "boolean", "description": "Read the whole app, menu bar included. Not available on a window lease"], "format": ["type": "string", "enum": ["text", "json"], "description": "text is one line per node; json puts the same nodes in structuredContent"]], required: ["acquisitionId"])],
         ["name": "press", "description": "Activate a control by the index ax printed. It acts on the node from that reading instead of walking again, so an open menu or a new window cannot renumber it out from under you; when the app has changed, call ax again. Guard it with expectRole or expectTitle: a guard that fails names the node the index actually is.", "inputSchema": obj(["acquisitionId": idProp, "index": ["type": "number", "description": "The index ax printed"], "expectRole": ["type": "string", "description": "The role you expect, such as AXButton"], "expectTitle": ["type": "string", "description": "Part of the title you expect"]], required: ["acquisitionId", "index"])],
         ["name": "request_foreground", "description": "Ask the user for the real pointer and keyboard, when the job truly needs the whole screen. It waits for a person to approve in the menubar and gives up after two minutes, and on approval every background lease is dropped. Do not call this for work you can do in the background.", "inputSchema": obj(["reason": ["type": "string", "description": "One line, shown with the request"], "coordSpace": coordProp, "agent": agentProp], required: [])],
         ["name": "terminal", "description": "A shell session on this Mac, alongside the pointer and keyboard. Open one, then write to it and read what came back; it keeps its state between calls, so a working directory or an interactive program survives. op=open returns a session id.", "inputSchema": obj(["op": ["type": "string", "enum": ["open", "write", "read", "resize", "close"], "description": "What to do"], "session": ["type": "string", "description": "Session id from open; the newest one is used if omitted"], "input": ["type": "string", "description": "Text to send, for write"], "cursor": ["type": "number", "description": "Where to read from; pass the cursor from the last read to get only new output"], "columns": ["type": "number"], "rows": ["type": "number"], "cwd": ["type": "string", "description": "Starting directory, for open"]], required: ["op"])],
@@ -195,13 +195,18 @@ final class MCPServer: NSObject {
     // InputGate, matching the single hardware pointer/focus.
     let controlQueue = DispatchQueue(label: "dz.control", qos: .userInitiated)
     let foregroundQueue = DispatchQueue(label: "dz.foreground", qos: .userInitiated)
+    /// Terminal I/O can block on a child that stops reading, so it gets its own
+    /// queue instead of wedging every control-plane call behind it.
+    let terminalQueue = DispatchQueue(label: "dz.terminal", qos: .userInitiated)
     private let leaseQueueLock = NSLock()
     private var leaseQueues: [String: DispatchQueue] = [:]
     private let controlTools: Set<String> = ["list_apps", "windows", "acquire", "release",
-                                             "foreground_status", "terminal", "files"]
+                                             "foreground_status", "files"]
     // "move" posts a real mouseMoved event and warps the cursor when the lease
-    // is foreground, so it is input like the rest of them.
-    private let inputTools: Set<String> = ["click", "type", "key", "scroll", "drag", "hover", "move"]
+    // is foreground, so it is input like the rest of them. "press" performs an
+    // accessibility action, so it shares the gate that serializes foreground
+    // preemption against desktop-mutating work.
+    private let inputTools: Set<String> = ["click", "type", "key", "scroll", "drag", "hover", "move", "press"]
     let connGate = DispatchSemaphore(value: 8)
     var onStateChange: (() -> Void)?
     private let iconLock = NSLock()
@@ -249,6 +254,8 @@ final class MCPServer: NSObject {
                     result = DzEngine.shared.dispatch(tool: name, params: args)
                 }
             }
+        } else if name == "terminal" {
+            terminalQueue.sync { result = DzEngine.shared.dispatch(tool: name, params: args) }
         } else if controlTools.contains(name) {
             controlQueue.sync { result = DzEngine.shared.dispatch(tool: name, params: args) }
         } else if let id = args["acquisitionId"] as? String, !id.isEmpty {
@@ -356,6 +363,9 @@ final class MCPServer: NSObject {
             return
         }
         guard let fd = Self.makeListener(port: port) else { return }
+        // Retire the old accept loop before replacing or closing its listener,
+        // so it cannot accept on a recycled fd or race the new loop.
+        let gen = bumpAcceptGeneration()
         let old = listenFd
         listenFd = fd
         self.port = port
@@ -365,7 +375,6 @@ final class MCPServer: NSObject {
         onStateChange?()
         if old >= 0 { shutdown(old, SHUT_RDWR); close(old) }
         let acceptQ = DispatchQueue(label: "dz.accept", qos: .userInitiated)
-        let gen = bumpAcceptGeneration()
         acceptQ.async { [weak self] in
             while let self = self {
                 let lfd = self.listenFd
@@ -387,6 +396,14 @@ final class MCPServer: NSObject {
                     if errno != EINTR { usleep(10000) }
                     continue
                 }
+                // Re-check after accept: a port change can retire this loop
+                // while accept was blocked, and the accepted fd belongs to the
+                // old listener rather than the new one.
+                if self.acceptGeneration != gen {
+                    close(cfd)
+                    self.connGate.signal()
+                    break
+                }
                 // A client that hangs up before we finish replying must not take the app with
                 // it: send(2) on such a socket raises SIGPIPE, whose default action is death.
                 var nosig: Int32 = 1
@@ -399,10 +416,10 @@ final class MCPServer: NSObject {
         }
     }
     func stop() {
+        bumpAcceptGeneration()          // retire the loop before the fd number can be reused
         let fd = listenFd
         listenFd = -1
         isRunning = false
-        bumpAcceptGeneration()          // retire the loop before the fd number can be reused
         if fd >= 0 { shutdown(fd, SHUT_RDWR); close(fd) }
         onStateChange?()
     }
@@ -500,8 +517,12 @@ final class MCPServer: NSObject {
         while true {
             guard let lineEnd = data.range(of: Data("\r\n".utf8), in: i..<data.endIndex) else { return nil }
             let line = String(decoding: data[i..<lineEnd.lowerBound], as: UTF8.self)
-            let token = line.split(separator: ";")[0].trimmingCharacters(in: .whitespaces)
-            guard let size = Int(token, radix: 16), size >= 0, size <= Self.maxBodyBytes else { return nil }
+            // An empty chunk-size line (or one starting with ';') has no first
+            // field; indexing [0] on split's result trapped before auth ran.
+            let parts = line.split(separator: ";", maxSplits: 1, omittingEmptySubsequences: false)
+            guard let first = parts.first else { return nil }
+            let token = first.trimmingCharacters(in: .whitespaces)
+            guard !token.isEmpty, let size = Int(token, radix: 16), size >= 0, size <= Self.maxBodyBytes else { return nil }
             if size == 0 { return out }                     // last chunk (trailers ignored)
             let start = lineEnd.upperBound
             guard size <= data.endIndex - start, data.endIndex - start - size >= 2 else { return nil }

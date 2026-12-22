@@ -31,7 +31,12 @@ final class TerminalSession {
     /// the oldest output instead of collapsing to the current size.
     private var totalWritten = 0
     private let lock = NSLock()
+    /// Serializes writes against close so a closed pty/pipe fd cannot be reused
+    /// underneath a write in progress.
+    private let ioLock = NSLock()
     private static let maxScrollback = 512 * 1024
+    /// A child that stops reading must not wedge the write forever.
+    private static let writeTimeout: TimeInterval = 2.0
     private var reader: DispatchSourceRead?
 
     init?(cwd: String? = nil, columns: Int = 100, rows: Int = 30) {
@@ -141,22 +146,46 @@ final class TerminalSession {
         append(Data(chunk[0..<n]))
     }
 
-    func write(_ text: String) {
-        guard let data = text.data(using: .utf8) else { return }
+    @discardableResult
+    func write(_ text: String) -> Bool {
+        guard let data = text.data(using: .utf8) else { return false }
+        ioLock.lock(); defer { ioLock.unlock() }
         if let stdinPipe {
-            try? stdinPipe.fileHandleForWriting.write(contentsOf: data)
-            return
+            return writeAll(data, to: stdinPipe.fileHandleForWriting.fileDescriptor)
         }
         let fd = currentMaster()
-        guard fd >= 0 else { return }
-        var sent = 0
+        guard fd >= 0 else { return false }
+        return writeAll(data, to: fd)
+    }
+
+    /// Writes in nonblocking mode with a bounded wait, so a child that stops
+    /// reading turns the call into an error instead of parking the caller.
+    private func writeAll(_ data: Data, to fd: Int32) -> Bool {
+        guard fd >= 0 else { return false }
+        let flags = fcntl(fd, F_GETFL, 0)
+        if flags >= 0 { _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK) }
         let bytes = [UInt8](data)
+        var sent = 0
+        let deadline = Date().addingTimeInterval(Self.writeTimeout)
         while sent < bytes.count {
-            let n = bytes.withUnsafeBufferPointer { Darwin.write(fd, $0.baseAddress! + sent, bytes.count - sent) }
+            let n = bytes.withUnsafeBytes { buffer in
+                Darwin.write(fd, buffer.baseAddress!.advanced(by: sent), bytes.count - sent)
+            }
             if n > 0 { sent += n; continue }
             if n < 0 && errno == EINTR { continue }
-            break
+            if n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) {
+                let remaining = deadline.timeIntervalSinceNow
+                if remaining <= 0 { return false }
+                var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+                let timeoutMs = Int32(max(1, min(remaining * 1000, 100)))
+                let ready = poll(&pfd, 1, timeoutMs)
+                if ready < 0 && errno == EINTR { continue }
+                if ready < 0 { return false }
+                continue
+            }
+            return false
         }
+        return true
     }
 
     func resize(columns: Int, rows: Int) {
@@ -186,6 +215,7 @@ final class TerminalSession {
     }
 
     func close() {
+        ioLock.lock(); defer { ioLock.unlock() }
         reader?.cancel()
         reader = nil
         if let process {

@@ -189,8 +189,16 @@ enum Files {
         return data
     }
 
+    /// Mutating operations may not resolve to the shared folder itself: writing
+    /// would put a temp file beside the root, and removing would delete the
+    /// folder every lease shares.
+    private static func rejectRoot(_ target: URL, _ relative: String) throws {
+        guard let root = root, target.path != root.path else { throw Failure.escaped(relative) }
+    }
+
     static func write(_ relative: String, data: Data) throws {
         let target = try resolve(relative)
+        try rejectRoot(target, relative)
         try FileManager.default.createDirectory(at: target.deletingLastPathComponent(),
                                                 withIntermediateDirectories: true)
         // Written beside the target and renamed, so a reader never sees half a
@@ -219,11 +227,14 @@ enum Files {
     }
 
     static func makeDirectory(_ relative: String) throws {
-        try FileManager.default.createDirectory(at: try resolve(relative), withIntermediateDirectories: true)
+        let target = try resolve(relative)
+        try rejectRoot(target, relative)
+        try FileManager.default.createDirectory(at: target, withIntermediateDirectories: true)
     }
 
     static func remove(_ relative: String) throws {
         let target = try resolve(relative)
+        try rejectRoot(target, relative)
         guard FileManager.default.fileExists(atPath: target.path) else { throw Failure.missing(relative) }
         do { try FileManager.default.removeItem(at: target) }
         catch { throw Failure.io(String(describing: error)) }
