@@ -68,7 +68,11 @@ final class Pacer {
     /// Frames handed over and not finished. Anything above zero means the wire
     /// is still carrying a frame.
     private var pendingFrames = 0
-    private var cancelled = false
+    /// Incremented by cancel(). Each send captures the generation it belongs
+    /// to; drains and their waits stop as soon as it no longer matches. A
+    /// shared bool here was undone by the next send(), which let an old
+    /// frame's drain resume sending and sleeping behind the new stream.
+    private var generation: UInt64 = 0
     /// Where the spreading happens. Serial, so datagrams reach the socket in the
     /// order they were encoded even though this is a second thread.
     private let wire = DispatchQueue(label: "dz.wire", qos: .userInteractive)
@@ -234,10 +238,10 @@ final class Pacer {
         for fragment in fragments { wireBytes += VideoPacket.headerSize + fragment.payload.count }
 
         lock.lock()
-        // A new frame means the wire is wanted again: cancelling drops what is
-        // in flight, not the pacer. A host that accepted a client after one left
-        // configures and sends again on the same session.
-        cancelled = false
+        // A send belongs to the generation current when it was handed over.
+        // cancel() only invalidates work already in flight; it does not
+        // disable the pacer for the next stream.
+        let generation = self.generation
         let now = DispatchTime.now().uptimeNanoseconds
         refillLocked()
         let covered = tokens >= Double(wireBytes)
@@ -263,12 +267,14 @@ final class Pacer {
 
         wire.async { [weak self] in
             self?.drain(fragments, sender: sender, spread: !covered,
-                        start: start, bytesPerSecond: bytesPerSecond)
+                        start: start, bytesPerSecond: bytesPerSecond,
+                        generation: generation)
         }
     }
 
     private func drain(_ fragments: [VideoPacket], sender: VideoSender,
-                       spread: Bool, start: UInt64, bytesPerSecond: Double) {
+                       spread: Bool, start: UInt64, bytesPerSecond: Double,
+                       generation: UInt64) {
         defer {
             lock.lock(); pendingFrames -= 1; lock.unlock()
         }
@@ -284,9 +290,9 @@ final class Pacer {
                 // wakeup does not push everything after it as well.
                 owed += Double(size) / bytesPerSecond
                 let due = start &+ UInt64(max(0, owed) * 1_000_000_000)
-                guard waitUntil(due) else { break }
+                guard waitUntil(due, generation: generation) else { break }
             }
-            guard !isCancelled else { break }
+            guard isCurrent(generation) else { break }
             sender.send(fragment)
             sentPackets += 1
             sentBytes += size
@@ -296,9 +302,9 @@ final class Pacer {
 
     /// Sleeps until the deadline, in slices, so a cancelled session is noticed
     /// inside one slice rather than at the end of a paced frame.
-    private func waitUntil(_ due: UInt64) -> Bool {
+    private func waitUntil(_ due: UInt64, generation: UInt64) -> Bool {
         while true {
-            if isCancelled { return false }
+            if !isCurrent(generation) { return false }
             let now = DispatchTime.now().uptimeNanoseconds
             guard due > now else { return true }
             let remaining = Double(due - now) / 1_000_000_000
@@ -309,9 +315,10 @@ final class Pacer {
         }
     }
 
-    private var isCancelled: Bool {
+    /// Whether the generation a drain was started in is still current.
+    private func isCurrent(_ generation: UInt64) -> Bool {
         lock.lock(); defer { lock.unlock() }
-        return cancelled
+        return self.generation == generation
     }
 
     /// Drops the rest of the frame on the wire. Called when the session goes
@@ -320,7 +327,9 @@ final class Pacer {
     /// delay the new stream's first keyframe.
     func cancel() {
         lock.lock()
-        cancelled = true
+        // Invalidate every drain already queued or sleeping. The next send()
+        // captures the new generation and is unaffected.
+        generation &+= 1
         // The wire is about to be idle; without this a new stream's first
         // frame would wait behind the abandoned frame's deadline.
         freeNanos = DispatchTime.now().uptimeNanoseconds
