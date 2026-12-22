@@ -124,8 +124,18 @@ final class AV1Decoder {
             if carry != nil {
                 var held = carry!
                 let retried = dav1d_send_data(context, &held)
-                dav1d_data_unref(&held)
-                if retried != Self.again { carry = nil }
+                if retried == Self.again {
+                    // dav1d did not consume the packet: EAGAIN leaves `in`
+                    // untouched. Keep the same reference in carry; unreffing
+                    // `held` here would leave carry dangling and double-free
+                    // it on the next retry or in reset()/deinit.
+                    carry = held
+                } else {
+                    // On success dav1d already unreffed `held` (so this is a
+                    // no-op); on a hard error the caller still owns its ref.
+                    dav1d_data_unref(&held)
+                    carry = nil
+                }
             }
             return frame
         }
