@@ -1,12 +1,12 @@
 #!/bin/sh
 # Render the dz panel page in a real WebKit and record what it looks like.
 #
-#   sh tools/ui-verify/harness/shoot.sh <ref|path> <out> [--dpr 1|2] [--only a,b]
+#   sh scripts/ui-verify/harness/shoot.sh <ref|path> <out> [--dpr 1|2] [--only a,b]
 #
-#   sh tools/ui-verify/harness/shoot.sh HEAD  .agents/tmp/verify/harness/before
-#   sh tools/ui-verify/harness/shoot.sh work  .agents/tmp/verify/harness/after
-#   sh tools/ui-verify/harness/shoot.sh 5309ac1 out/baseline-2x --dpr 2
-#   sh tools/ui-verify/harness/shoot.sh 5309ac1 out/one --only 17-inputs-remote
+#   sh scripts/ui-verify/harness/shoot.sh HEAD  .agents/tmp/verify/harness/before
+#   sh scripts/ui-verify/harness/shoot.sh work  .agents/tmp/verify/harness/after
+#   sh scripts/ui-verify/harness/shoot.sh 5309ac1 out/baseline-2x --dpr 2
+#   sh scripts/ui-verify/harness/shoot.sh 5309ac1 out/one --only 17-inputs-remote
 #
 # HEAD  renders git show HEAD:dz/index.html (the page as committed).
 # work  renders dz/index.html from the working tree - a GENERATED file, so run
@@ -32,7 +32,7 @@
 set -eu
 
 if [ "$#" -lt 2 ]; then
-  echo "usage: sh tools/ui-verify/harness/shoot.sh <HEAD|work|git-ref|path.html> <outdir> [--dpr 1|2] [--only a,b]" >&2
+  echo "usage: sh scripts/ui-verify/harness/shoot.sh <HEAD|work|git-ref|path.html> <outdir> [--dpr 1|2] [--only a,b]" >&2
   exit 2
 fi
 

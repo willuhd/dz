@@ -1,13 +1,13 @@
 #!/bin/sh
 # Per state, per element, per invariant property: what two pages render differently.
 #
-#   sh tools/ui-verify/tokens/renderdiff.sh <refA> <refB>
-#   sh tools/ui-verify/tokens/renderdiff.sh 5309ac1 5309ac1
+#   sh scripts/ui-verify/tokens/renderdiff.sh <refA> <refB>
+#   sh scripts/ui-verify/tokens/renderdiff.sh 5309ac1 5309ac1
 #        -> verdict (a) IDENTICAL, zero rows
-#   sh tools/ui-verify/tokens/renderdiff.sh 5309ac1 somedir/u1-only.html \
-#        --expect tools/ui-verify/tokens/expect-u1.tsv
+#   sh scripts/ui-verify/tokens/renderdiff.sh 5309ac1 somedir/u1-only.html \
+#        --expect scripts/ui-verify/tokens/expect-u1.tsv
 #        -> verdict (b) EXPECTED: exactly the rows the file lists, nothing else
-#   sh tools/ui-verify/tokens/renderdiff.sh 5309ac1 work
+#   sh scripts/ui-verify/tokens/renderdiff.sh 5309ac1 work
 #        -> verdict (c) UNEXPECTED: whatever nobody listed
 #
 # "work" is the generated dz/index.html: build it first (sh scripts/build-ui.sh runs

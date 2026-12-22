@@ -2,11 +2,11 @@
 # ===========================================================================
 # dz UI leanness (a1b) -- one table per ref, so "much leaner" is a number.
 #
-#   sh tools/ui-verify/lean/lean.sh HEAD            measure the "before" ref
-#   sh tools/ui-verify/lean/lean.sh work            measure the page on disk
-#   sh tools/ui-verify/lean/lean.sh compare         HEAD vs work, delta per row
-#   sh tools/ui-verify/lean/lean.sh compare A B     any two refs, delta = B - A
-#   sh tools/ui-verify/lean/lean.sh list TAG [REF]  dump the set behind a row;
+#   sh scripts/ui-verify/lean/lean.sh HEAD            measure the "before" ref
+#   sh scripts/ui-verify/lean/lean.sh work            measure the page on disk
+#   sh scripts/ui-verify/lean/lean.sh compare         HEAD vs work, delta per row
+#   sh scripts/ui-verify/lean/lean.sh compare A B     any two refs, delta = B - A
+#   sh scripts/ui-verify/lean/lean.sh list TAG [REF]  dump the set behind a row;
 #                                                  TAG is px, classes, built,
 #                                                  dead, colours, css-bodies,
 #                                                  js-shapes, js-px, font-size,

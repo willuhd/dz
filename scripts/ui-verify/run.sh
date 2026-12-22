@@ -1,12 +1,12 @@
 #!/bin/sh
 # dz ui-verify: run the instruments that need no argument, one summary line each.
 #
-#   sh tools/ui-verify/run.sh                # the page on disk (work)
-#   sh tools/ui-verify/run.sh --ref HEAD     # the pinned baseline, git show 5309ac1:dz/index.html
-#   sh tools/ui-verify/run.sh --ref 5309ac1  # any git ref (a page PATH drops lean)
-#   sh tools/ui-verify/run.sh --out DIR      # where logs, builds and run dirs land
-#   sh tools/ui-verify/run.sh --all          # also the 22-state shoot/compare pair and the render diff
-#   sh tools/ui-verify/run.sh --quiet        # the summary lines only
+#   sh scripts/ui-verify/run.sh                # the page on disk (work)
+#   sh scripts/ui-verify/run.sh --ref HEAD     # the pinned baseline, git show 5309ac1:dz/index.html
+#   sh scripts/ui-verify/run.sh --ref 5309ac1  # any git ref (a page PATH drops lean)
+#   sh scripts/ui-verify/run.sh --out DIR      # where logs, builds and run dirs land
+#   sh scripts/ui-verify/run.sh --all          # also the 22-state shoot/compare pair and the render diff
+#   sh scripts/ui-verify/run.sh --quiet        # the summary lines only
 #
 # What runs, and what is skipped:
 #   probes    68 assertions in a real WKWebView     --ref
@@ -125,7 +125,7 @@ judged podtest "$code" yes \
 # ---- lean: counts, no verdict of its own. It reads git refs and dz/index.html,
 # not an arbitrary page, so a path ref gets no table.
 if [ -f "$REF" ]; then
-  mark lean SKIP "counts a tree, not a page: sh tools/ui-verify/lean/lean.sh compare $BASELINE work"
+  mark lean SKIP "counts a tree, not a page: sh scripts/ui-verify/lean/lean.sh compare $BASELINE work"
 else
   started=$(now)
   "$DIR/lean/lean.sh" compare "$BASELINE" "$REF" > "$LOGS/lean.log" 2>&1
@@ -164,8 +164,8 @@ if [ "$ALL" = 1 ]; then
   judged tokens "$code" yes \
     "$(printf '%s   %ss   log: %s' "${verdict:-no verdict}" "$(( $(now) - started ))" "$LOGS/tokens.log")"
 else
-  mark tokens SKIP "needs two pages: sh tools/ui-verify/tokens/renderdiff.sh $BASELINE $REF"
-  mark harness SKIP "needs a destination: sh tools/ui-verify/harness/shoot.sh $REF $OUT_ROOT/harness/$REF"
+  mark tokens SKIP "needs two pages: sh scripts/ui-verify/tokens/renderdiff.sh $BASELINE $REF"
+  mark harness SKIP "needs a destination: sh scripts/ui-verify/harness/shoot.sh $REF $OUT_ROOT/harness/$REF"
 fi
 
 printf 'summary   %s   (%s refused, %s red)\n' \

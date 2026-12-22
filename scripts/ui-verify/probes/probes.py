@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """dz ui probes: the gate that turns 'nothing was lost' into a verdict.
 
-    sh tools/ui-verify/probes/probes.sh HEAD
-    sh tools/ui-verify/probes/probes.sh work
-    sh tools/ui-verify/probes/probes.sh dz/index.html
-    sh tools/ui-verify/probes/probes.sh 5309ac1
+    sh scripts/ui-verify/probes/probes.sh HEAD
+    sh scripts/ui-verify/probes/probes.sh work
+    sh scripts/ui-verify/probes/probes.sh dz/index.html
+    sh scripts/ui-verify/probes/probes.sh 5309ac1
 
 "work" is the generated dz/index.html: build it first (scripts/gen-index-html.py,
 which scripts/build-ui.sh runs and re-checks) or this scores a stale page.
@@ -331,7 +331,7 @@ def main(argv):
         print("BLOCKED fixtures: h0's %s cannot be imported (%s)" % (FIXTURE_SOURCE, FIXTURE_IMPORT_ERROR))
         return 1
     if not os.path.exists(PROBE):
-        print("BLOCKED instrument: %s is not built (run sh tools/ui-verify/probes/probes.sh)" % PROBE)
+        print("BLOCKED instrument: %s is not built (run sh scripts/ui-verify/probes/probes.sh)" % PROBE)
         return 1
 
     html, meta = resolve(args.ref)

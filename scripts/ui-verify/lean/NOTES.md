@@ -1,10 +1,10 @@
 # UI leanness — how to measure "much leaner" (a1b)
 
-    sh tools/ui-verify/lean/lean.sh HEAD            # the "before" ref (5309ac1)
-    sh tools/ui-verify/lean/lean.sh work            # the candidate on disk
-    sh tools/ui-verify/lean/lean.sh compare         # HEAD vs work, delta per row
-    sh tools/ui-verify/lean/lean.sh compare A B     # any two refs, delta = B - A
-    sh tools/ui-verify/lean/lean.sh list TAG [REF]  # the set behind a row
+    sh scripts/ui-verify/lean/lean.sh HEAD            # the "before" ref (5309ac1)
+    sh scripts/ui-verify/lean/lean.sh work            # the candidate on disk
+    sh scripts/ui-verify/lean/lean.sh compare         # HEAD vs work, delta per row
+    sh scripts/ui-verify/lean/lean.sh compare A B     # any two refs, delta = B - A
+    sh scripts/ui-verify/lean/lean.sh list TAG [REF]  # the set behind a row
                           TAG: px classes built dead colours css-bodies
                                js-shapes js-px font-size gap border-radius
 

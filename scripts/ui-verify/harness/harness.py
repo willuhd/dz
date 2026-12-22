@@ -2,8 +2,8 @@
 """dz UI harness: render dz/index.html in a real WebKit, one PNG plus machine
 readable geometry and animation records per state.
 
-    sh tools/ui-verify/harness/shoot.sh HEAD  .agents/tmp/verify/harness/before
-    sh tools/ui-verify/harness/shoot.sh work  .agents/tmp/verify/harness/after
+    sh scripts/ui-verify/harness/shoot.sh HEAD  .agents/tmp/verify/harness/before
+    sh scripts/ui-verify/harness/shoot.sh work  .agents/tmp/verify/harness/after
 
 "work" is the generated dz/index.html: build it first (scripts/build-ui.sh runs
 scripts/gen-index-html.py and re-checks) or this shoots the last build.
@@ -75,7 +75,7 @@ JS_FIELD_STATE = open(os.path.join(HERE, "js", "field-state.js")).read()
 JS_SET_FIELD = open(os.path.join(HERE, "js", "set-field-value.js")).read()
 JS_FIND_HAIRLINES = open(os.path.join(HERE, "js", "find-hairlines.js")).read()
 
-# The 2x renderer: a WKWebView with pageZoom 2, built from tools/wk2x.swift.
+# The 2x renderer: a WKWebView with pageZoom 2, built from scripts/ui-verify/harness/tools/wk2x.swift.
 # WebDriver cannot set devicePixelRatio and this Mac has no Retina display, so
 # this is the only way to rasterise the panel at two device pixels per CSS pixel.
 WK2X_SOURCE = os.path.join(HERE, "tools", "wk2x.swift")
@@ -280,7 +280,7 @@ class Safari:
 # --------------------------------------------------------------------------
 
 def repo_root():
-    # tools/ui-verify/harness -> the checkout
+    # scripts/ui-verify/harness -> the checkout
     return os.path.abspath(os.path.join(HERE, "..", "..", ".."))
 
 

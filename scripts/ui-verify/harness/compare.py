@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Compare two harness runs by numbers.
 
-    sh tools/ui-verify/harness/compare.sh .agents/tmp/verify/harness/before \
+    sh scripts/ui-verify/harness/compare.sh .agents/tmp/verify/harness/before \
                                          .agents/tmp/verify/harness/after
 
 Reads states.json from both runs and prints only what changed, per state, per

@@ -1,10 +1,10 @@
 #!/bin/sh
 # dz pod test: the shipped container, asserted.
 #
-#   sh tools/ui-verify/podtest/run.sh HEAD     # the pinned baseline: git show 5309ac1:dz/index.html
-#   sh tools/ui-verify/podtest/run.sh work     # the working-tree dz/index.html
-#   sh tools/ui-verify/podtest/run.sh <path>   # any HTML file
-#   sh tools/ui-verify/podtest/run.sh <ref>    # any git ref (git show <ref>:dz/index.html)
+#   sh scripts/ui-verify/podtest/run.sh HEAD     # the pinned baseline: git show 5309ac1:dz/index.html
+#   sh scripts/ui-verify/podtest/run.sh work     # the working-tree dz/index.html
+#   sh scripts/ui-verify/podtest/run.sh <path>   # any HTML file
+#   sh scripts/ui-verify/podtest/run.sh <ref>    # any git ref (git show <ref>:dz/index.html)
 #
 # "work" is the generated dz/index.html: build it first - "sh scripts/build-ui.sh",
 # which dz's own Xcode target runs as a "Generate dz/index.html" phase before the

@@ -5,15 +5,15 @@ but not the container: not the NSPopover, not PopoverVC's clamp, not the popover
 not the way the page is sized by the view that displays it. This runs the page in the
 thing that actually ships.
 
-    sh tools/ui-verify/podtest/run.sh HEAD     # git show 5309ac1:dz/index.html
-    sh tools/ui-verify/podtest/run.sh work     # the working-tree dz/index.html
-    sh tools/ui-verify/podtest/run.sh <path>   # any HTML file
-    sh tools/ui-verify/podtest/run.sh <ref>    # any git ref (git show <ref>:dz/index.html)
+    sh scripts/ui-verify/podtest/run.sh HEAD     # git show 5309ac1:dz/index.html
+    sh scripts/ui-verify/podtest/run.sh work     # the working-tree dz/index.html
+    sh scripts/ui-verify/podtest/run.sh <path>   # any HTML file
+    sh scripts/ui-verify/podtest/run.sh <ref>    # any git ref (git show <ref>:dz/index.html)
 
 Exits 0 only when every assertion passes. Prints `PASS`/`FAIL` per assertion, a `NOTE` line
 per state with the measured numbers, and one `SUMMARY`.
 
-    sh tools/ui-verify/podtest/selftest.sh [HEAD|path|ref]   # does the gate actually fail?
+    sh scripts/ui-verify/podtest/selftest.sh [HEAD|path|ref]   # does the gate actually fail?
 
 ## What is real, and what is not
 

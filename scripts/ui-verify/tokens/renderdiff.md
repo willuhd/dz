@@ -1,6 +1,6 @@
 # renderdiff - the acceptance instrument for the rewrite
 
-    sh tools/ui-verify/tokens/renderdiff.sh <refA> <refB> [--expect FILE] [--options]
+    sh scripts/ui-verify/tokens/renderdiff.sh <refA> <refB> [--expect FILE] [--options]
 
 Refs are what `shoot.sh` takes: a git ref (`5309ac1`, `HEAD`), `work` for
 `dz/index.html` (generated: build it first, see below), or a path to a page.

@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """renderdiff - what two pages render differently, per state, per element, per property.
 
-    sh tools/ui-verify/tokens/renderdiff.sh <refA> <refB>
-    sh tools/ui-verify/tokens/renderdiff.sh <refA> <refB> --expect expect-u1.tsv
-    sh tools/ui-verify/tokens/renderdiff.sh 5309ac1 5309ac1 --states 02,04
+    sh scripts/ui-verify/tokens/renderdiff.sh <refA> <refB>
+    sh scripts/ui-verify/tokens/renderdiff.sh <refA> <refB> --expect expect-u1.tsv
+    sh scripts/ui-verify/tokens/renderdiff.sh 5309ac1 5309ac1 --states 02,04
 
 "work" is the generated dz/index.html: build it first (scripts/build-ui.sh runs
 scripts/gen-index-html.py and re-checks it). It refuses a page it cannot render as
@@ -49,7 +49,7 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(HERE, "..", "..", ".."))
-HARNESS_DIR = os.path.join(REPO, "tools", "ui-verify", "harness")
+HARNESS_DIR = os.path.join(REPO, "scripts", "ui-verify", "harness")
 # Outputs are scratch, never source: diff.json/diff.tsv land in the output root.
 OUT_ROOT = os.environ.get("UI_VERIFY_OUT") or os.path.join(REPO, ".agents", "tmp", "verify")
 sys.path.insert(0, HARNESS_DIR)

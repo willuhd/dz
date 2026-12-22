@@ -16,9 +16,9 @@ the same fixture server, with the same bridge stub - so a drag here is a drag of
 that page. What this host does not have is the NSPopover's glass and arrow; a
 window resize can stand in for the popover's (--resize-at).
 
-    sh tools/ui-verify/harness/drag.sh HEAD   # the page as committed
-    sh tools/ui-verify/harness/drag.sh work   # the working-tree dz/index.html
-    sh tools/ui-verify/harness/drag.sh HEAD --trigger push --row "Frame rate"
+    sh scripts/ui-verify/harness/drag.sh HEAD   # the page as committed
+    sh scripts/ui-verify/harness/drag.sh work   # the working-tree dz/index.html
+    sh scripts/ui-verify/harness/drag.sh HEAD --trigger push --row "Frame rate"
 
 --trigger none    no state change during the drag: the control.
 --trigger refresh refresh(false) with the fixture unchanged. On a page where the

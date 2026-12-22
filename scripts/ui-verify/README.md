@@ -52,12 +52,12 @@ its result as its first line. Each instrument says so in its own `--help`/README
 
 ## Quick start
 
-    sh tools/ui-verify/run.sh                 # probe gate + pod test + leanness, on `work`
-    sh tools/ui-verify/run.sh --ref HEAD      # the same, on the pinned baseline
-    sh tools/ui-verify/run.sh --ref 5309ac1   # any git ref, HEAD or work (a page PATH drops lean:
+    sh scripts/ui-verify/run.sh                 # probe gate + pod test + leanness, on `work`
+    sh scripts/ui-verify/run.sh --ref HEAD      # the same, on the pinned baseline
+    sh scripts/ui-verify/run.sh --ref 5309ac1   # any git ref, HEAD or work (a page PATH drops lean:
                                               # it counts a tree, not a page)
-    sh tools/ui-verify/run.sh --all           # + the 22-state render harness and the two-page diff
-    sh tools/ui-verify/run.sh --out DIR       # wherever the outputs should land
+    sh scripts/ui-verify/run.sh --all           # + the 22-state render harness and the two-page diff
+    sh scripts/ui-verify/run.sh --out DIR       # wherever the outputs should land
 
 `run.sh` prints one line per instrument. `PASS` / `FAIL` are verdicts (the second is
 a real red, which the baseline produces by design), `REFUSED` means the instrument
@@ -67,13 +67,13 @@ produced a verdict, 1 when something refused; a red verdict is not a refusal.
 
 Each instrument also still runs on its own, with the arguments it always had:
 
-    sh tools/ui-verify/probes/probes.sh   work            # 68 assertions
-    sh tools/ui-verify/podtest/run.sh     work            # 30 assertions in a real NSPopover
-    sh tools/ui-verify/lean/lean.sh       compare 5309ac1 HEAD
-    sh tools/ui-verify/harness/shoot.sh   work .agents/tmp/verify/harness/after
-    sh tools/ui-verify/harness/compare.sh .agents/tmp/verify/harness/before \
+    sh scripts/ui-verify/probes/probes.sh   work            # 68 assertions
+    sh scripts/ui-verify/podtest/run.sh     work            # 30 assertions in a real NSPopover
+    sh scripts/ui-verify/lean/lean.sh       compare 5309ac1 HEAD
+    sh scripts/ui-verify/harness/shoot.sh   work .agents/tmp/verify/harness/after
+    sh scripts/ui-verify/harness/compare.sh .agents/tmp/verify/harness/before \
                                           .agents/tmp/verify/harness/after
-    sh tools/ui-verify/tokens/renderdiff.sh 5309ac1 work
+    sh scripts/ui-verify/tokens/renderdiff.sh 5309ac1 work
 
 ## The instruments, one line each
 
@@ -93,14 +93,14 @@ README wins and this file is wrong.
 
 ## 1 · probes — the gate (68 assertions)
 
-    sh tools/ui-verify/probes/probes.sh HEAD        # the baseline: git show 5309ac1:dz/index.html
-    sh tools/ui-verify/probes/probes.sh work        # the working-tree dz/index.html
-    sh tools/ui-verify/probes/probes.sh <path>      # any HTML file
-    sh tools/ui-verify/probes/probes.sh <ref>       # any git ref
-    sh tools/ui-verify/probes/probes.sh work --only K1,A3    # a subset
-    python3 tools/ui-verify/probes/selftest.py      # does the gate actually fail?
-    python3 tools/ui-verify/probes/detail.py work   # the measurement behind each K verdict
-    python3 tools/ui-verify/probes/judge_checks.py work      # raw bridge traffic, no verdicts
+    sh scripts/ui-verify/probes/probes.sh HEAD        # the baseline: git show 5309ac1:dz/index.html
+    sh scripts/ui-verify/probes/probes.sh work        # the working-tree dz/index.html
+    sh scripts/ui-verify/probes/probes.sh <path>      # any HTML file
+    sh scripts/ui-verify/probes/probes.sh <ref>       # any git ref
+    sh scripts/ui-verify/probes/probes.sh work --only K1,A3    # a subset
+    python3 scripts/ui-verify/probes/selftest.py      # does the gate actually fail?
+    python3 scripts/ui-verify/probes/detail.py work   # the measurement behind each K verdict
+    python3 scripts/ui-verify/probes/judge_checks.py work      # raw bridge traffic, no verdicts
 
 **What it is.** A real WKWebView (the engine the popover uses), 380pt wide, loading
 the page over a fixture server that answers `/api/state`, driven by a staged probe
@@ -151,12 +151,12 @@ the end; a change voids the verdict and exits 3.
 
 ## 2 · harness — what the page renders (22 states)
 
-    sh tools/ui-verify/harness/shoot.sh HEAD .agents/tmp/verify/harness/before
-    sh tools/ui-verify/harness/shoot.sh work .agents/tmp/verify/harness/after
-    sh tools/ui-verify/harness/compare.sh .agents/tmp/verify/harness/before \
+    sh scripts/ui-verify/harness/shoot.sh HEAD .agents/tmp/verify/harness/before
+    sh scripts/ui-verify/harness/shoot.sh work .agents/tmp/verify/harness/after
+    sh scripts/ui-verify/harness/compare.sh .agents/tmp/verify/harness/before \
                                          .agents/tmp/verify/harness/after
-    sh tools/ui-verify/harness/shoot.sh 5309ac1 .agents/tmp/verify/harness/head-2x --dpr 2
-    sh tools/ui-verify/harness/shoot.sh 5309ac1 out/one --only 17-inputs-remote
+    sh scripts/ui-verify/harness/shoot.sh 5309ac1 .agents/tmp/verify/harness/head-2x --dpr 2
+    sh scripts/ui-verify/harness/shoot.sh 5309ac1 out/one --only 17-inputs-remote
 
 **What it is.** 22 fixture states in a real WebKit, each with a PNG at the page's
 own size, plus `states.json`: every named element's rect, 21 computed properties,
@@ -210,11 +210,11 @@ processes from reaping each other's Safari.
 
 ## 3 · tokens — do two pages render the same (the acceptance instrument)
 
-    sh tools/ui-verify/tokens/renderdiff.sh <refA> <refB> [--expect FILE] [--options]
-    sh tools/ui-verify/tokens/renderdiff.sh 5309ac1 5309ac1        # (a) IDENTICAL
-    sh tools/ui-verify/tokens/renderdiff.sh 5309ac1 candidate.html \
-         --expect tools/ui-verify/tokens/expect-u1.tsv             # (b) EXPECTED
-    sh tools/ui-verify/tokens/renderdiff.sh 5309ac1 work           # (c) UNEXPECTED
+    sh scripts/ui-verify/tokens/renderdiff.sh <refA> <refB> [--expect FILE] [--options]
+    sh scripts/ui-verify/tokens/renderdiff.sh 5309ac1 5309ac1        # (a) IDENTICAL
+    sh scripts/ui-verify/tokens/renderdiff.sh 5309ac1 candidate.html \
+         --expect scripts/ui-verify/tokens/expect-u1.tsv             # (b) EXPECTED
+    sh scripts/ui-verify/tokens/renderdiff.sh 5309ac1 work           # (c) UNEXPECTED
 
 **What it is.** Nothing is a second browser stack: h0's harness supplies the
 browser, the fixtures and the bridge stub. One fixture server per page, one browser
@@ -265,10 +265,10 @@ Exit 3 is a refusal, never a verdict.
 
 ## 4 · podtest — the shipped container, asserted
 
-    sh tools/ui-verify/podtest/run.sh HEAD          # the baseline page
-    sh tools/ui-verify/podtest/run.sh work          # the working-tree page
-    sh tools/ui-verify/podtest/run.sh <path|ref>    # any page
-    sh tools/ui-verify/podtest/selftest.sh [HEAD|path|ref]   # does the gate actually fail?
+    sh scripts/ui-verify/podtest/run.sh HEAD          # the baseline page
+    sh scripts/ui-verify/podtest/run.sh work          # the working-tree page
+    sh scripts/ui-verify/podtest/run.sh <path|ref>    # any page
+    sh scripts/ui-verify/podtest/selftest.sh [HEAD|path|ref]   # does the gate actually fail?
 
 **What it is.** A real `NSPopover` wired the way `dz/AppDelegate.swift` wires it,
 running the **real `PopoverVC` compiled from `dz/MenuUI.swift` at run time**, a real
@@ -324,11 +324,11 @@ met.
 
 ## 5 · lean — leanness counts
 
-    sh tools/ui-verify/lean/lean.sh HEAD             # the baseline ref
-    sh tools/ui-verify/lean/lean.sh work             # the page on disk
-    sh tools/ui-verify/lean/lean.sh compare          # HEAD vs work, delta per row
-    sh tools/ui-verify/lean/lean.sh compare A B      # any two refs, delta = B - A
-    sh tools/ui-verify/lean/lean.sh list TAG [REF]   # the set behind a row
+    sh scripts/ui-verify/lean/lean.sh HEAD             # the baseline ref
+    sh scripts/ui-verify/lean/lean.sh work             # the page on disk
+    sh scripts/ui-verify/lean/lean.sh compare          # HEAD vs work, delta per row
+    sh scripts/ui-verify/lean/lean.sh compare A B      # any two refs, delta = B - A
+    sh scripts/ui-verify/lean/lean.sh list TAG [REF]   # the set behind a row
 
 **What it is.** One table per ref, every row a count of something you can go and
 look at: lines, CSS rules, classes defined and built, px values, font sizes, gaps,
@@ -378,7 +378,7 @@ rumour.
 | need | which instruments | note |
 |---|---|---|
 | `safaridriver` + a Safari with **Settings → Developer → "Allow remote automation and external agents"** | harness, tokens | one Safari instance per run, reaped by the run; a lock file keeps two runs apart |
-| `xcrun swiftc` (Xcode command line tools) | probes (the staged WKWebView driver, `probes/probe.swift`), harness `--dpr 2` (`harness/tools/wk2x.swift`), podtest (the host) | compiled on demand into the output root, and rebuilt when a source is newer |
+| `xcrun swiftc` (Xcode command line tools) | probes (the staged WKWebView driver, `probes/probe.swift`), harness `--dpr 2` (`scripts/ui-verify/harness/tools/wk2x.swift`), podtest (the host) | compiled on demand into the output root, and rebuilt when a source is newer |
 | a real display and a real window | podtest | the NSPopover is shown for ~20s and the clamp comes from that screen's `visibleFrame` |
 | a 1x Mac (this one: 1920×1080, no Retina) | harness | why `--dpr 2` exists at all: `pageZoom`, not a Retina panel |
 | `python3` | all of them | standard library only |

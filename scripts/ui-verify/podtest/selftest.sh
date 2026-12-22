@@ -1,8 +1,8 @@
 #!/bin/sh
 # Does the gate actually fail? Three mutated pages, three expected verdicts.
 #
-#   sh tools/ui-verify/podtest/selftest.sh HEAD          # mutate the baseline page
-#   sh tools/ui-verify/podtest/selftest.sh <path|ref>
+#   sh scripts/ui-verify/podtest/selftest.sh HEAD          # mutate the baseline page
+#   sh scripts/ui-verify/podtest/selftest.sh <path|ref>
 #
 # The mutated pages and their logs are output: they go to the scratch output root
 # (.agents/tmp/verify/podtest/selftest by default, override with UI_VERIFY_OUT).

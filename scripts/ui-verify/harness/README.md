@@ -4,19 +4,19 @@ Renders the panel page in a real WebKit and writes, per state, a PNG plus the
 numbers behind it, so "before" and "after" can be compared by measurement
 instead of by opinion.
 
-    sh tools/ui-verify/harness/shoot.sh HEAD  .agents/tmp/verify/harness/before
-    sh tools/ui-verify/harness/shoot.sh work  .agents/tmp/verify/harness/after
-    sh tools/ui-verify/harness/compare.sh .agents/tmp/verify/harness/before \
+    sh scripts/ui-verify/harness/shoot.sh HEAD  .agents/tmp/verify/harness/before
+    sh scripts/ui-verify/harness/shoot.sh work  .agents/tmp/verify/harness/after
+    sh scripts/ui-verify/harness/compare.sh .agents/tmp/verify/harness/before \
                                           .agents/tmp/verify/harness/after
 
     (.agents/tmp/verify is the default output root; --out / UI_VERIFY_OUT moves it.
      A relative <out> is relative to the checkout, so keep it out of the tree.)
 
-    sh tools/ui-verify/harness/shoot.sh 5309ac1 out/head-2x --dpr 2
-    sh tools/ui-verify/harness/shoot.sh 5309ac1 out/one  --only 17-inputs-remote
+    sh scripts/ui-verify/harness/shoot.sh 5309ac1 out/head-2x --dpr 2
+    sh scripts/ui-verify/harness/shoot.sh 5309ac1 out/one  --only 17-inputs-remote
 
-    sh tools/ui-verify/harness/drag.sh HEAD   # one slow slider drag, move by move
-    sh tools/ui-verify/harness/drag.sh work --row "Frame rate" --trigger push
+    sh scripts/ui-verify/harness/drag.sh HEAD   # one slow slider drag, move by move
+    sh scripts/ui-verify/harness/drag.sh work --row "Frame rate" --trigger push
 
 `HEAD` is `git show HEAD:dz/index.html`; `work` is `dz/index.html` from the
 working tree. Both modes are read-only. Nothing here edits `dz/**`.
@@ -28,8 +28,8 @@ for debugging. A full 1x run is ~100 s; the 2x run is ~30 s.
 Because `dz/index.html` is frozen for writes, the writer's page can be shot
 directly - the first argument is also a path or any git ref:
 
-    sh tools/ui-verify/harness/shoot.sh path/to/candidate.html out/candidate
-    sh tools/ui-verify/harness/shoot.sh 5309ac1 out/baseline
+    sh scripts/ui-verify/harness/shoot.sh path/to/candidate.html out/candidate
+    sh scripts/ui-verify/harness/shoot.sh 5309ac1 out/baseline
 
 A full 1x run takes ~100 s (the input states are slow on purpose: every control
 is driven in its own document, with a real pointer and a wait for the transition
@@ -217,7 +217,7 @@ never get written down.
 
 A verdict from a moving instrument is not a verdict, so the run hashes its own
 files (`harness.py`, `fixtures.py`, `compare.py`, `shoot.sh`, `js/*`,
-`tools/*.swift`) at the start and again at the end, and records
+`scripts/ui-verify/harness/tools/*.swift`) at the start and again at the end, and records
 `harness.instrumentChangedDuringRun`. If that list is not empty, the run is a
 mixture of two versions and its numbers should not be trusted.
 
@@ -388,13 +388,13 @@ hairline in every 1x PNG is heavier than the real panel's. WebDriver cannot set
 devicePixelRatio and this Mac has no Retina display, so the only way to see the
 shipped rasterisation is to ask WebKit itself.
 
-`tools/wk2x.swift` is a ~200-line WKWebView host, compiled on demand into
+`scripts/ui-verify/harness/tools/wk2x.swift` is a ~200-line WKWebView host, compiled on demand into
 `.agents/tmp/verify/harness/wk2x`. It loads the same served page from the same fixture server, sets
 `pageZoom = 2` in a 760 pt view (so the page lays out in 380 CSS px, the
 popover's own width), and reports `window.devicePixelRatio == 2` from inside the
 page. The PNG is 760 px wide, two device pixels per CSS pixel.
 
-    sh tools/ui-verify/harness/shoot.sh 5309ac1 out/head-2x --dpr 2
+    sh scripts/ui-verify/harness/shoot.sh 5309ac1 out/head-2x --dpr 2
 
 What it changes, measured (5309ac1, the same states):
 
@@ -470,15 +470,15 @@ click is atomic (press and release in one call), and a synthetic DOM event does
 not enter WebKit's own slider code. So the reported slider bug - "you drag and
 the thumb stops halfway" - was outside every instrument here.
 
-`drag.sh` is a second host, `tools/dragdrive.swift`: a real WKWebView fed real
+`drag.sh` is a second host, `scripts/ui-verify/harness/tools/dragdrive.swift`: a real WKWebView fed real
 NSEvents through the window's responder chain, with the button held down between
 moves. It loads the same materialised page and the same fixture state as
 `shoot.sh`, and reads the page after every move:
 
-    sh tools/ui-verify/harness/drag.sh HEAD
-    sh tools/ui-verify/harness/drag.sh work --row "Frame rate" --trigger push
-    sh tools/ui-verify/harness/drag.sh HEAD --trigger refresh --expect lost
-    sh tools/ui-verify/harness/drag.sh work --resize-at 20 --resize-height 520
+    sh scripts/ui-verify/harness/drag.sh HEAD
+    sh scripts/ui-verify/harness/drag.sh work --row "Frame rate" --trigger push
+    sh scripts/ui-verify/harness/drag.sh HEAD --trigger refresh --expect lost
+    sh scripts/ui-verify/harness/drag.sh work --resize-at 20 --resize-height 520
 
 The first argument is `HEAD` (`git show HEAD:dz/index.html`), `work`
 (`dz/index.html`, generated - run `sh scripts/build-ui.sh` first), a git ref or

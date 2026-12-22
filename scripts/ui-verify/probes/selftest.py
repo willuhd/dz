@@ -11,8 +11,8 @@ Two pages are generated from the baseline (git show 5309ac1:dz/index.html):
                         the rest stay PASS, which is what makes a green run mean
                         something.
 
-    python3 tools/ui-verify/probes/selftest.py            # both halves
-    python3 tools/ui-verify/probes/selftest.py --fixed    # only the 14
+    python3 scripts/ui-verify/probes/selftest.py            # both halves
+    python3 scripts/ui-verify/probes/selftest.py --fixed    # only the 14
 
 The three generated pages and their logs are output, not instrument, so they go
 to the scratch output root (.agents/tmp/verify/probes/selftest by default,

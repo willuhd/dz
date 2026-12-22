@@ -1,7 +1,7 @@
 # known-broken: the 14 items a rewrite must not preserve
 
 Owner: a3b (probe runner). Source: U3's measured list, passed verbatim by lead.
-The gate is `tools/ui-verify/probes/probes.sh <ref>`. Every id below must print
+The gate is `scripts/ui-verify/probes/probes.sh <ref>`. Every id below must print
 `FAIL` against HEAD (`git show 5309ac1:dz/index.html`) and `PASS` against a page
 that has been fixed. An id that passes on HEAD cannot tell before from after.
 

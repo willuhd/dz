@@ -1,9 +1,9 @@
 # probes — the gate
 
-    sh tools/ui-verify/probes/probes.sh HEAD      # the baseline, git show 5309ac1:dz/index.html
-    sh tools/ui-verify/probes/probes.sh work      # the working-tree dz/index.html
-    sh tools/ui-verify/probes/probes.sh path/to/candidate.html   # any file
-    sh tools/ui-verify/probes/probes.sh <git-ref>  # any ref: git show <ref>:dz/index.html
+    sh scripts/ui-verify/probes/probes.sh HEAD      # the baseline, git show 5309ac1:dz/index.html
+    sh scripts/ui-verify/probes/probes.sh work      # the working-tree dz/index.html
+    sh scripts/ui-verify/probes/probes.sh path/to/candidate.html   # any file
+    sh scripts/ui-verify/probes/probes.sh <git-ref>  # any ref: git show <ref>:dz/index.html
 
 68 probes (14 known-broken + 45 invariants + 9 board defects), ~50 s. Two runs on the
 same ref are byte-identical. On the current page:
@@ -52,7 +52,7 @@ assert the old value, so a rewrite is free to make the change.
 
 ## Proof that a green line means something
 
-    python3 tools/ui-verify/probes/selftest.py
+    python3 scripts/ui-verify/probes/selftest.py
 
 Three runs, each generated from the baseline by string edits, all in `selftest/`:
 

@@ -1,10 +1,10 @@
 #!/bin/sh
 # dz ui probes: the gate that turns "nothing was lost" into a verdict.
 #
-#   sh tools/ui-verify/probes/probes.sh HEAD     # the pinned baseline, git show 5309ac1:dz/index.html
-#   sh tools/ui-verify/probes/probes.sh work     # the working-tree dz/index.html
-#   sh tools/ui-verify/probes/probes.sh <path>   # any HTML file
-#   sh tools/ui-verify/probes/probes.sh <ref>    # any git ref (git show <ref>:dz/index.html)
+#   sh scripts/ui-verify/probes/probes.sh HEAD     # the pinned baseline, git show 5309ac1:dz/index.html
+#   sh scripts/ui-verify/probes/probes.sh work     # the working-tree dz/index.html
+#   sh scripts/ui-verify/probes/probes.sh <path>   # any HTML file
+#   sh scripts/ui-verify/probes/probes.sh <ref>    # any git ref (git show <ref>:dz/index.html)
 #
 # Prints one line per probe (PASS <id> / FAIL <id> <reason>), then "N pass, M fail",
 # then how many of the 14 known-broken items (known-broken.md) failed.
