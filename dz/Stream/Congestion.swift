@@ -220,7 +220,16 @@ final class Congestion {
         // above the 0.5 ceiling - which still leaves the encoder two thirds of
         // the budget rather than the whole of it and the redundancy besides.
         let forData = budget / (1 + overhead(keyframe: false))
-        return max(100_000, Int((forData / 10_000).rounded()) * 10_000)
+        // Round to 10 kbps for a stable encoder target, but the profile is a
+        // ceiling: encoder plus parity may never exceed the wire budget. The
+        // old 100 kbps floor could push a 100 kbps profile to 100 kbps of
+        // video plus parity - 150 kbps on the wire - when the profile itself
+        // was the whole budget. The floor is capped at the data share, and
+        // the result is clamped to it so rounding up cannot cross the budget.
+        let dataBudget = Int(forData)
+        let rounded = Int((forData / 10_000).rounded()) * 10_000
+        let floor = min(100_000, dataBudget)
+        return max(0, min(max(floor, rounded), dataBudget))
     }
 
     /// Whether the difference is worth rebuilding the encoder for.
