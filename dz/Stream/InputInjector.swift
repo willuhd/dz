@@ -23,6 +23,7 @@ final class InputInjector {
     /// nothing on the host. A HID system source is what makes a synthetic
     /// event indistinguishable from the keyboard's own.
     private let source = CGEventSource(stateID: .hidSystemState)
+    private let stateLock = NSLock()
 
     /// Click state has to be carried on the event, or every click is a single
     /// click: a double click is the same down and up with a count of two.
@@ -31,6 +32,7 @@ final class InputInjector {
     private var lastClickPoint = CGPoint.zero
     /// Buttons currently down, so a drag posts the right dragged event type.
     private var heldButtons: Set<UInt32> = []
+    private var heldKeys: Set<UInt16> = []
     /// Fractional relative motion carried between events; macOS delta fields
     /// are integers, so dropping the remainder loses slow movement.
     private var fractionalDX: Double = 0
@@ -90,6 +92,7 @@ final class InputInjector {
     // MARK: - dispatch
 
     func inject(_ event: InputEvent) {
+        stateLock.lock(); defer { stateLock.unlock() }
         let event = Self.sanitised(event)
         switch event.kind {
         case .mouseMove, .mouseDrag:
@@ -121,8 +124,45 @@ final class InputInjector {
         case .gesture:
             injectGesture(event)
         case .keyDown, .keyUp, .flagsChanged:
+            if event.kind == .keyDown { heldKeys.insert(event.code) }
+            if event.kind == .keyUp { heldKeys.remove(event.code) }
             injectKey(event)
         }
+    }
+
+    /// Releases anything still held when the peer goes away, so a disconnect
+    /// mid-drag or mid-key does not leave the host stuck.
+    func reset() {
+        stateLock.lock(); defer { stateLock.unlock() }
+        let point = currentCursorLocation()
+        for raw in heldButtons {
+            let button = CGMouseButton(rawValue: raw) ?? .left
+            let type: CGEventType
+            switch button {
+            case .right: type = .rightMouseUp
+            case .center: type = .otherMouseUp
+            default: type = .leftMouseUp
+            }
+            if let cg = CGEvent(mouseEventSource: source, mouseType: type,
+                                mouseCursorPosition: point, mouseButton: button) {
+                tag(cg)
+                cg.post(tap: .cghidEventTap)
+            }
+        }
+        for code in heldKeys {
+            if let cg = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(code), keyDown: false) {
+                cg.flags = []
+                tag(cg)
+                cg.post(tap: .cghidEventTap)
+            }
+        }
+        heldButtons.removeAll()
+        heldKeys.removeAll()
+        clickCount = 1
+        lastClickTime = .distantPast
+        lastClickPoint = .zero
+        fractionalDX = 0
+        fractionalDY = 0
     }
 
     /// Relative motion moves the host cursor by the integer delta and also

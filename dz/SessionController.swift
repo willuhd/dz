@@ -33,6 +33,8 @@ final class SessionController: NSObject {
     /// Held separately so closing never has to message a window that AppKit
     /// has already taken apart.
     private(set) var streamView: StreamView?
+    /// Serializes teardown against the next bind/connect without blocking main.
+    private let teardownGroup = DispatchGroup()
     /// The last shape the stream reported, so leaving fullscreen can refit the
     /// restored window to the picture that is actually arriving.
     private var currentStreamSize = NSSize(width: 16, height: 16)
@@ -155,6 +157,16 @@ final class SessionController: NSObject {
 
     func startHosting(settings: StreamSettings, displayID: CGDirectDisplayID = CGMainDisplayID()) {
         guard role == nil else { return }
+        if teardownGroup.wait(timeout: .now()) == .timedOut {
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                guard let self else { return }
+                self.teardownGroup.wait()
+                DispatchQueue.main.async {
+                    self.startHosting(settings: settings, displayID: displayID)
+                }
+            }
+            return
+        }
         lastError = nil
         hostState = nil
         sessionGeneration &+= 1
@@ -164,9 +176,9 @@ final class SessionController: NSObject {
             // cycle: stop() cleared the property and nothing was ever released.
             session.onStateChange = { [weak self, weak session] in
                 DispatchQueue.main.async {
-                    guard let session else { return }
-                    self?.hostState = session.state
-                    self?.onChange?()
+                    guard let self, let session, self.host === session else { return }
+                    self.hostState = session.state
+                    self.onChange?()
                 }
             }
             host = session
@@ -197,17 +209,21 @@ final class SessionController: NSObject {
         if let hostID { HostStore.shared.touch(hostID) }
         guard !address.trimmingCharacters(in: .whitespaces).isEmpty else {
             lastError = "Enter the other Mac's address first"
+            activeHostID = nil
+            activeProfileName = nil
             onChange?()
             return
         }
         let clean = (try? settings.validated()) ?? settings
         sessionGeneration &+= 1
         let generation = sessionGeneration
+        let teardown = teardownGroup
         // The connect goes off the main thread: a name that resolves but never
         // answers would otherwise hold the menubar and the panel until the
         // kernel gave up. The session itself is built on main, because its view
         // is AppKit.
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            teardown.wait()
             do {
                 let channel = try Self.connectChannel(host: address, port: 47901)
                 DispatchQueue.main.async {
@@ -221,6 +237,8 @@ final class SessionController: NSObject {
             } catch {
                 DispatchQueue.main.async {
                     guard let self, self.sessionGeneration == generation else { return }
+                    self.activeHostID = nil
+                    self.activeProfileName = nil
                     self.present(error, title: "Could not connect")
                 }
             }
@@ -270,9 +288,9 @@ final class SessionController: NSObject {
             let session = try ClientSession(settings: settings, channel: channel)
             session.onStateChange = { [weak self, weak session] in
                 DispatchQueue.main.async {
-                    guard let session else { return }
-                    self?.hostState = session.hostState
-                    self?.onChange?()
+                    guard let self, let session, self.client === session else { return }
+                    self.hostState = session.currentHostState()
+                    self.onChange?()
                 }
             }
             // A display switch or a resolution change changes the shape of
@@ -284,7 +302,7 @@ final class SessionController: NSObject {
             }
             client = session
             role = .client
-            startStatsWatch()
+            startStatsWatch(client: session)
             session.beginReading()
             let generation = sessionGeneration
             // Wait for the host's first state off the main thread so opening
@@ -302,6 +320,8 @@ final class SessionController: NSObject {
             }
         } catch {
             channel.close()
+            activeHostID = nil
+            activeProfileName = nil
             present(error, title: "Could not connect")
         }
     }
@@ -525,13 +545,12 @@ final class SessionController: NSObject {
     /// the panel reads. The window title is left as the app's own "dz": the
     /// profile name and rates it used to draw there were debug output, not a
     /// title, and rewriting it every second was work nobody needed.
-    private func startStatsWatch() {
+    private func startStatsWatch(client: ClientSession) {
         statsTimer?.cancel()
         let timer = DispatchSource.makeTimerSource(queue: DispatchQueue(label: "dz.stats"))
         timer.schedule(deadline: .now() + 1, repeating: 1)
-        timer.setEventHandler { [weak self] in
-            guard let self, let client = self.client else { return }
-            client.noteSecond()
+        timer.setEventHandler { [weak client] in
+            client?.noteSecond()
         }
         timer.resume()
         statsTimer = timer
@@ -561,10 +580,15 @@ final class SessionController: NSObject {
         pointerTouchBarButton = nil
         NSApp.setActivationPolicy(.accessory)
         onChange?()
-        guard stoppingHost != nil || stoppingClient != nil else { return }
+        guard stoppingHost != nil || stoppingClient != nil else {
+            if wait { teardownGroup.wait() }
+            return
+        }
+        teardownGroup.enter()
         let teardown = {
             stoppingHost?.stop()
             stoppingClient?.stop()
+            self.teardownGroup.leave()
         }
         if wait || Thread.isMainThread == false {
             teardown()

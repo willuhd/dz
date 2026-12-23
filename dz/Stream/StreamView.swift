@@ -291,7 +291,8 @@ final class StreamView: NSView {
         NotificationCenter.default.removeObserver(self)
         removeInputTap()
         removeKeyFallback()
-        // Never leave the pointer hidden behind us.
+        // Never leave a button down or the pointer hidden behind us.
+        releaseHeldButtons()
         pointerCapture = .free
         onInput = nil
         stateLock.lock()
@@ -600,8 +601,7 @@ final class StreamView: NSView {
             pipeline = try device.makeRenderPipelineState(descriptor: descriptor)
         } catch {
             // Saying so is the difference between a black window and a
-            // diagnosable one: a transient failure used to be permanent and
-            // silent, because nothing ever tried again.
+            // diagnosable one. Renderer setup is attempted once.
             NSLog("dz: render pipeline failed: %@", String(describing: error))
             pipeline = nil
         }
@@ -903,10 +903,12 @@ final class StreamView: NSView {
 
     @objc private func windowResignedKey(_ notification: Notification) {
         if pointerCapture == .locked { pointerCapture = .free }
+        else { releaseHeldButtons() }
     }
 
     @objc private func applicationResignedActive(_ notification: Notification) {
         if pointerCapture == .locked { pointerCapture = .free }
+        else { releaseHeldButtons() }
     }
 
     /// Where the picture actually sits inside the view.
