@@ -37,6 +37,8 @@ final class InputInjector {
     /// are integers, so dropping the remainder loses slow movement.
     private var fractionalDX: Double = 0
     private var fractionalDY: Double = 0
+    private var fractionalScrollX: Double = 0
+    private var fractionalScrollY: Double = 0
 
     /// Coordinates arrive normalised to the session area, 0...1.
     private var screenBounds: CGRect
@@ -163,6 +165,8 @@ final class InputInjector {
         lastClickPoint = .zero
         fractionalDX = 0
         fractionalDY = 0
+        fractionalScrollX = 0
+        fractionalScrollY = 0
     }
 
     /// Relative motion moves the host cursor by the integer delta and also
@@ -186,7 +190,14 @@ final class InputInjector {
         fractionalDY -= dy
         if event.kind == .mouseMove, dx == 0, dy == 0 { return }
         let current = currentCursorLocation()
-        let location = clamped(CGPoint(x: current.x + dx, y: current.y + dy))
+        // Keep the host cursor off the screen's extreme edges while locked:
+        // reaching the top or bottom reveals the host menubar/Dock over a
+        // fullscreen game. Deltas still reach the game at the boundary.
+        let inset = min(8, min(screenBounds.width, screenBounds.height) / 4)
+        let safe = screenBounds.insetBy(dx: inset, dy: inset)
+        let target = CGPoint(x: current.x + dx, y: current.y + dy)
+        let location = CGPoint(x: min(max(target.x, safe.minX), max(safe.minX, safe.maxX)),
+                               y: min(max(target.y, safe.minY), max(safe.minY, safe.maxY)))
         let type: CGEventType = event.kind == .mouseDrag ? dragType(for: event.code) : .mouseMoved
         post(type: type, at: location, button: button(for: event.code), event: event,
              deltaX: Int64(dx), deltaY: Int64(dy))
@@ -281,8 +292,17 @@ final class InputInjector {
     /// A trackpad scroll carries a phase and, after the fingers lift, a
     /// momentum phase that the system continues on its own.
     private func injectScroll(_ event: InputEvent) {
+        // Trackpad deltas are fractional and the packed wire quantises them to
+        // quarter pixels; truncating each event to Int32 loses slow horizontal
+        // scrolling entirely. Carry the remainder between events.
+        fractionalScrollX += event.dx
+        fractionalScrollY += event.dy
+        let dx = fractionalScrollX.rounded(.towardZero)
+        let dy = fractionalScrollY.rounded(.towardZero)
+        fractionalScrollX -= dx
+        fractionalScrollY -= dy
         guard let cg = CGEvent(scrollWheelEvent2Source: source, units: .pixel, wheelCount: 2,
-                               wheel1: Int32(event.dy), wheel2: Int32(event.dx), wheel3: 0) else { return }
+                               wheel1: Int32(dy), wheel2: Int32(dx), wheel3: 0) else { return }
         cg.location = event.pointerConfined ? currentCursorLocation() : point(event.x, event.y)
         cg.flags = CGEventFlags(rawValue: event.flags)
         if event.continuous {
