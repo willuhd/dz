@@ -27,6 +27,7 @@ enum TransportError: Error, CustomStringConvertible {
 
 /// One-way video sender. Fire and forget: a datagram that is lost is lost.
 final class VideoSender {
+    private let lock = NSLock()
     private var fd: Int32 = -1
     private var to = sockaddr_in()
 
@@ -53,6 +54,7 @@ final class VideoSender {
     }
 
     func send(_ packet: VideoPacket) {
+        lock.lock(); defer { lock.unlock() }
         guard fd >= 0 else { return }
         let datagram = packet.encoded()
         datagram.withUnsafeBytes { raw in
@@ -69,6 +71,7 @@ final class VideoSender {
     func send(_ packets: [VideoPacket]) { for packet in packets { send(packet) } }
 
     func close() {
+        lock.lock(); defer { lock.unlock() }
         if fd >= 0 { Darwin.close(fd); fd = -1 }
     }
 
@@ -77,6 +80,9 @@ final class VideoSender {
 
 /// One-way video receiver.
 final class VideoReceiver {
+    /// Guarded by `lock`: receive() holds it across recv, so close() waits
+    /// for the in-flight recv to return instead of closing the fd under it.
+    private let lock = NSLock()
     private var fd: Int32 = -1
 
     init(port: UInt16) throws {
@@ -113,6 +119,7 @@ final class VideoReceiver {
     private var appliedTimeout: TimeInterval = -1
 
     func receive(timeout: TimeInterval) -> VideoPacket? {
+        lock.lock(); defer { lock.unlock() }
         guard fd >= 0 else { return nil }
         if timeout != appliedTimeout {
             var tv = timeval(tv_sec: Int(timeout), tv_usec: Int32((timeout - floor(timeout)) * 1_000_000))
@@ -129,6 +136,7 @@ final class VideoReceiver {
     }
 
     func close() {
+        lock.lock(); defer { lock.unlock() }
         if fd >= 0 { Darwin.close(fd); fd = -1 }
     }
 
