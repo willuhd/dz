@@ -230,7 +230,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         // Leaving through the app menu or the Dock takes the same teardown path
         // as the panel's Quit: stop the session, release capture/audio, then
         // close shells and the server.
-        SessionController.shared.stop()
+        SessionController.shared.stop(wait: true)
         // Shells outlive the app otherwise, holding a pty and a thread with no
         // one left to read it.
         TerminalStore.shared.closeAll()

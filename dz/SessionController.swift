@@ -288,11 +288,20 @@ final class SessionController: NSObject {
             role = .client
             startStatsWatch()
             session.beginReading()
-            let initial = session.waitForInitialHostState(timeout: 1.0)
-            let initialSize = Self.initialStreamSize(settings: settings, hostState: initial)
-            showWindow(for: session.view, size: initialSize)
-            session.start()
-            onChange?()
+            let generation = sessionGeneration
+            // Wait for the host's first state off the main thread so opening
+            // a session never freezes the panel.
+            DispatchQueue.global(qos: .userInitiated).async { [weak self, weak session] in
+                guard let self, let session else { return }
+                let initial = session.waitForInitialHostState(timeout: 1.0)
+                let initialSize = Self.initialStreamSize(settings: settings, hostState: initial)
+                DispatchQueue.main.async {
+                    guard self.sessionGeneration == generation, self.client === session else { return }
+                    self.showWindow(for: session.view, size: initialSize)
+                    session.start()
+                    self.onChange?()
+                }
+            }
         } catch {
             channel.close()
             present(error, title: "Could not connect")
@@ -530,12 +539,12 @@ final class SessionController: NSObject {
         statsTimer = timer
     }
 
-    func stop() {
+    func stop(wait: Bool = false) {
         sessionGeneration &+= 1
         statsTimer?.cancel()
         statsTimer = nil
-        host?.stop()
-        client?.stop()
+        let stoppingHost = host
+        let stoppingClient = client
         host = nil
         client = nil
         role = nil
@@ -554,6 +563,16 @@ final class SessionController: NSObject {
         pointerTouchBarButton = nil
         NSApp.setActivationPolicy(.accessory)
         onChange?()
+        guard stoppingHost != nil || stoppingClient != nil else { return }
+        let teardown = {
+            stoppingHost?.stop()
+            stoppingClient?.stop()
+        }
+        if wait || Thread.isMainThread == false {
+            teardown()
+        } else {
+            DispatchQueue.global(qos: .userInitiated).async(execute: teardown)
+        }
     }
 
     private func present(_ error: Error, title: String) {
