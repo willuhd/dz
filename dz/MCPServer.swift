@@ -670,16 +670,18 @@ final class MCPServer: NSObject {
                 let p32 = Int32(clamping: pid)
                 let w32 = wid.flatMap { $0 > 0 && $0 <= Int(UInt32.max) ? UInt32($0) : nil }
                 controlQueue.sync {
-                    let victims = SessionStore.shared.sessions().filter {
-                        $0.pid == p32 && (w32 == nil || $0.wid == w32)
+                    InputGate.shared.withLock {
+                        let victims = SessionStore.shared.sessions().filter {
+                            $0.pid == p32 && (w32 == nil || $0.wid == w32)
+                        }
+                        let hadForeground = victims.contains { $0.scope == .foreground }
+                        SessionStore.shared.free(pid: p32, wid: w32)
+                        for s in victims {
+                            dropSessionCaches(s.id)
+                            self.dropLeaseQueue(s.id)
+                        }
+                        if hadForeground { ForegroundCoordinator.shared.stopUnderGate() }
                     }
-                    let hadForeground = victims.contains { $0.scope == .foreground }
-                    SessionStore.shared.free(pid: p32, wid: w32)
-                    for s in victims {
-                        dropSessionCaches(s.id)
-                        self.dropLeaseQueue(s.id)
-                    }
-                    if hadForeground { ForegroundCoordinator.shared.stop() }
                 }
                 onStateChange?()
             }

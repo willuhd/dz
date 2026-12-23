@@ -322,6 +322,11 @@ final class ForegroundCoordinator {
     }
 
     func stop() {
+        InputGate.shared.withLock { stopUnderGate() }
+    }
+
+    /// Caller is already holding InputGate.
+    func stopUnderGate() {
         HumanInputMonitor.shared.stop()
         lock.lock()
         guard let a = active else { lock.unlock(); return }
@@ -368,6 +373,12 @@ final class ForegroundCoordinator {
 
     /// Ends the grant when the presented id (or token) is the grant's own.
     func release(id: String) -> Bool {
+        InputGate.shared.withLock {
+            releaseUnderGate(id: id)
+        }
+    }
+
+    private func releaseUnderGate(id: String) -> Bool {
         lock.lock()
         let v = id.lowercased()
         guard let a = active,
