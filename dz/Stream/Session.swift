@@ -2410,11 +2410,6 @@ final class ClientSession {
         let silent = idle > patience || gatedFor > 2
         let hostFps = hostStats?.fps ?? 0
         let producing = hostFps > 0.5
-        let drops = framesDropped
-        let gated = gatedFrames
-        let shown = framesPresented
-        let resetNumber = videoResets + 1
-        let backoffUsed = recoveryBackoff
         if silent, due, producing {
             nextRecoveryAt = now.addingTimeInterval(recoveryBackoff)
             recoveryBackoff = min(recoveryBackoff * 2, 4)
@@ -2586,10 +2581,29 @@ final class ClientSession {
                 stateLock.unlock()
             }
         } catch {
-            stateLock.lock(); framesDropped += 1; stateLock.unlock()
-            // A refused frame means the reference chain is broken.
-            self.considerRecovery()
+            recoverFromDecodeError()
         }
+    }
+
+    /// A refused frame means the reference chain is broken now, not when the
+    /// stream later goes quiet. Reset the decoder and assembler and ask for a
+    /// keyframe immediately, keeping the recovery backoff.
+    private func recoverFromDecodeError() {
+        decoder.reset()
+        assembler.reset()
+        seenGaps = 0
+        awaitingKeyframe = true
+        awaitingSince = Date()
+        let now = Date()
+        stateLock.lock()
+        framesDropped += 1
+        if now >= nextRecoveryAt {
+            nextRecoveryAt = now.addingTimeInterval(recoveryBackoff)
+            recoveryBackoff = min(recoveryBackoff * 2, 4)
+            videoResets += 1
+        }
+        stateLock.unlock()
+        requestFreshFrame()
     }
 
     func stop() {

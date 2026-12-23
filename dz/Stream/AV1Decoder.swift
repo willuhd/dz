@@ -23,6 +23,7 @@ final class AV1Decoder {
         case send(Int32)
         case picture(Int32)
         case buffer
+        case queueOverflow
 
         var description: String {
             switch self {
@@ -30,6 +31,7 @@ final class AV1Decoder {
             case .send(let c): return "dav1d_send_data failed: " + String(c)
             case .picture(let c): return "dav1d_get_picture failed: " + String(c)
             case .buffer: return "could not copy the decoded picture"
+            case .queueOverflow: return "decoder packet queue overflow"
             }
         }
     }
@@ -40,6 +42,10 @@ final class AV1Decoder {
     private var context: OpaquePointer?
     /// A packet dav1d declined to consume, retried once it has room.
     private var carry: Dav1dData?
+    /// Packets waiting for room in dav1d. Bounded so a stalled decoder
+    /// surfaces as an error and a keyframe request instead of silent loss.
+    private var pending: [Data] = []
+    private static let maxPending = 8
 
     private var pool: CVPixelBufferPool?
     private var pooledWidth = 0
@@ -70,6 +76,7 @@ final class AV1Decoder {
     func reset() {
         guard let context else { return }
         dav1d_flush(context)
+        pending.removeAll()
         if carry != nil {
             var held = carry!
             dav1d_data_unref(&held)
@@ -80,23 +87,25 @@ final class AV1Decoder {
     /// Pushes one packet and returns a decoded frame if one came out.
     func decode(_ packet: Data) throws -> CVPixelBuffer? {
         guard let context else { return nil }
+        guard pending.count < Self.maxPending else {
+            throw DecodeError.queueOverflow
+        }
+        pending.append(packet)
 
         // Take anything already finished, and retry a held packet while there
         // is room for it.
         if let frame = try drain(context) { return frame }
-        if carry != nil {
-            // Still busy: sending now is what dav1d answers with EINVAL. The
-            // input is dropped rather than queued, because a queue is latency.
-            return nil
-        }
+        if carry != nil { return nil }
+        guard !pending.isEmpty else { return nil }
+        let next = pending.removeFirst()
 
         var data = Dav1dData()
-        guard let raw = dav1d_data_create(&data, packet.count) else {
+        guard let raw = dav1d_data_create(&data, next.count) else {
             throw DecodeError.send(-1)
         }
-        packet.withUnsafeBytes { source in
+        next.withUnsafeBytes { source in
             if let base = source.baseAddress {
-                UnsafeMutableRawPointer(raw).copyMemory(from: base, byteCount: packet.count)
+                UnsafeMutableRawPointer(raw).copyMemory(from: base, byteCount: next.count)
             }
         }
 
