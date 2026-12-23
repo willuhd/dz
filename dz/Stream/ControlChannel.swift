@@ -150,7 +150,10 @@ final class ControlChannel {
     private func setNoDelay(_ fd: Int32) {
         var nodelay: Int32 = 1
         setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, socklen_t(MemoryLayout<Int32>.size))
-        var tv = timeval(tv_sec: 2, tv_usec: 0)
+        // A peer that stops reading must not hold the serial write queue for
+        // seconds. Half a second is generous for one control frame; a timeout
+        // retires the connection and queued writes then fail fast.
+        var tv = timeval(tv_sec: 0, tv_usec: 500_000)
         setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
         if keepalive { setKeepalive(fd) }
     }
@@ -346,19 +349,14 @@ final class ControlChannel {
         guard fd >= 0 else { then?(false); return }
         defer { Darwin.close(fd) }
         var sent = 0
-        var retries = 0
         while sent < bytes.count {
             let n = bytes.withUnsafeBufferPointer { ptr in
                 Darwin.send(fd, ptr.baseAddress! + sent, bytes.count - sent, 0)
             }
-            if n > 0 { sent += n; retries = 0; continue }
+            if n > 0 { sent += n; continue }
             if n < 0 && errno == EINTR { continue }
-            if n < 0, errno == EAGAIN || errno == EWOULDBLOCK, retries < 3 {
-                // The socket is full but the connection is alive; waiting a
-                // moment is better than leaving a half written frame behind.
-                retries += 1
-                continue
-            }
+            // A timeout or full socket means the peer is not reading. Retrying
+            // in place just multiplies the stall, so close the connection.
             // Stopping mid frame would make the peer read the next message as
             // the tail of this one and drop the session as corrupt, so the
             // connection ends here instead.
@@ -395,9 +393,9 @@ final class ControlChannel {
                 let generation = connectionGeneration
                 buffer.append(contentsOf: chunk[0..<n])
                 var corrupted = false
-                let messages = ControlFraming.drain(&buffer, corrupted: &corrupted)
+                let frames = ControlFraming.takeFrames(&buffer, corrupted: &corrupted)
                 lock.unlock()
-                for message in messages {
+                for body in frames {
                     // A reconnect can install a new connection and clear the
                     // buffer while these messages are being delivered. Verify
                     // this reader still owns the connection before handing
@@ -406,7 +404,9 @@ final class ControlChannel {
                     let current = connFd == fd && connectionGeneration == generation
                     lock.unlock()
                     guard current else { return }
-                    onMessage?(message)
+                    if let message = ControlFraming.decode(body) {
+                        onMessage?(message)
+                    }
                 }
                 if corrupted {
                     NSLog("dz: control stream is corrupt; dropping the client")

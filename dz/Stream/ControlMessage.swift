@@ -470,20 +470,21 @@ enum ControlFraming {
         return out
     }
 
-    /// Pulls complete messages out of the buffer.
+    /// Pulls complete frame bodies out of the buffer without decoding them,
+    /// so a large JSON clipboard body is decoded outside the channel lock.
     ///
     /// A length that cannot be right means the stream is no longer the stream we
     /// are reading, so it is reported rather than skipped: walking on and
     /// hoping would take an unbounded amount of memory and never recover.
-    static func drain(_ buffer: inout Data, corrupted: inout Bool) -> [ControlMessage] {
-        var messages: [ControlMessage] = []
+    static func takeFrames(_ buffer: inout Data, corrupted: inout Bool) -> [Data] {
+        var frames: [Data] = []
         while buffer.count >= 4 {
             let head = [UInt8](buffer.prefix(4))
             let length = Int(UInt32(head[0]) << 24 | UInt32(head[1]) << 16 | UInt32(head[2]) << 8 | UInt32(head[3]))
             guard length > 0, length <= ControlFraming.maxFrameBytes else {
                 corrupted = true
                 buffer.removeAll()
-                return messages
+                return frames
             }
             guard buffer.count >= 4 + length else { break }
             // Data indices are not zero-based once anything has been removed,
@@ -491,22 +492,29 @@ enum ControlFraming {
             let start = buffer.startIndex
             let body = buffer.subdata(in: (start + 4)..<(start + 4 + length))
             buffer.removeFirst(4 + length)
-            if body.first == InputEvent.packedMagic {
-                if let event = InputEvent.unpack([UInt8](body.dropFirst())[...]) { messages.append(.input(event)) }
-                continue
-            }
-            if body.first == audioMagic {
-                messages.append(.audio(Data(body.dropFirst())))
-                continue
-            }
-            if body.first == ClipboardPayload.packedMagic {
-                if let payload = ClipboardPayload(packed: body) { messages.append(.clipboard(payload)) }
-                continue
-            }
-            if let message = try? JSONDecoder().decode(ControlMessage.self, from: body) {
-                messages.append(message)
-            }
+            frames.append(body)
         }
-        return messages
+        return frames
+    }
+
+    static func decode(_ body: Data) -> ControlMessage? {
+        if body.first == InputEvent.packedMagic {
+            guard let event = InputEvent.unpack([UInt8](body.dropFirst())[...]) else { return nil }
+            return .input(event)
+        }
+        if body.first == audioMagic {
+            return .audio(Data(body.dropFirst()))
+        }
+        if body.first == ClipboardPayload.packedMagic {
+            guard let payload = ClipboardPayload(packed: body) else { return nil }
+            return .clipboard(payload)
+        }
+        return try? JSONDecoder().decode(ControlMessage.self, from: body)
+    }
+
+    /// Pulls complete messages out of the buffer. Kept for tests and callers
+    /// that already hold the whole frame in memory.
+    static func drain(_ buffer: inout Data, corrupted: inout Bool) -> [ControlMessage] {
+        takeFrames(&buffer, corrupted: &corrupted).compactMap(decode)
     }
 }
