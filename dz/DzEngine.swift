@@ -404,7 +404,7 @@ final class DzEngine {
                                      "owner": w["owner"] as! String, "layer": layer,
                                      "kind": kind, "onscreen": intVal(w["onscreen"]),
                                      "bounds": bounds]
-            if let wid = w["wid"] as? Int, let title = windowTitle(wid: UInt32(wid)) { d["title"] = title }
+            if let title = w["title"] as? String, !title.isEmpty { d["title"] = title }
             return d
         }
         let payload: [String: Any] = ["windows": slim]

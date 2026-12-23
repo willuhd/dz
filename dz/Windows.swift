@@ -67,6 +67,7 @@ func windowList(pid: Int32? = nil, onscreenOnly: Bool = true) -> [[String:Any]] 
         return ["wid": w[kCGWindowNumber as String] ?? 0,
                 "pid": p,
                 "owner": w[kCGWindowOwnerName as String] ?? "?",
+                "title": w[kCGWindowName as String] ?? "",
                 "bounds": w[kCGWindowBounds as String] ?? [:],
                 "layer": w[kCGWindowLayer as String] ?? 0,
                 "onscreen": w["kCGWindowIsOnScreen"] ?? 0]
@@ -95,9 +96,8 @@ func windowOwnerPid(wid: UInt32) -> Int32? {
     return nil
 }
 func windowTitle(wid: UInt32) -> String? {
-    guard let list = CGWindowListCopyWindowInfo([.optionAll, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else { return nil }
-    for w in list where (w[kCGWindowNumber as String] as? Int) == Int(wid) {
-        if let name = w[kCGWindowName as String] as? String, !name.isEmpty { return name }
+    for w in windowListCached(onscreenOnly: false) where (w["wid"] as? Int) == Int(wid) {
+        if let name = w["title"] as? String, !name.isEmpty { return name }
     }
     return nil
 }
