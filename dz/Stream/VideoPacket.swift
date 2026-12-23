@@ -342,7 +342,7 @@ final class FrameAssembler {
         pending[packet.frameIndex] = entry
 
         if entry.data.count == Int(entry.count) {
-            if let frame = complete(packet.frameIndex, entry, neededRecovery: false) {
+            if let frame = complete(packet.frameIndex, entry) {
                 hold(packet.frameIndex, frame, keyframe: entry.keyframe, now: now)
             }
         } else {
@@ -441,7 +441,7 @@ final class FrameAssembler {
         return nil
     }
 
-    private func complete(_ index: UInt32, _ entry: Entry, neededRecovery: Bool) -> Data? {
+    private func complete(_ index: UInt32, _ entry: Entry) -> Data? {
         pending.removeValue(forKey: index)
         bufferedBytes -= entry.byteCount
         var frame = Data()
@@ -449,7 +449,6 @@ final class FrameAssembler {
             guard let part = entry.data[i] else { dropped += 1; return nil }
             frame.append(part.payload)
         }
-        if neededRecovery { recovered += 1 }
         if frame.count > Int(entry.totalBytes) { frame.removeSubrange(Int(entry.totalBytes)..<frame.count) }
         mark(index)
         return frame

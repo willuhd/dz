@@ -547,7 +547,12 @@ final class MCPServer: NSObject {
             return cached.0
         }
         iconLock.unlock()
-        let value = Self.iconBase64(pid: pid, size: size)
+        let value: String
+        if Thread.isMainThread {
+            value = Self.iconBase64(pid: pid, size: size)
+        } else {
+            value = DispatchQueue.main.sync { Self.iconBase64(pid: pid, size: size) }
+        }
         iconLock.lock()
         iconCache = iconCache.filter { Date().timeIntervalSince($0.value.1) < 60 }
         iconCache[key] = (value, Date())

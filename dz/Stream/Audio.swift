@@ -702,10 +702,8 @@ final class AudioSender {
     /// closed (and possibly reused) descriptor. sendto on this UDP socket is
     /// non-blocking in practice, so holding the lock across it is bounded.
     private var sentCount = 0
-    private var failedCount = 0
     private let statLock = NSLock()
     var sent: Int { statLock.lock(); defer { statLock.unlock() }; return sentCount }
-    var failed: Int { statLock.lock(); defer { statLock.unlock() }; return failedCount }
 
     init(host: String, port: UInt16) throws {
         fd = socket(AF_INET, SOCK_DGRAM, 0)
@@ -737,7 +735,7 @@ final class AudioSender {
     func send(_ packet: AudioPacket) -> Bool {
         let datagram = packet.encoded()
         statLock.lock(); defer { statLock.unlock() }
-        guard fd >= 0 else { failedCount += 1; return false }
+        guard fd >= 0 else { return false }
         var written = -1
         datagram.withUnsafeBytes { raw in
             guard let base = raw.baseAddress else { return }
@@ -749,7 +747,7 @@ final class AudioSender {
                 }
             }
         }
-        guard written == datagram.count else { failedCount += 1; return false }
+        guard written == datagram.count else { return false }
         sentCount += 1
         return true
     }

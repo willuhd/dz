@@ -98,16 +98,6 @@ final class ScreenSource: NSObject, SCStreamOutput, SCStreamDelegate {
         super.init()
     }
 
-    /// Whether a stream is running right now.
-    ///
-    /// Only true between a start that returned and a stop or a failure, which
-    /// is what lets the caller tell "the stream is up" from "a stream was
-    /// asked for".
-    var isRunning: Bool {
-        streamLock.lock(); defer { streamLock.unlock() }
-        return stream != nil
-    }
-
     var capturingDisplay: CGDirectDisplayID { displayID }
 
     /// Takes the stream out of the way and returns it, so exactly one caller

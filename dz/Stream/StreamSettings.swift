@@ -65,8 +65,8 @@ struct StreamSettings: Codable, Equatable {
     static let presetRange: ClosedRange<Int> = 0...Int(ENC_M10.rawValue)
     var rateControl: RateControl = .cbr
 
-    /// Fraction of the stream spent on parity, 0...1. Fixed, not adaptive:
-    /// size it for the link you expect and leave it.
+    /// Starting fraction of the stream spent on parity, 0...1. The session
+    /// prices it from measured link loss around this profile value.
     var fecOverhead: Double = 0.1
     /// Frames the client may buffer before it starts dropping. Higher absorbs
     /// jitter at the cost of input latency.
@@ -96,7 +96,7 @@ struct StreamSettings: Codable, Equatable {
         s.width = max(16, min(width, 7_680))
         s.height = max(16, min(height, 4_320))
         s.frameRate = max(1, min(frameRate, 240))
-        s.bitrate = max(100_000, min(bitrate, 200_000_000))
+        s.bitrate = max(16_000, min(bitrate, 200_000_000))
         if let scale = resolutionScale { s.resolutionScale = max(0.1, min(1.0, scale)) }
         // Clamped, not refused, like every other field here: a profile saved
         // while the range ran to 13 carries a preset this build does not have,

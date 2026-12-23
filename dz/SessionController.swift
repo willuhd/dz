@@ -611,6 +611,15 @@ final class SessionController: NSObject {
 
 extension SessionController: NSTouchBarDelegate {
     func touchBar(_ touchBar: NSTouchBar, makeItemForIdentifier identifier: NSTouchBarItem.Identifier) -> NSTouchBarItem? {
+        makeTouchBarItem(identifier, remember: true)
+    }
+
+    /// Builds an item for tests without replacing the live button reference.
+    func makeTouchBarItemForTesting(_ identifier: NSTouchBarItem.Identifier) -> NSTouchBarItem? {
+        makeTouchBarItem(identifier, remember: false)
+    }
+
+    private func makeTouchBarItem(_ identifier: NSTouchBarItem.Identifier, remember: Bool) -> NSTouchBarItem? {
         if identifier == Self.pointerLockTouchBarItem {
             let locked = streamView?.pointerCapture == .locked
             let item = NSButtonTouchBarItem(identifier: identifier,
@@ -619,7 +628,7 @@ extension SessionController: NSTouchBarDelegate {
                                             action: #selector(touchBarTogglePointerLock(_:)))
             item.customizationLabel = "Pointer Lock"
             item.isEnabled = true
-            pointerTouchBarButton = item
+            if remember { pointerTouchBarButton = item }
             return item
         }
         if identifier == Self.spacesTouchBarItem {

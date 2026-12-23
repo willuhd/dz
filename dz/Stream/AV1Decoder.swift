@@ -50,8 +50,6 @@ final class AV1Decoder {
     private var pool: CVPixelBufferPool?
     private var pooledWidth = 0
     private var pooledHeight = 0
-    private(set) var width = 0
-    private(set) var height = 0
 
     init(threads: Int = 0) throws {
         var settings = Dav1dSettings()
@@ -160,8 +158,6 @@ final class AV1Decoder {
     private func copyOut(_ picture: Dav1dPicture) throws -> CVPixelBuffer {
         let w = Int(picture.p.w)
         let h = Int(picture.p.h)
-        width = w
-        height = h
 
         let attributes: [String: Any] = [
             kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8Planar,

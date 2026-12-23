@@ -27,87 +27,29 @@ enum PixelFormatError: Error, CustomStringConvertible {
     }
 }
 
-/// Converts BGRA into planar I420 (Y, Cb, Cr), which is what SVT reads.
-final class I420Converter {
+/// Shared VideoToolbox pixel transfer with a geometry-keyed output pool.
+final class PixelTransferConverter {
     private var session: VTPixelTransferSession?
     private var pool: CVPixelBufferPool?
     private var poolWidth = 0
     private var poolHeight = 0
+    private let pixelFormat: OSType
 
-    init() throws {
+    init(pixelFormat: OSType, realTime: Bool) throws {
+        self.pixelFormat = pixelFormat
         var created: VTPixelTransferSession?
         let status = VTPixelTransferSessionCreate(allocator: kCFAllocatorDefault, pixelTransferSessionOut: &created)
         guard status == kCVReturnSuccess, let created else { throw PixelFormatError.session(status) }
         session = created
-        // The encoders are happy with video range, and it is what a display
-        // stream should be; asking for full range makes the luminance ramp.
-        VTSessionSetProperty(created, key: kVTPixelTransferPropertyKey_RealTime,
-                             value: kCFBooleanTrue)
-    }
-
-    /// The pool is rebuilt only when the geometry changes, so a steady stream
-    /// allocates nothing per frame.
-    private func buffer(for width: Int, height: Int) throws -> CVPixelBuffer {
-        if pool == nil || width != poolWidth || height != poolHeight {
-            let attributes: [String: Any] = [
-                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8Planar,
-                kCVPixelBufferWidthKey as String: width,
-                kCVPixelBufferHeightKey as String: height,
-                kCVPixelBufferIOSurfacePropertiesKey as String: [:],
-                kCVPixelBufferMetalCompatibilityKey as String: true,
-            ]
-            var created: CVPixelBufferPool?
-            let status = CVPixelBufferPoolCreate(kCFAllocatorDefault, nil,
-                                                 attributes as CFDictionary, &created)
-            guard status == kCVReturnSuccess, let created else { throw PixelFormatError.pool(status) }
-            pool = created
-            poolWidth = width
-            poolHeight = height
+        if realTime {
+            VTSessionSetProperty(created, key: kVTPixelTransferPropertyKey_RealTime, value: kCFBooleanTrue)
         }
-        var buffer: CVPixelBuffer?
-        let status = CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool!, &buffer)
-        guard status == kCVReturnSuccess, let buffer else { throw PixelFormatError.pool(status) }
-        return buffer
-    }
-
-    /// Returns a planar I420 buffer for the given frame.
-    func convert(_ source: CVPixelBuffer) throws -> CVPixelBuffer {
-        guard let session else { throw PixelFormatError.session(0) }
-        let width = CVPixelBufferGetWidth(source)
-        let height = CVPixelBufferGetHeight(source)
-        let destination = try buffer(for: width, height: height)
-        let status = VTPixelTransferSessionTransferImage(session, from: source, to: destination)
-        guard status == kCVReturnSuccess else { throw PixelFormatError.transfer(status) }
-        return destination
-    }
-
-    deinit {
-        if let session { VTPixelTransferSessionInvalidate(session) }
-    }
-}
-
-/// Converts a decoded frame into the BGRA the Metal layer draws.
-///
-/// dav1d hands back planar 4:2:0; the renderer samples BGRA. Doing this on the
-/// GPU keeps the decoder output on the GPU path instead of walking pixels on
-/// the CPU at 75 fps.
-final class DisplayConverter {
-    private var session: VTPixelTransferSession?
-    private var pool: CVPixelBufferPool?
-    private var poolWidth = 0
-    private var poolHeight = 0
-
-    init() throws {
-        var created: VTPixelTransferSession?
-        let status = VTPixelTransferSessionCreate(allocator: kCFAllocatorDefault, pixelTransferSessionOut: &created)
-        guard status == kCVReturnSuccess, let created else { throw PixelFormatError.session(status) }
-        session = created
     }
 
     private func destination(width: Int, height: Int) throws -> CVPixelBuffer {
         if pool == nil || width != poolWidth || height != poolHeight {
             let attributes: [String: Any] = [
-                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+                kCVPixelBufferPixelFormatTypeKey as String: pixelFormat,
                 kCVPixelBufferWidthKey as String: width,
                 kCVPixelBufferHeightKey as String: height,
                 kCVPixelBufferIOSurfacePropertiesKey as String: [:],
@@ -140,6 +82,24 @@ final class DisplayConverter {
     deinit {
         if let session { VTPixelTransferSessionInvalidate(session) }
     }
+}
+
+/// Converts BGRA into planar I420 (Y, Cb, Cr), which is what SVT reads.
+final class I420Converter {
+    private let inner: PixelTransferConverter
+    init() throws {
+        inner = try PixelTransferConverter(pixelFormat: kCVPixelFormatType_420YpCbCr8Planar, realTime: true)
+    }
+    func convert(_ source: CVPixelBuffer) throws -> CVPixelBuffer { try inner.convert(source) }
+}
+
+/// Converts a decoded frame into the BGRA the Metal layer draws.
+final class DisplayConverter {
+    private let inner: PixelTransferConverter
+    init() throws {
+        inner = try PixelTransferConverter(pixelFormat: kCVPixelFormatType_32BGRA, realTime: false)
+    }
+    func convert(_ source: CVPixelBuffer) throws -> CVPixelBuffer { try inner.convert(source) }
 }
 
 /// The three planes of a converted buffer, as SVT wants them.

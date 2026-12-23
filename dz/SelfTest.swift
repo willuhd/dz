@@ -2471,9 +2471,9 @@ enum SelfTest {
             say("  FAIL: relative motion was not summed: " + String(describing: sent.map { ($0.dx, $0.dy) }))
             return false
         }
-        // The confined visible pointer carries absolute position plus deltas;
-        // coalescing keeps the newest position and sums the deltas.
+        // Locked pointer mode carries deltas; coalescing sums them.
         var confinedA = InputEvent(kind: .mouseMove)
+        confinedA.pointerConfined = true
         confinedA.x = 0.25
         confinedA.y = 0.25
         confinedA.dx = 1.0
@@ -2620,7 +2620,7 @@ enum SelfTest {
             var mismatchedBase = 0
             var baseOfBlock: UInt16?
             for (index, frame) in frames.enumerated() {
-                for packet in packer.push(frame, timestampMicros: UInt64(index) * 20_000,
+                for packet in packer.push(frame, timestampMicros: UInt64(index) * 10_000,
                                           parityOverhead: 0.1) {
                     datagrams += 1
                     if packet.isParity {
@@ -2712,7 +2712,7 @@ enum SelfTest {
             let sender = try AudioSender(host: "127.0.0.1", port: port)
             let packer = AudioBlockEncoder()
             for (index, frame) in frames.enumerated() {
-                for packet in packer.push(frame, timestampMicros: UInt64(index) * 20_000,
+                for packet in packer.push(frame, timestampMicros: UInt64(index) * 10_000,
                                           parityOverhead: 0.1) {
                     sender.send(packet)
                 }
@@ -2776,7 +2776,7 @@ enum SelfTest {
             }
             let packer = AudioBlockEncoder()
             var sent = packer.push(frames[0], timestampMicros: 0, parityOverhead: 0.1)
-            sent += packer.push(frames[1], timestampMicros: 20_000, parityOverhead: 0.1)
+            sent += packer.push(frames[1], timestampMicros: 10_000, parityOverhead: 0.1)
             sent += packer.flush(timestampMicros: 1_000_000, parityOverhead: 0.1)
             let closing = sent.filter { !$0.isData }
             let dataShards = sent.filter { $0.isData }
@@ -2813,7 +2813,7 @@ enum SelfTest {
                 let packer = AudioBlockEncoder()
                 var block: [AudioPacket] = []
                 for (index, frame) in frames.enumerated() {
-                    block += packer.push(frame, timestampMicros: UInt64(index) * 20_000,
+                    block += packer.push(frame, timestampMicros: UInt64(index) * 10_000,
                                          parityOverhead: 0.1)
                 }
                 let dataShards = block.filter { $0.isData }
@@ -5416,7 +5416,7 @@ enum SelfTest {
             fail("the client window has no Touch Bar pointer control")
         } else if let bar = window.touchBar,
                   let identifier = bar.defaultItemIdentifiers.first,
-                  let item = SessionController.shared.touchBar(bar, makeItemForIdentifier: identifier) as? NSButtonTouchBarItem {
+                  let item = SessionController.shared.makeTouchBarItemForTesting(identifier) as? NSButtonTouchBarItem {
             if !item.isEnabled || item.action == nil || item.target == nil {
                 fail("the Touch Bar pointer control is not wired to an action")
             }
@@ -5424,7 +5424,7 @@ enum SelfTest {
             fail("the Touch Bar pointer control did not build a button item")
         }
         if let bar = window.touchBar, bar.defaultItemIdentifiers.count >= 2,
-           let item = SessionController.shared.touchBar(bar, makeItemForIdentifier: bar.defaultItemIdentifiers[1]) as? NSCustomTouchBarItem {
+           let item = SessionController.shared.makeTouchBarItemForTesting(bar.defaultItemIdentifiers[1]) as? NSCustomTouchBarItem {
             let view = item.view
             let click = view.gestureRecognizers.compactMap { $0 as? NSClickGestureRecognizer }.first
             let pan = view.gestureRecognizers.compactMap { $0 as? NSPanGestureRecognizer }.first

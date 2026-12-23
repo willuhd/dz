@@ -56,7 +56,6 @@ struct InputEvent: Codable, Equatable {
     var timestampMicros: UInt64 = 0
 
     var isKey: Bool { kind == .keyDown || kind == .keyUp || kind == .flagsChanged }
-    var isMouse: Bool { !isKey && kind != .scroll && kind != .gesture }
 }
 
 // MARK: – packed wire format
