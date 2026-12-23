@@ -44,6 +44,13 @@ final class TerminalSession {
         var window = winsize(ws_row: UInt16(max(2, rows)), ws_col: UInt16(max(20, columns)),
                              ws_xpixel: 0, ws_ypixel: 0)
         var fd: Int32 = 0
+        // Prepare everything the child needs before fork; only async-signal-safe
+        // calls are allowed between forkpty and exec in a multithreaded process.
+        let shellPath = ProcessInfo.processInfo.environment["SHELL"] ?? "/bin/zsh"
+        let shellC = strdup(shellPath)
+        let loginC = strdup("-l")
+        let cwdC = cwd.flatMap { $0.isEmpty ? nil : strdup($0) }
+        defer { free(shellC); free(loginC); free(cwdC) }
         let child = forkpty(&fd, nil, nil, &window)
         if child < 0 {
             // A pty can be refused by the environment the app is launched in.
@@ -56,11 +63,10 @@ final class TerminalSession {
         }
         hasTTY = true
         if child == 0 {
-            // Child: only exec-safe calls from here.
-            if let cwd, !cwd.isEmpty { _ = chdir(cwd) }
-            let shell = ProcessInfo.processInfo.environment["SHELL"] ?? "/bin/zsh"
-            var args: [UnsafeMutablePointer<CChar>?] = [strdup(shell), strdup("-l"), nil]
-            execv(shell, &args)
+            // Child: only async-signal-safe calls from here.
+            if let cwdC { _ = chdir(cwdC) }
+            var args: [UnsafeMutablePointer<CChar>?] = [shellC, loginC, nil]
+            execv(shellC, &args)
             _exit(127)
         }
         master = fd
@@ -135,6 +141,7 @@ final class TerminalSession {
     }
 
     private func drain() {
+        ioLock.lock(); defer { ioLock.unlock() }
         let fd = currentMaster()
         guard fd >= 0 else { return }
         var chunk = [UInt8](repeating: 0, count: 16 * 1024)
@@ -189,6 +196,7 @@ final class TerminalSession {
     }
 
     func resize(columns: Int, rows: Int) {
+        ioLock.lock(); defer { ioLock.unlock() }
         let fd = currentMaster()
         guard fd >= 0 else { return }  // a pipe has no window size
         var window = winsize(ws_row: UInt16(max(2, rows)), ws_col: UInt16(max(20, columns)),

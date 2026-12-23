@@ -28,11 +28,12 @@ private final class CaptureBox<T>: @unchecked Sendable {
 private func waitForCapture<T>(_ timeout: TimeInterval, _ body: @escaping () async throws -> T) -> T? {
     let sem = DispatchSemaphore(value: 0)
     let box = CaptureBox<T>()
-    Task {
+    let task = Task {
         do { box.value = try await body() } catch { box.error = error }
         sem.signal()
     }
     if sem.wait(timeout: .now() + timeout) == .timedOut {
+        task.cancel()
         clog("screen capture timed out after \(timeout)s")
         return nil
     }

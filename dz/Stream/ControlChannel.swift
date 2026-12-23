@@ -143,6 +143,8 @@ final class ControlChannel {
         }
         guard ok == 0 else { Darwin.close(fd); throw ControlError.bind(errno) }
         guard Darwin.listen(fd, 4) == 0 else { Darwin.close(fd); throw ControlError.bind(errno) }
+        let flags = fcntl(fd, F_GETFL, 0)
+        _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK)
         channel.listenFd = fd
         return channel
     }
@@ -155,6 +157,8 @@ final class ControlChannel {
         // retires the connection and queued writes then fail fast.
         var tv = timeval(tv_sec: 0, tv_usec: 500_000)
         setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+        var rtv = timeval(tv_sec: 0, tv_usec: 250_000)
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &rtv, socklen_t(MemoryLayout<timeval>.size))
         if keepalive { setKeepalive(fd) }
     }
 
@@ -175,23 +179,46 @@ final class ControlChannel {
     /// Accepts the next client and reads from it until it goes away. Blocks, so
     /// call it from a worker queue; returns so the caller can accept again.
     func acceptAndRead() throws {
-        lock.lock()
-        let listener = listenFd
-        lock.unlock()
-        guard listener >= 0 else { throw ControlError.socket(EBADF) }
-
         var caddr = sockaddr_in()
-        var len = socklen_t(MemoryLayout<sockaddr_in>.size)
-        let client = withUnsafeMutablePointer(to: &caddr) { ptr in
-            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { accept(listener, $0, &len) }
+        var client: Int32 = -1
+        while true {
+            lock.lock()
+            guard listenFd >= 0 else { lock.unlock(); throw ControlError.socket(EBADF) }
+            let probe = dup(listenFd)
+            lock.unlock()
+            guard probe >= 0 else { throw ControlError.socket(errno) }
+            var pfd = pollfd(fd: probe, events: Int16(POLLIN), revents: 0)
+            let ready = poll(&pfd, 1, 200)
+            let pollError = errno
+            Darwin.close(probe)
+            if ready < 0 {
+                if pollError == EINTR { continue }
+                throw ControlError.socket(pollError)
+            }
+            if ready == 0 { continue }
+            lock.lock()
+            guard listenFd >= 0 else { lock.unlock(); throw ControlError.socket(EBADF) }
+            var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+            client = withUnsafeMutablePointer(to: &caddr) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { accept(listenFd, $0, &len) }
+            }
+            let acceptError = errno
+            lock.unlock()
+            if client >= 0 { break }
+            if acceptError == EINTR || acceptError == EAGAIN || acceptError == EWOULDBLOCK { continue }
+            throw ControlError.socket(acceptError)
         }
-        guard client >= 0 else { throw ControlError.socket(errno) }
 
         var one: Int32 = 1
         setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
         setNoDelay(client)
 
         lock.lock()
+        guard listenFd >= 0 else {
+            lock.unlock()
+            Darwin.close(client)
+            throw ControlError.socket(EBADF)
+        }
         // A new client retires the old connection completely. Overwriting the
         // fd without closing it left the previous reader alive, appending its
         // bytes into this connection's shared framing buffer. Install the new
@@ -383,7 +410,16 @@ final class ControlChannel {
     private func readLoop(_ fd: Int32) {
         var chunk = [UInt8](repeating: 0, count: 16 * 1024)
         while true {
-            let n = recv(fd, &chunk, chunk.count, 0)
+            lock.lock()
+            guard connFd == fd else { lock.unlock(); return }
+            let probe = dup(fd)
+            lock.unlock()
+            guard probe >= 0 else { return }
+            let n = recv(probe, &chunk, chunk.count, 0)
+            let recvError = errno
+            Darwin.close(probe)
+            if n < 0, recvError == EINTR { continue }
+            if n < 0, recvError == EAGAIN || recvError == EWOULDBLOCK { continue }
             if n > 0 {
                 lock.lock()
                 // A superseded reader may wake with bytes already in flight.
@@ -414,7 +450,6 @@ final class ControlChannel {
                 }
                 continue
             }
-            if n < 0 && errno == EINTR { continue }
             return
         }
     }

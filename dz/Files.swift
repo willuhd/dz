@@ -116,13 +116,15 @@ enum Files {
     }
 
     private static func entry(for url: URL) -> Entry {
-        let attributes = (try? FileManager.default.attributesOfItem(atPath: url.path)) ?? [:]
-        var isDirectory: ObjCBool = false
-        _ = FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory)
-        return Entry(path: display(url),
-                     directory: isDirectory.boolValue,
-                     bytes: (attributes[.size] as? NSNumber)?.intValue ?? 0,
-                     modified: attributes[.modificationDate] as? Date ?? Date())
+        var info = Darwin.stat()
+        guard lstat(url.path, &info) == 0 else {
+            return Entry(path: display(url), directory: false, bytes: 0, modified: Date())
+        }
+        let directory = (info.st_mode & S_IFMT) == S_IFDIR
+        let modified = Date(timeIntervalSince1970: TimeInterval(info.st_mtimespec.tv_sec)
+            + Double(info.st_mtimespec.tv_nsec) / 1_000_000_000)
+        return Entry(path: display(url), directory: directory,
+                     bytes: Int(info.st_size), modified: modified)
     }
 
     static func list(_ relative: String) throws -> [Entry] {
@@ -233,11 +235,33 @@ enum Files {
     }
 
     static func remove(_ relative: String) throws {
-        let target = try resolve(relative)
-        try rejectRoot(target, relative)
-        guard FileManager.default.fileExists(atPath: target.path) else { throw Failure.missing(relative) }
-        do { try FileManager.default.removeItem(at: target) }
-        catch { throw Failure.io(String(describing: error)) }
+        guard let root else { throw Failure.noRoot }
+        let trimmed = relative.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard !trimmed.isEmpty else { throw Failure.escaped(relative) }
+        let parts = URL(fileURLWithPath: trimmed)
+        let name = parts.lastPathComponent
+        guard !name.isEmpty, name != ".", name != ".." else { throw Failure.escaped(relative) }
+        let parentPath = parts.deletingLastPathComponent().path
+        let parent = try resolve(parentPath == "." ? "" : parentPath)
+        let target = parent.appendingPathComponent(name).standardizedFileURL
+        guard target.path != root.path, target.path.hasPrefix(root.path + "/") else {
+            throw Failure.escaped(relative)
+        }
+        var info = Darwin.stat()
+        guard lstat(target.path, &info) == 0 else { throw Failure.missing(relative) }
+        do {
+            if (info.st_mode & S_IFMT) == S_IFLNK {
+                if unlink(target.path) != 0 {
+                    throw Failure.io("could not remove " + target.path + ": " + String(cString: strerror(errno)))
+                }
+            } else {
+                try FileManager.default.removeItem(at: target)
+            }
+        } catch let failure as Failure {
+            throw failure
+        } catch {
+            throw Failure.io(String(describing: error))
+        }
     }
 
     static func stat(_ relative: String) throws -> Entry {
