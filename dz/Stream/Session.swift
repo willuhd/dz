@@ -59,6 +59,9 @@ final class HostSession {
 
     private var settings: StreamSettings
     private var source: ScreenSource?
+    /// Whether the client is in locked pointer mode. Owned by the encode
+    /// queue, like the capture source it configures.
+    private var pointerLocked = false
     private var encoder: AV1Encoder?
     /// Whether a pipeline is running: capture started and the encoder built.
     ///
@@ -419,6 +422,14 @@ final class HostSession {
                 // sized anything off this would need a clock the client trusts,
                 // and the point of the round trip is that it needs none.
                 _ = self.control?.send(pong: probe)
+            case .pointerCapture(let locked):
+                self.encodeQueue.async { [weak self] in
+                    guard let self else { return }
+                    self.stateLock.lock(); let live = self.running; self.stateLock.unlock()
+                    guard live else { return }
+                    self.pointerLocked = locked
+                    self.source?.setShowsCursor(locked)
+                }
             case .stats, .hostState, .pong:
                 break
             }
@@ -570,6 +581,7 @@ final class HostSession {
             audioSource = nil
             source?.stop()
             source = nil
+            pointerLocked = false
             // Nothing to send to, so a frame still being paced stops here
             // rather than trickling out to a peer that has gone.
             pacer?.cancel()
@@ -1220,6 +1232,7 @@ final class HostSession {
             Task { try? await nextAudio.start() }
         }
         let nextSource = ScreenSource(settings: accepted, displayID: display)
+        nextSource.setShowsCursor(pointerLocked)
         encoder = nextEncoder
         source = nextSource
         lastEncodeMicros = 0
@@ -1530,6 +1543,7 @@ final class HostSession {
             audioSource = nil
             source?.stop()
             source = nil
+            pointerLocked = false
             pacer?.cancel()
             // Tell the encoder the stream is over before releasing it, or it
             // deinits with a picture outstanding and complains.
@@ -1857,7 +1871,7 @@ final class ClientSession {
                 self.playAudioFrame(packet)
             case .pong(let probe):
                 self.acceptRoundTrip(probe)
-            case .input, .configure, .requestKeyframe, .link, .display, .capabilities, .ping:
+            case .input, .configure, .requestKeyframe, .link, .display, .capabilities, .ping, .pointerCapture:
                 break
             }
         }
@@ -2036,6 +2050,12 @@ final class ClientSession {
     /// delivered, frames parity rebuilt, and frames the buffer gave up on.
     var audioPath: AudioPlayoutStats { audioPlayout.stats }
 
+    /// Tells the host whether the client is in locked pointer mode, so the
+    /// host includes its own cursor in the stream only while locked.
+    func setPointerLocked(_ locked: Bool) {
+        _ = control.send(pointerCapture: locked)
+    }
+
     /// Sends one event, packed once the host has said it reads the format.
     private func sendInput(_ event: InputEvent) {
         stateLock.lock()
@@ -2169,6 +2189,7 @@ final class ClientSession {
             }
         }
         _ = control.send(configure: requestedSettings)
+        _ = control.send(pointerCapture: view.pointerCapture == .locked)
         startRoundTripProbe()
         if audioReceiver != nil {
             stateLock.lock(); audioLoopRunning = true; stateLock.unlock()

@@ -70,9 +70,17 @@ final class ScreenSource: NSObject, SCStreamOutput, SCStreamDelegate {
     var onError: ((Error) -> Void)?
 
     private var stream: SCStream?
-    /// Guards `stream`: it is started and stopped from the session's encode
-    /// queue and cleared from ScreenCaptureKit's own delegate queue when a
-    /// stream dies, and those are two threads.
+    /// The configuration the running stream was built with, so a cursor
+    /// visibility change can be applied without rebuilding capture.
+    private var configuration: SCStreamConfiguration?
+    /// Whether the host cursor is included in captured frames. Off in free
+    /// mode so the client's local cursor is the only pointer; on in locked
+    /// mode so the host's pointer is what the client sees.
+    private var showsCursor = false
+    /// Guards `stream`, `configuration` and `showsCursor`: capture is started
+    /// and stopped from the session's encode queue and cleared from
+    /// ScreenCaptureKit's own delegate queue when a stream dies, and those are
+    /// two threads.
     private let streamLock = NSLock()
     private let queue = DispatchQueue(label: "dz.capture", qos: .userInteractive)
     private let settings: StreamSettings
@@ -105,7 +113,21 @@ final class ScreenSource: NSObject, SCStreamOutput, SCStreamDelegate {
         streamLock.lock(); defer { streamLock.unlock() }
         let running = stream
         stream = nil
+        configuration = nil
         return running
+    }
+
+    /// Shows or hides the host cursor in the captured picture. Safe before
+    /// capture starts and while it is running.
+    func setShowsCursor(_ show: Bool) {
+        streamLock.lock()
+        showsCursor = show
+        let running = stream
+        let config = configuration
+        if let config { config.showsCursor = show }
+        streamLock.unlock()
+        guard let running, let config else { return }
+        Task { try? await running.updateConfiguration(config) }
     }
 
     /// The display's refresh rate, or 60 when it cannot be read.
@@ -151,7 +173,10 @@ final class ScreenSource: NSObject, SCStreamOutput, SCStreamDelegate {
         config.width = settings.width
         config.height = settings.height
         config.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
-        config.showsCursor = false
+        streamLock.lock()
+        config.showsCursor = showsCursor
+        configuration = config
+        streamLock.unlock()
         config.captureResolution = .best
         config.queueDepth = 3
         // The capture cadence is capped at what the display can actually show.

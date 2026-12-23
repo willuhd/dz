@@ -49,8 +49,18 @@ final class InputInjector {
     }
 
     private func point(_ x: Double, _ y: Double) -> CGPoint {
-        CGPoint(x: screenBounds.minX + x * screenBounds.width,
-                y: screenBounds.minY + y * screenBounds.height)
+        clamped(CGPoint(x: screenBounds.minX + x * screenBounds.width,
+                        y: screenBounds.minY + y * screenBounds.height))
+    }
+
+    /// Keep a synthetic event inside the display. The window server accepts
+    /// off-screen locations, but the cursor would leave the visible screen and
+    /// later clicks would land outside it.
+    private func clamped(_ point: CGPoint) -> CGPoint {
+        let maxX = max(screenBounds.minX, screenBounds.maxX - 1)
+        let maxY = max(screenBounds.minY, screenBounds.maxY - 1)
+        return CGPoint(x: min(max(point.x, screenBounds.minX), maxX),
+                       y: min(max(point.y, screenBounds.minY), maxY))
     }
 
     /// Wire JSON can carry any finite Double (1e300 was enough). Converting
@@ -115,47 +125,35 @@ final class InputInjector {
         }
     }
 
-    /// Relative-only motion (old locked mode) keeps the host cursor where it
-    /// is and carries the motion on the delta fields. Confined visible motion
-    /// carries both an absolute position and deltas: desktop apps follow the
-    /// position, while a captured game reads the deltas.
+    /// Relative motion moves the host cursor by the integer delta and also
+    /// carries that delta on the event. Desktop apps follow the cursor, while
+    /// a captured game such as Minecraft reads the delta fields and keeps
+    /// turning even when the cursor reaches the edge of the display.
     private func injectMotion(_ event: InputEvent) {
-        if event.pointerConfined {
-            fractionalDX += event.dx
-            fractionalDY += event.dy
-            let dx = fractionalDX.rounded(.towardZero)
-            let dy = fractionalDY.rounded(.towardZero)
-            fractionalDX -= dx
-            fractionalDY -= dy
-            if event.kind == .mouseMove, dx == 0, dy == 0 { return }
-            let location = currentCursorLocation()
-            let type: CGEventType = event.kind == .mouseDrag ? dragType(for: event.code) : .mouseMoved
-            post(type: type, at: location, button: button(for: event.code), event: event,
-                 deltaX: Int64(dx), deltaY: Int64(dy))
-            return
-        }
-        var dx: Int64 = 0
-        var dy: Int64 = 0
-        if event.dx != 0 || event.dy != 0 {
-            fractionalDX += event.dx
-            fractionalDY += event.dy
-            let wholeX = fractionalDX.rounded(.towardZero)
-            let wholeY = fractionalDY.rounded(.towardZero)
-            fractionalDX -= wholeX
-            fractionalDY -= wholeY
-            dx = Int64(wholeX)
-            dy = Int64(wholeY)
-        } else {
+        let relative = event.pointerConfined || event.dx != 0 || event.dy != 0
+        if !relative {
             fractionalDX = 0
             fractionalDY = 0
+            let type: CGEventType = event.kind == .mouseDrag ? dragType(for: event.code) : .mouseMoved
+            post(type: type, at: point(event.x, event.y), button: button(for: event.code), event: event)
+            return
         }
+        fractionalDX += event.dx
+        fractionalDY += event.dy
+        let dx = fractionalDX.rounded(.towardZero)
+        let dy = fractionalDY.rounded(.towardZero)
+        fractionalDX -= dx
+        fractionalDY -= dy
+        if event.kind == .mouseMove, dx == 0, dy == 0 { return }
+        let current = currentCursorLocation()
+        let location = clamped(CGPoint(x: current.x + dx, y: current.y + dy))
         let type: CGEventType = event.kind == .mouseDrag ? dragType(for: event.code) : .mouseMoved
-        post(type: type, at: point(event.x, event.y), button: button(for: event.code), event: event,
-             deltaX: dx, deltaY: dy)
+        post(type: type, at: location, button: button(for: event.code), event: event,
+             deltaX: Int64(dx), deltaY: Int64(dy))
     }
 
     private func currentCursorLocation() -> CGPoint {
-        CGEvent(source: source)?.location ?? .zero
+        CGEvent(source: source)?.location ?? CGEvent(source: nil)?.location ?? .zero
     }
 
     private func button(for code: UInt16) -> CGMouseButton {

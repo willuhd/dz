@@ -46,11 +46,9 @@ struct InputEvent: Codable, Equatable {
     var continuous: Bool = false
     /// Pinch amount for a magnification gesture.
     var magnification: Double = 0
-    /// Client -> host: this event is relative-only pointer motion (the old
-    /// locked mode). The host uses the current cursor location and the delta
-    /// fields instead of x/y. The confined visible pointer sends x/y plus
-    /// deltas with this false, so desktop apps follow the position and games
-    /// can still read the deltas.
+    /// Client -> host: this event is relative pointer motion. The host moves
+    /// its cursor by the delta fields instead of using x/y. Locked mode sends
+    /// only deltas; free mode sends absolute x/y.
     var pointerConfined: Bool = false
     /// Held-down repeats, so the host can repeat at its own rate.
     var isRepeat: Bool = false
@@ -140,9 +138,9 @@ extension InputEvent {
 
 /// How the client hands its pointer to the session.
 enum PointerCapture {
-    /// A drawn pointer is confined to the window; the host gets its absolute
-    /// position and the deltas, so desktop apps follow it and captured games
-    /// still read relative motion.
+    /// The local cursor is hidden and disassociated, and the client sends
+    /// relative deltas only. The host moves its own cursor or a captured game
+    /// reads the deltas, so the host's pointer is what appears in the stream.
     case locked
     /// Cursor is visible and the host is told where it is: for normal desktop use.
     case free

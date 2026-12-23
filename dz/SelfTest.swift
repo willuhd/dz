@@ -2428,6 +2428,16 @@ enum SelfTest {
             say("  FAIL: confined motion did not keep position and sum deltas")
             return false
         }
+        // The host needs to know when the client enters and leaves locked
+        // pointer mode so it can include its own cursor in the stream.
+        var captureFramed = ControlFraming.encode(.pointerCapture(true)) ?? Data()
+        var captureCorrupt = false
+        let captureMessages = ControlFraming.drain(&captureFramed, corrupted: &captureCorrupt)
+        guard !captureCorrupt, captureMessages.count == 1,
+              case .pointerCapture(let locked) = captureMessages[0], locked else {
+            say("  FAIL: pointer capture state did not round trip")
+            return false
+        }
         // The packed audio frame is the same shape and the same trap: a peer
         // that cannot read it has to skip it rather than treat the stream as
         // corrupt, and the Opus bytes have to arrive unaltered, because half an
@@ -5339,6 +5349,14 @@ enum SelfTest {
         }
         if window.touchBar == nil || (window.touchBar?.defaultItemIdentifiers.isEmpty ?? true) {
             fail("the client window has no Touch Bar pointer control")
+        } else if let bar = window.touchBar,
+                  let identifier = bar.defaultItemIdentifiers.first,
+                  let item = SessionController.shared.touchBar(bar, makeItemForIdentifier: identifier) as? NSButtonTouchBarItem {
+            if !item.isEnabled || item.action == nil || item.target == nil {
+                fail("the Touch Bar pointer control is not wired to an action")
+            }
+        } else {
+            fail("the Touch Bar pointer control did not build a button item")
         }
         if SessionController.shared.isFullScreen { fail("a new window started fullscreen") }
         say("  regular app, titled resizable window, fullScreenPrimary")

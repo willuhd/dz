@@ -26,7 +26,7 @@ final class SessionController: NSObject {
     /// instrument measures the real window rather than a copy of one.
     private(set) var window: NSWindow?
     private var windowIsClosing = false
-    private var pointerTouchBarButton: NSButton?
+    private var pointerTouchBarButton: NSButtonTouchBarItem?
     private static let pointerLockTouchBarItem = NSTouchBarItem.Identifier("com.willuhd.dz.pointerLock")
     /// Held separately so closing never has to message a window that AppKit
     /// has already taken apart.
@@ -441,7 +441,10 @@ final class SessionController: NSObject {
         window.animationBehavior = .none
         window.contentView = view
         streamView = view
-        view.onPointerCaptureChange = { [weak self] _ in self?.updatePointerTouchBar() }
+        view.onPointerCaptureChange = { [weak self] capture in
+            self?.updatePointerTouchBar()
+            self?.client?.setPointerLocked(capture == .locked)
+        }
         let touchBar = NSTouchBar()
         touchBar.delegate = self
         touchBar.defaultItemIdentifiers = [Self.pointerLockTouchBarItem, .otherItemsProxy]
@@ -531,14 +534,14 @@ final class SessionController: NSObject {
 extension SessionController: NSTouchBarDelegate {
     func touchBar(_ touchBar: NSTouchBar, makeItemForIdentifier identifier: NSTouchBarItem.Identifier) -> NSTouchBarItem? {
         guard identifier == Self.pointerLockTouchBarItem else { return nil }
-        let item = NSCustomTouchBarItem(identifier: identifier)
         let locked = streamView?.pointerCapture == .locked
-        let button = NSButton(title: locked ? "Release Pointer" : "Lock Pointer",
-                              target: self,
-                              action: #selector(touchBarTogglePointerLock))
-        item.view = button
+        let item = NSButtonTouchBarItem(identifier: identifier,
+                                        title: locked ? "Release Pointer" : "Lock Pointer",
+                                        target: self,
+                                        action: #selector(touchBarTogglePointerLock))
         item.customizationLabel = "Pointer Lock"
-        pointerTouchBarButton = button
+        item.isEnabled = true
+        pointerTouchBarButton = item
         return item
     }
 

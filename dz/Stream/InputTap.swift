@@ -96,6 +96,9 @@ final class InputTap {
             // the local Touch Bar, not the remote Mac; swallowing them makes
             // the whole Touch Bar unresponsive while the session window is key.
             if isTouchBarEvent(event) { return Unmanaged.passUnretained(event) }
+            // Only zoom and navigation swipes are trackpad gestures we replay.
+            // Anything else is local UI, including Touch Bar button presses.
+            guard isTrackpadGesture(event) else { return Unmanaged.passUnretained(event) }
             if let input = gestureEvent(from: event) {
                 onEvent?(input)
             }
@@ -117,6 +120,11 @@ final class InputTap {
         guard let nsEvent = NSEvent(cgEvent: event) else { return false }
         if nsEvent.type == .directTouch { return true }
         return nsEvent.allTouches().contains { $0.type == .direct }
+    }
+
+    private func isTrackpadGesture(_ event: CGEvent) -> Bool {
+        let hidType = event.getIntegerValueField(Field.hidType)
+        return hidType == 8 || hidType == 16
     }
 
     private func keyEvent(from event: CGEvent) -> InputEvent? {

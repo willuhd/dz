@@ -304,9 +304,13 @@ enum ControlMessage: Codable {
     case ping(RttProbe)
     /// The host returning that stamp untouched.
     case pong(RttProbe)
+    /// The client entering or leaving locked pointer mode. The host shows its
+    /// own cursor in the stream while locked and hides it while free so the
+    /// client's local cursor is the only pointer in ordinary desktop use.
+    case pointerCapture(Bool)
 
-    private enum CodingKeys: String, CodingKey { case kind, input, stats, clipboard, configure, hostState, requestKeyframe, audio, link, display, capabilities, ping, pong }
-    private enum Kind: String, Codable { case input, stats, clipboard, configure, hostState, requestKeyframe, audio, link, display, capabilities, ping, pong }
+    private enum CodingKeys: String, CodingKey { case kind, input, stats, clipboard, configure, hostState, requestKeyframe, audio, link, display, capabilities, ping, pong, pointerCapture }
+    private enum Kind: String, Codable { case input, stats, clipboard, configure, hostState, requestKeyframe, audio, link, display, capabilities, ping, pong, pointerCapture }
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
@@ -323,6 +327,7 @@ enum ControlMessage: Codable {
         case .capabilities: self = .capabilities(try container.decode(ClientCapabilities.self, forKey: .capabilities))
         case .ping: self = .ping(try container.decode(RttProbe.self, forKey: .ping))
         case .pong: self = .pong(try container.decode(RttProbe.self, forKey: .pong))
+        case .pointerCapture: self = .pointerCapture(try container.decode(Bool.self, forKey: .pointerCapture))
         }
     }
 
@@ -364,6 +369,9 @@ enum ControlMessage: Codable {
         case .pong(let probe):
             try container.encode(Kind.pong, forKey: .kind)
             try container.encode(probe, forKey: .pong)
+        case .pointerCapture(let locked):
+            try container.encode(Kind.pointerCapture, forKey: .kind)
+            try container.encode(locked, forKey: .pointerCapture)
         }
     }
 }

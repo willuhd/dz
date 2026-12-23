@@ -322,6 +322,8 @@ final class ControlChannel {
     func send(ping probe: RttProbe) -> Bool { enqueue(.ping(probe)) }
     @discardableResult
     func send(pong probe: RttProbe) -> Bool { enqueue(.pong(probe)) }
+    @discardableResult
+    func send(pointerCapture locked: Bool) -> Bool { enqueue(.pointerCapture(locked)) }
 
     private func enqueue(_ message: ControlMessage) -> Bool {
         guard let framed = ControlFraming.encode(message) else { return false }
