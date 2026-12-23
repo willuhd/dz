@@ -28,6 +28,7 @@ enum SelfTest {
 
         if !pipelineTest() { failures += 1 }
         if !fragmentationTest() { failures += 1 }
+        if !fecTest() { failures += 1 }
         if !pacingTest() { failures += 1 }
         if !colourTest() { failures += 1 }
         if !controlTest() { failures += 1 }
@@ -339,6 +340,69 @@ enum SelfTest {
         say("  wire: " + table.joined(separator: ", "))
         return ok
     }
+    /// Every erasure pattern in a small Cauchy block must recover, plus the
+    /// full 255-data/1-parity edge.
+    private static func fecTest() -> Bool {
+        say("fec erasure patterns")
+        var ok = true
+        func fail(_ message: String) {
+            say("  FAIL: " + message)
+            ok = false
+        }
+        func block(_ seed: Int, _ length: Int) -> Data {
+            Data((0..<length).map { UInt8((($0 * 31) &+ seed * 17 &+ 3) & 0xFF) })
+        }
+        func combos(_ n: Int, _ k: Int) -> [[Int]] {
+            var out: [[Int]] = []
+            func walk(_ start: Int, _ current: [Int]) {
+                if current.count == k { out.append(current); return }
+                if start >= n { return }
+                for i in start..<n { walk(i + 1, current + [i]) }
+            }
+            walk(0, [])
+            return out
+        }
+        let data = (0..<4).map { block($0, 37) }
+        let parity = FEC.encode(data: data, parity: 3)
+        if parity.count != 3 { fail("4-data/3-parity block did not encode") }
+        for missingCount in 1...3 {
+            for missing in combos(4, missingCount) {
+                let received = Dictionary(uniqueKeysWithValues: data.enumerated()
+                    .filter { !missing.contains($0.offset) }
+                    .map { ($0.offset, $0.element) })
+                for pset in combos(3, missingCount) {
+                    let p = Dictionary(uniqueKeysWithValues: pset.map { ($0, parity[$0]) })
+                    do {
+                        let recovered = try FEC.decode(received: received, dataCount: 4, parity: p)
+                        if recovered != data {
+                            fail("missing \(missing) with parity \(pset) recovered wrong bytes")
+                        }
+                    } catch {
+                        fail("missing \(missing) with parity \(pset) failed: \(error)")
+                    }
+                }
+            }
+        }
+        let big = (0..<255).map { block($0, 8) }
+        let bigParity = FEC.encode(data: big, parity: 1)
+        if bigParity.count != 1 { fail("255-data/1-parity block did not encode") }
+        let missingBig = 123
+        let recvBig = Dictionary(uniqueKeysWithValues: big.enumerated()
+            .filter { $0.offset != missingBig }
+            .map { ($0.0, $0.element) })
+        do {
+            let recovered = try FEC.decode(received: recvBig, dataCount: 255, parity: [0: bigParity[0]])
+            if recovered != big { fail("255-data block recovered wrong bytes") }
+        } catch {
+            fail("255-data block failed to recover: \(error)")
+        }
+        if FEC.parityCount(for: 255, overhead: 0.2) != 1 {
+            fail("255 data blocks must cap parity at 1")
+        }
+        say("  4+3 exhaustive erasures and 255+1 edge")
+        return ok
+    }
+
     // MARK: - large frames
 
     /// The small-frame path fits a picture in one fragment, so it never

@@ -127,7 +127,9 @@ struct FEC {
     static func parityCount(for dataBlocks: Int, overhead: Double) -> Int {
         guard dataBlocks > 0, overhead > 0 else { return 0 }
         let scaled = Int((Double(dataBlocks) * overhead).rounded(.up))
-        return min(255, max(1, scaled))
+        let room = max(0, 256 - dataBlocks)
+        guard room > 0 else { return 0 }
+        return min(room, max(1, scaled))
     }
 
     static func pad(_ block: Data, to length: Int) -> [UInt8] {
@@ -147,7 +149,7 @@ struct FEC {
         // UInt8(j + 1) and take the process with it.
         guard parity > 0, !data.isEmpty else { return [] }
         guard parity <= 255 else { return [] }
-        guard data.count <= blockSize else { return [] }
+        guard data.count <= blockSize, data.count + parity <= 256 else { return [] }
         let k = data.count
         let length = data.map { $0.count }.max() ?? 0
         guard length > 0 else { return [] }
@@ -156,12 +158,12 @@ struct FEC {
         var out: [Data] = []
         out.reserveCapacity(parity)
         for j in 0..<parity {
-            let x = UInt8(j + 1)
+            let x = UInt8(255 - j)
             var acc = [UInt8](repeating: 0, count: length)
             acc.withUnsafeMutableBufferPointer { destination in
                 let accPtr = destination.baseAddress!
                 for i in 0..<k {
-                    let coefficient = GF256.pow(x, i)
+                    let coefficient = GF256.inv(x ^ UInt8(i))
                     if coefficient == 0 { continue }
                     rows[i].withUnsafeBufferPointer { row in
                         GF256.rowTable(coefficient).withUnsafeBufferPointer { table in
@@ -192,7 +194,11 @@ struct FEC {
         // its own evaluation point. Treating a lost parity block as an empty one
         // solved the wrong system and produced frames that completed but held
         // garbage, which is a decoder error rather than a dropped frame.
-        let available = parity.keys.sorted()
+        // Cauchy evaluation points: data symbols use 0..<dataCount and parity
+        // symbols use 255 downwards, so all k+m points are distinct while
+        // k+m <= 256. Any square submatrix of a Cauchy matrix is invertible,
+        // which is what makes every valid erasure pattern recoverable.
+        let available = parity.keys.filter { $0 >= 0 && $0 < 256 - dataCount }.sorted()
         guard missing.count <= available.count else {
             throw FECError.tooManyErasures(missing.count, available.count)
         }
@@ -201,19 +207,17 @@ struct FEC {
         let points = Array(available.prefix(r))
         var matrix = [[UInt8]](repeating: [UInt8](repeating: 0, count: r), count: r)
         for (row, parityIndex) in points.enumerated() {
-            guard parityIndex >= 0, parityIndex < 255 else { throw FECError.tooManyErasures(missing.count, available.count) }
-            let x = UInt8(parityIndex + 1)
-            for (col, index) in missing.enumerated() { matrix[row][col] = GF256.pow(x, index) }
+            let x = UInt8(255 - parityIndex)
+            for (col, index) in missing.enumerated() { matrix[row][col] = GF256.inv(x ^ UInt8(index)) }
         }
         let inverse = try invert(matrix)
 
         var rhs = [[UInt8]](repeating: [UInt8](repeating: 0, count: length), count: r)
         for (row, parityIndex) in points.enumerated() {
-            guard parityIndex >= 0, parityIndex < 255 else { throw FECError.tooManyErasures(missing.count, available.count) }
-            let x = UInt8(parityIndex + 1)
+            let x = UInt8(255 - parityIndex)
             var line = pad(parity[parityIndex]!, to: length)
             for i in 0..<dataCount where received[i] != nil {
-                let coefficient = GF256.pow(x, i)
+                let coefficient = GF256.inv(x ^ UInt8(i))
                 if coefficient == 0 { continue }
                 let known = pad(received[i]!, to: length)
                 let table = GF256.rowTable(coefficient)
