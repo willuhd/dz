@@ -1230,7 +1230,16 @@ final class HostSession {
                 }
             }
             audioSource = nextAudio
-            Task { try? await nextAudio.start() }
+            Task { [weak self] in
+                do {
+                    try await nextAudio.start()
+                } catch {
+                    NSLog("dz: audio capture failed on display %u: %@", display, String(describing: error))
+                    self?.audioCaptureFailed(error, generation: generation)
+                    return
+                }
+                if self == nil { nextAudio.stop() }
+            }
         }
         let nextSource = ScreenSource(settings: accepted, displayID: display)
         nextSource.setShowsCursor(pointerLocked)
@@ -1261,7 +1270,7 @@ final class HostSession {
                 self?.captureFailed(error, generation: generation)
                 return
             }
-            guard let self else { return }
+            guard let self else { nextSource.stop(); return }
             self.stateLock.lock()
             let current = self.captureGeneration
             let stillCurrent = current == generation && self.running && self.configured
@@ -1277,6 +1286,18 @@ final class HostSession {
             _ = self.control?.send(hostState: self.state)
             self.onStateChange?()
         }
+    }
+
+    private func audioCaptureFailed(_ error: Error, generation: UInt64) {
+        stateLock.lock()
+        guard running, generation == captureGeneration else {
+            stateLock.unlock()
+            return
+        }
+        configurationError = "audio capture: " + String(describing: error)
+        stateLock.unlock()
+        _ = control?.send(hostState: state)
+        onStateChange?()
     }
 
     /// A capture stream that is not running: report it, then try again.

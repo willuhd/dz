@@ -24,9 +24,11 @@ final class AudioSource: NSObject, SCStreamOutput, SCStreamDelegate {
     /// start() awaits ScreenCaptureKit twice before it can publish its stream.
     /// stop() used to see nil during that window and return, then start resumed
     /// and installed a live capture nobody owned. A generation makes a stopped
-    /// start retire the stream it created instead.
+    /// start retire the stream it created instead, and a stopped instance
+    /// refuses a start that begins after stop.
     private let stateLock = NSLock()
     private var generation: UInt64 = 0
+    private var stopped = false
     private let queue = DispatchQueue(label: "dz.audio.capture", qos: .userInteractive)
     private let displayID: CGDirectDisplayID
 
@@ -36,8 +38,16 @@ final class AudioSource: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     func start() async throws {
-        stateLock.lock(); generation &+= 1; let mine = generation; stateLock.unlock()
+        stateLock.lock()
+        if stopped { stateLock.unlock(); return }
+        generation &+= 1
+        let mine = generation
+        stateLock.unlock()
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        stateLock.lock()
+        let stillWantedAfterContent = !stopped && generation == mine
+        stateLock.unlock()
+        guard stillWantedAfterContent else { return }
         guard let display = content.displays.first(where: { $0.displayID == displayID }) ?? content.displays.first else {
             throw CaptureError.noDisplay
         }
@@ -54,7 +64,7 @@ final class AudioSource: NSObject, SCStreamOutput, SCStreamDelegate {
         try stream.addStreamOutput(self, type: .audio, sampleHandlerQueue: queue)
         try await stream.startCapture()
         stateLock.lock()
-        let stillWanted = generation == mine
+        let stillWanted = !stopped && generation == mine
         if stillWanted { self.stream = stream }
         stateLock.unlock()
         guard stillWanted else {
@@ -73,6 +83,7 @@ final class AudioSource: NSObject, SCStreamOutput, SCStreamDelegate {
         queue.sync {
             stateLock.lock()
             generation &+= 1
+            stopped = true
             running = stream
             stream = nil
             stateLock.unlock()

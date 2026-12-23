@@ -74,6 +74,8 @@ final class ScreenSource: NSObject, SCStreamOutput, SCStreamDelegate {
     /// visibility change can be applied without rebuilding capture.
     private var configuration: SCStreamConfiguration?
     private var cursorUpdate: Task<Void, Never>?
+    private var generation: UInt64 = 0
+    private var stopped = false
     /// Whether the host cursor is included in captured frames. Off in free
     /// mode so the client's local cursor is the only pointer; on in locked
     /// mode so the host's pointer is what the client sees.
@@ -155,6 +157,11 @@ final class ScreenSource: NSObject, SCStreamOutput, SCStreamDelegate {
     /// the same callback.
     func start() async throws {
         guard CGPreflightScreenCaptureAccess() else { throw CaptureError.notAuthorized }
+        streamLock.lock()
+        if stopped { streamLock.unlock(); return }
+        generation &+= 1
+        let mine = generation
+        streamLock.unlock()
         // A stream that is still up would keep delivering to the same handler
         // and be leaked when the new one replaced it. Its stop is awaited here
         // rather than fired and forgotten, because the new stream is about to
@@ -169,6 +176,10 @@ final class ScreenSource: NSObject, SCStreamOutput, SCStreamDelegate {
         } catch {
             throw CaptureError.stream(error.localizedDescription)
         }
+        streamLock.lock()
+        let stillWanted = !stopped && generation == mine
+        streamLock.unlock()
+        guard stillWanted else { return }
         // The display that was asked for, or nothing. Falling back to the first
         // display in the list shares a different screen than the one chosen and
         // the picture is the only place that shows it.
@@ -184,10 +195,6 @@ final class ScreenSource: NSObject, SCStreamOutput, SCStreamDelegate {
         config.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
         config.captureResolution = .best
         config.queueDepth = 3
-        streamLock.lock()
-        config.showsCursor = showsCursor
-        configuration = config
-        streamLock.unlock()
         // The capture cadence is capped at what the display can actually show.
         // Asking for more made ScreenCaptureKit deliver duplicated frames at
         // the requested rate, so a 240 setting spun the capture pipeline four
@@ -208,17 +215,53 @@ final class ScreenSource: NSObject, SCStreamOutput, SCStreamDelegate {
         }
         // Published before the start is awaited, so a stop that arrives while
         // the stream is coming up retires this one rather than nothing.
-        streamLock.lock(); self.stream = stream; streamLock.unlock()
+        streamLock.lock()
+        let stillWantedAtPublish = !stopped && generation == mine
+        if stillWantedAtPublish {
+            config.showsCursor = showsCursor
+            configuration = config
+            self.stream = stream
+        }
+        streamLock.unlock()
+        guard stillWantedAtPublish else {
+            try? await stream.stopCapture()
+            return
+        }
         do {
             try await stream.startCapture()
         } catch {
-            _ = takeStream()
+            streamLock.lock()
+            if self.stream === stream {
+                self.stream = nil
+                self.configuration = nil
+            }
+            let aborted = stopped || generation != mine
+            streamLock.unlock()
+            if aborted { return }
             throw CaptureError.stream(error.localizedDescription)
+        }
+        streamLock.lock()
+        let stillCurrent = !stopped && generation == mine && self.stream === stream
+        if !stillCurrent, self.stream === stream {
+            self.stream = nil
+            self.configuration = nil
+        }
+        streamLock.unlock()
+        guard stillCurrent else {
+            try? await stream.stopCapture()
+            return
         }
     }
 
     func stop() {
-        guard let running = takeStream() else { return }
+        streamLock.lock()
+        generation &+= 1
+        stopped = true
+        let running = stream
+        stream = nil
+        configuration = nil
+        streamLock.unlock()
+        guard let running else { return }
         Task { try? await running.stopCapture() }
     }
 
