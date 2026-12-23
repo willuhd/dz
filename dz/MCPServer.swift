@@ -105,7 +105,12 @@ final class MCPServer: NSObject {
     /// over HTTP, so an MCP client cannot approve its own foreground request.
     let uiToken = UUID().uuidString
     /// Set when the user shares this Mac's MCP endpoint beyond loopback.
-    static var bindAll = false
+    private static let bindAllLock = NSLock()
+    private static var _bindAll = false
+    static var bindAll: Bool {
+        get { bindAllLock.lock(); defer { bindAllLock.unlock() }; return _bindAll }
+        set { bindAllLock.lock(); _bindAll = newValue; bindAllLock.unlock() }
+    }
     /// Required on every /mcp call while the endpoint is shared. Generated once
     /// and kept, because a token that changes on launch is not a token.
     /// Whether the endpoint is shared beyond this machine.
@@ -202,10 +207,9 @@ final class MCPServer: NSObject {
     private var leaseQueues: [String: DispatchQueue] = [:]
     private let controlTools: Set<String> = ["list_apps", "windows", "acquire", "release",
                                              "foreground_status", "files"]
-    // "move" posts a real mouseMoved event and warps the cursor when the lease
-    // is foreground, so it is input like the rest of them. "press" performs an
-    // accessibility action, so it shares the gate that serializes foreground
-    // preemption against desktop-mutating work.
+    // "press" performs an accessibility action, so it shares the gate that
+    // serializes foreground preemption against desktop-mutating work. "move"
+    // only draws a marker and saves the cursor position.
     private let inputTools: Set<String> = ["click", "type", "key", "scroll", "drag", "hover", "move", "press"]
     let connGate = DispatchSemaphore(value: 8)
     var onStateChange: (() -> Void)?
@@ -325,7 +329,9 @@ final class MCPServer: NSObject {
         guard let origin = origin?.lowercased(), !origin.isEmpty else { return true }
         if origin == "http://127.0.0.1:\(port)" || origin == "http://localhost:\(port)" { return true }
         guard bindAll else { return false }
-        return false
+        guard let url = URL(string: origin), url.scheme == "http", let host = url.host,
+              url.port == Int(port) else { return false }
+        return allowedHost(host + ":" + String(port), port: port)
     }
 
     private static func makeListener(port: UInt16) -> Int32? {
@@ -596,7 +602,8 @@ final class MCPServer: NSObject {
             return
         }
         if pathOnly == "/api/state" && req.method == "GET" {
-            let sessions = SessionStore.shared.sessions().filter { $0.scope != .foreground }.map { s -> [String: Any] in
+            let allSessions = SessionStore.shared.sessions()
+            let sessions = allSessions.filter { $0.scope != .foreground }.map { s -> [String: Any] in
                 var d: [String: Any] = ["pid": Int(s.pid), "app": s.appName, "agent": s.agent ?? "unknown",
                                          "id": s.id, "acquisitionId": s.id, "token": s.token,
                                          "scope": s.scope.rawValue,
@@ -610,7 +617,7 @@ final class MCPServer: NSObject {
             // first window lease's when the app was taken window by window.
             var apps: [[String: Any]] = []
             var seen = Set<Int32>()
-            for s in SessionStore.shared.sessions() where s.scope != .foreground {
+            for s in allSessions where s.scope != .foreground {
                 if seen.contains(s.pid) {
                     if s.scope != .app { continue }
                     if let i = apps.firstIndex(where: { ($0["pid"] as? Int) == Int(s.pid) }) {
@@ -666,6 +673,7 @@ final class MCPServer: NSObject {
             guard isJSON else { send(fd, status: "415 Unsupported Media Type", body: Data("{\"error\":\"application/json required\"}".utf8)); return }
             let obj = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any] ?? [:]
             if let pid = (obj["pid"] as? Int) ?? (obj["pid"] as? Double).flatMap({ Int(exactly: $0) }) {
+                InputGate.shared.preempt()
                 let wid = (obj["wid"] as? Int) ?? (obj["wid"] as? Double).flatMap({ Int(exactly: $0) })
                 let p32 = Int32(clamping: pid)
                 let w32 = wid.flatMap { $0 > 0 && $0 <= Int(UInt32.max) ? UInt32($0) : nil }

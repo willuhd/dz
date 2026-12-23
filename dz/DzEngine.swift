@@ -487,8 +487,12 @@ final class DzEngine {
             guard ForegroundCoordinator.shared.release(id: session.id) else {
                 return errorResult("RELEASE_FAILED", "the foreground grant could not be released")
             }
-        } else if case .failure(let e) = SessionStore.shared.release(id: session.id) {
-            return leaseErrorResult(e)
+        } else {
+            InputGate.shared.preempt()
+            let released = InputGate.shared.withLock { SessionStore.shared.release(id: session.id) }
+            if case .failure(let e) = released {
+                return leaseErrorResult(e)
+            }
         }
         dropSessionCaches(session.id)
         return toolResultText("{\"ok\":true}")
@@ -709,7 +713,7 @@ final class DzEngine {
         } else {
             postMouseMoved(pid: s.pid, wid: target.wid, local: local, screen: mapped.screen, bg: bg, group: group)
         }
-        usleep(80_000)
+        if !sleepUnlessCancelled(80_000) { return errorResult("PREEMPTED", "input was revoked") }
         SessionStore.shared.saveCursor(sessionID: s.id, wid: target.wid, x: Double(mapped.screen.x), y: Double(mapped.screen.y))
         let grid = clampInt(pInt(params, "grid"), 0, 1000, 0)
         let captured = captureSnapshot(s, target: target, region: CGRect(x: 0, y: 0, width: 1, height: 1),
@@ -766,12 +770,13 @@ final class DzEngine {
         /// hitting any element.
         func primer() {
             guard bg else { return }
+            if InputGate.shared.isCancelled() { return }
             if let move = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved,
                                   mouseCursorPosition: mapped.screen, mouseButton: .left) {
                 routeMouse(move, wid: target.wid, pid: s.pid, local: local, clickState: 0, phase: 2, group: group)
                 postToPid(move, pid: s.pid)
             }
-            usleep(10_000)
+            _ = sleepUnlessCancelled(10_000)
             let away = CGPoint(x: -1, y: -1)
             for (type, phase) in [(CGEventType.leftMouseDown, Int64(1)), (CGEventType.leftMouseUp, Int64(2))] {
                 guard let event = CGEvent(mouseEventSource: nil, mouseType: type,
@@ -803,13 +808,13 @@ final class DzEngine {
                 if bg {
                     routeMouse(down, wid: target.wid, pid: s.pid, local: local, clickState: Int64(i + 1), phase: 3, group: group)
                     routeMouse(up, wid: target.wid, pid: s.pid, local: local, clickState: Int64(i + 1), phase: 3, group: group)
-                    postToPid(down, pid: s.pid); usleep(30_000); postToPid(up, pid: s.pid)
+                    postToPid(down, pid: s.pid); _ = sleepUnlessCancelled(30_000); postToPid(up, pid: s.pid)
                 } else {
                     down.setIntegerValueField(.mouseEventClickState, value: Int64(i + 1))
                     up.setIntegerValueField(.mouseEventClickState, value: Int64(i + 1))
-                    down.post(tap: .cghidEventTap); usleep(30_000); up.post(tap: .cghidEventTap)
+                    down.post(tap: .cghidEventTap); _ = sleepUnlessCancelled(30_000); up.post(tap: .cghidEventTap)
                 }
-                if dbl && i == 0 { usleep(80_000) }
+                if dbl && i == 0, !sleepUnlessCancelled(80_000) { break }
             }
         }
         // Where the click is aimed, so that a dismissal cannot pass for success:
@@ -999,16 +1004,25 @@ final class DzEngine {
             if foreground { warpCursor(to: from.screen) }
             if bg { Sky.shared.beginBackgroundInput(pid: s.pid, wid: target.wid) }
             if let d = event(.leftMouseDown, from.screen) { send(d) }
-            if startHold > 0 { usleep(UInt32(startHold * 1000)) }
+            var lastPoint = from.screen
+            if startHold > 0, !sleepUnlessCancelled(UInt32(startHold * 1000)) {
+                if let u = event(.leftMouseUp, lastPoint) { send(u) }
+                return
+            }
             for i in 1...steps {
+                if InputGate.shared.isCancelled() { break }
                 let t = Double(i) / Double(steps)
                 let p = CGPoint(x: from.screen.x + (to.screen.x - from.screen.x) * t,
                                 y: from.screen.y + (to.screen.y - from.screen.y) * t)
                 if let e = event(.leftMouseDragged, p) { send(e) }
-                usleep(UInt32(stepMs * 1000))
+                lastPoint = p
+                if !sleepUnlessCancelled(UInt32(stepMs * 1000)) { break }
             }
-            if endHold > 0 { usleep(UInt32(endHold * 1000)) }
-            if let u = event(.leftMouseUp, to.screen) { send(u) }
+            if endHold > 0, !sleepUnlessCancelled(UInt32(endHold * 1000)) {
+                if let u = event(.leftMouseUp, lastPoint) { send(u) }
+                return
+            }
+            if let u = event(.leftMouseUp, lastPoint) { send(u) }
         }
         work()
         SessionStore.shared.saveCursor(sessionID: s.id, wid: target.wid, x: Double(to.screen.x), y: Double(to.screen.y))

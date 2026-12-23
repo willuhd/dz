@@ -99,13 +99,17 @@ func dropSessionCaches(_ sessionID: String) {
 final class InputGate {
     static let shared = InputGate()
     private let condition = NSCondition()
+    private let tokenKey = "dz.inputgate.token"
     private var busy = false
+    private var cancelled: UInt64 = 0
 
-    private func acquire() {
+    private func acquire() -> UInt64 {
         condition.lock()
         while busy { condition.wait() }
         busy = true
+        let token = cancelled
         condition.unlock()
+        return token
     }
 
     private func release() {
@@ -116,9 +120,32 @@ final class InputGate {
     }
 
     func withLock<T>(_ body: () -> T) -> T {
-        acquire()
-        defer { release() }
+        let token = acquire()
+        let dictionary = Thread.current.threadDictionary
+        let previous = dictionary[tokenKey]
+        dictionary[tokenKey] = token
+        defer {
+            if let previous { dictionary[tokenKey] = previous }
+            else { dictionary.removeObject(forKey: tokenKey) }
+            release()
+        }
         return body()
+    }
+
+    /// Interrupt the action currently holding the gate. Input loops poll
+    /// isCancelled and stop between key/step sleeps so revocation and quit do
+    /// not sit behind a long type or drag.
+    func preempt() {
+        condition.lock()
+        cancelled &+= 1
+        condition.broadcast()
+        condition.unlock()
+    }
+
+    func isCancelled() -> Bool {
+        guard let token = Thread.current.threadDictionary[tokenKey] as? UInt64 else { return false }
+        condition.lock(); defer { condition.unlock() }
+        return token != cancelled
     }
 }
 /// Human input invalidates the foreground observation, not the grant. The
@@ -284,6 +311,7 @@ final class ForegroundCoordinator {
         // The commit happens under the gate and under one lock, so nothing can
         // acquire a background lease between the revoke and the grant, and a
         // request that expired while we waited cannot hand out an unheld grant.
+        InputGate.shared.preempt()
         let committed: Active? = InputGate.shared.withLock {
             lock.lock()
             guard pending?.requestId == p.requestId else {
@@ -324,6 +352,7 @@ final class ForegroundCoordinator {
     }
 
     func stop() {
+        InputGate.shared.preempt()
         InputGate.shared.withLock { stopUnderGate() }
     }
 
@@ -375,7 +404,8 @@ final class ForegroundCoordinator {
 
     /// Ends the grant when the presented id (or token) is the grant's own.
     func release(id: String) -> Bool {
-        InputGate.shared.withLock {
+        InputGate.shared.preempt()
+        return InputGate.shared.withLock {
             releaseUnderGate(id: id)
         }
     }

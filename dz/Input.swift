@@ -127,14 +127,27 @@ func postMouseMoved(pid: Int32, wid: UInt32, local: CGPoint, screen: CGPoint, bg
         e.post(tap: .cghidEventTap)
     }
 }
+/// Sleeps in short slices so a preempted input action stops promptly.
+func sleepUnlessCancelled(_ microseconds: UInt32) -> Bool {
+    var remaining = microseconds
+    while remaining > 0 {
+        if InputGate.shared.isCancelled() { return false }
+        let slice = min(remaining, 10_000)
+        usleep(slice)
+        remaining -= slice
+    }
+    return !InputGate.shared.isCancelled()
+}
+
 func postKey(_ code: UInt16, pid: Int32, bg: Bool, holdMs: Int, flags: CGEventFlags = [], char: String? = nil) {
+    if InputGate.shared.isCancelled() { return }
     if let dn = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: true) {
         tagSynthetic(dn)
         dn.flags = flags
         if let c = char { keyboardSetUnicode(dn, c) }
         if bg { postToPid(dn, pid: pid) } else { dn.post(tap: .cghidEventTap) }
     }
-    usleep(UInt32(max(holdMs, 0) * 1000))
+    _ = sleepUnlessCancelled(UInt32(max(holdMs, 0) * 1000))
     if let up = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: false) {
         tagSynthetic(up)
         up.flags = flags
@@ -163,6 +176,7 @@ func utf16Chunks(_ s: String, limit: Int = 16) -> [[UniChar]] {
 }
 func typeText(_ text: String, pid: Int32, bg: Bool) {
     for ch in text {
+        if InputGate.shared.isCancelled() { break }
         if ch == "\n" || ch == "\r" { postKey(36, pid: pid, bg: bg, holdMs: 15); continue }
         if ch == "\t" { postKey(48, pid: pid, bg: bg, holdMs: 15); continue }
         // A keycode as well as the text: an app that reads keycodes saw nothing
@@ -170,7 +184,7 @@ func typeText(_ text: String, pid: Int32, bg: Bool) {
         // into a web page did nothing while its shortcuts worked.
         if let key = KeyNames.typingKey(for: ch) {
             postCharacter(key, text: String(ch), pid: pid, bg: bg)
-            usleep(4_000)
+            if !sleepUnlessCancelled(4_000) { break }
             continue
         }
         // Off the ANSI layout, so characters are all a posted event can carry.
@@ -184,7 +198,7 @@ func typeText(_ text: String, pid: Int32, bg: Bool) {
             if bg { postToPid(dn, pid: pid); postToPid(up, pid: pid) }
             else { dn.post(tap: .cghidEventTap); up.post(tap: .cghidEventTap) }
         }
-        usleep(4_000)
+        if !sleepUnlessCancelled(4_000) { break }
     }
 }
 
