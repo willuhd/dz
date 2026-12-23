@@ -1033,24 +1033,46 @@ final class StreamView: NSView {
         onInput?(mouseEvent(kind, event, button: button))
     }
 
+    private func insidePicture(_ event: NSEvent) -> Bool {
+        if pointerCapture == .locked { return true }
+        let point = convert(event.locationInWindow, from: nil)
+        return pictureRect.contains(point)
+    }
+
     override func mouseMoved(with event: NSEvent) {
-        if pointerCapture != .locked {
-            let point = convert(event.locationInWindow, from: nil)
-            guard pictureRect.contains(point) else { return }
-        }
+        guard insidePicture(event) else { return }
         sendMouse(.mouseMove, event)
     }
     override func mouseDragged(with event: NSEvent) { sendMouse(.mouseDrag, event) }
     override func rightMouseDragged(with event: NSEvent) { sendMouse(.mouseDrag, event, button: 1) }
     override func otherMouseDragged(with event: NSEvent) { sendMouse(.mouseDrag, event, button: 2) }
-    override func mouseDown(with event: NSEvent) { heldButtons.insert(0); sendMouse(.mouseDown, event) }
-    override func mouseUp(with event: NSEvent) { heldButtons.remove(0); sendMouse(.mouseUp, event) }
-    override func rightMouseDown(with event: NSEvent) { heldButtons.insert(1); sendMouse(.mouseDown, event, button: 1) }
-    override func rightMouseUp(with event: NSEvent) { heldButtons.remove(1); sendMouse(.mouseUp, event, button: 1) }
-    override func otherMouseDown(with event: NSEvent) { heldButtons.insert(2); sendMouse(.mouseDown, event, button: 2) }
-    override func otherMouseUp(with event: NSEvent) { heldButtons.remove(2); sendMouse(.mouseUp, event, button: 2) }
+    override func mouseDown(with event: NSEvent) {
+        guard insidePicture(event) else { return }
+        heldButtons.insert(0); sendMouse(.mouseDown, event)
+    }
+    override func mouseUp(with event: NSEvent) {
+        guard heldButtons.contains(0) else { return }
+        heldButtons.remove(0); sendMouse(.mouseUp, event)
+    }
+    override func rightMouseDown(with event: NSEvent) {
+        guard insidePicture(event) else { return }
+        heldButtons.insert(1); sendMouse(.mouseDown, event, button: 1)
+    }
+    override func rightMouseUp(with event: NSEvent) {
+        guard heldButtons.contains(1) else { return }
+        heldButtons.remove(1); sendMouse(.mouseUp, event, button: 1)
+    }
+    override func otherMouseDown(with event: NSEvent) {
+        guard insidePicture(event) else { return }
+        heldButtons.insert(2); sendMouse(.mouseDown, event, button: 2)
+    }
+    override func otherMouseUp(with event: NSEvent) {
+        guard heldButtons.contains(2) else { return }
+        heldButtons.remove(2); sendMouse(.mouseUp, event, button: 2)
+    }
 
     override func scrollWheel(with event: NSEvent) {
+        guard insidePicture(event) else { return }
         var out = mouseEvent(.scroll, event)
         out.dx = Double(event.scrollingDeltaX)
         out.dy = Double(event.scrollingDeltaY)
