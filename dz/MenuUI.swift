@@ -1,4 +1,5 @@
 import Cocoa
+import QuartzCore
 import WebKit
 
 // MARK: - web UI (dz/index.html, transparent over native glass)
@@ -44,6 +45,7 @@ final class AppDragView: NSView, NSDraggingSource {
 final class AppIconView: NSImageView {
     init(fileURL: URL) {
         super.init(frame: .zero)
+        wantsLayer = true
         image = NSWorkspace.shared.icon(forFile: fileURL.path)
         imageScaling = .scaleProportionallyUpOrDown
     }
@@ -89,6 +91,8 @@ final class PopoverVC: NSViewController, WKNavigationDelegate, WKScriptMessageHa
     /// The two overlays the page places by rect, created on first ask.
     private var permDrag: NSView?
     private var aboutIcon: NSView?
+    private var aboutIconVisible = false
+    private var aboutIconFadeGeneration = 0
 
     private static func rememberedHeight() -> CGFloat {
         let stored = UserDefaults.standard.double(forKey: rememberedHeightKey)
@@ -347,7 +351,7 @@ final class PopoverVC: NSViewController, WKNavigationDelegate, WKScriptMessageHa
             guard let dict = message.body as? [String: Any] else { return }
             let rect = Self.pageRect(dict)
             if message.name == "dzAboutIcon" {
-                place(&aboutIcon, rect: rect) { AppIconView(fileURL: Bundle.main.bundleURL) }
+                placeAboutIcon(rect)
             } else {
                 place(&permDrag, rect: rect) { AppDragView(fileURL: Bundle.main.bundleURL) }
             }
@@ -365,6 +369,47 @@ final class PopoverVC: NSViewController, WKNavigationDelegate, WKScriptMessageHa
               let w = (dict["width"] as? NSNumber)?.doubleValue, let h = (dict["height"] as? NSNumber)?.doubleValue,
               w > 0, h > 0 else { return nil }
         return NSRect(x: x, y: y, width: w, height: h)
+    }
+
+    /// The About icon is a native view over the page, so the page's own fade
+    /// cannot animate it. Match the page's transition by fading its alpha.
+    private func placeAboutIcon(_ rect: NSRect?) {
+        aboutIconFadeGeneration &+= 1
+        let generation = aboutIconFadeGeneration
+        if let rect {
+            if aboutIcon == nil {
+                let overlay = AppIconView(fileURL: Bundle.main.bundleURL)
+                overlay.autoresizingMask = []
+                overlay.alphaValue = 0
+                view.addSubview(overlay, positioned: .above, relativeTo: webView)
+                aboutIcon = overlay
+            }
+            guard let icon = aboutIcon else { return }
+            icon.frame = rect
+            icon.isHidden = false
+            aboutIconVisible = true
+            if icon.alphaValue >= 0.999 { return }
+            NSAnimationContext.runAnimationGroup({ context in
+                context.duration = 0.2
+                context.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                icon.animator().alphaValue = 1
+            })
+        } else {
+            guard let icon = aboutIcon, !icon.isHidden else {
+                aboutIconVisible = false
+                return
+            }
+            aboutIconVisible = false
+            NSAnimationContext.runAnimationGroup({ context in
+                context.duration = 0.18
+                context.timingFunction = CAMediaTimingFunction(name: .easeIn)
+                icon.animator().alphaValue = 0
+            }, completionHandler: { [weak self, weak icon] in
+                guard let self, let icon, self.aboutIconFadeGeneration == generation,
+                      !self.aboutIconVisible else { return }
+                icon.isHidden = true
+            })
+        }
     }
 
     /// Shows one overlay where the page put it, or hides it when it has gone.
