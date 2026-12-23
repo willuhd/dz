@@ -9,9 +9,7 @@
 //
 
 import Cocoa
-import ColorSync
 import CoreGraphics
-import Darwin
 
 final class SessionController: NSObject {
     static let shared = SessionController()
@@ -674,13 +672,11 @@ final class SpacesTouchBarView: NSView {
 
 
 /// Native desktop actions performed on the host at the client's request.
-/// These invoke the host's own Spaces and Mission Control rather than
-/// synthesizing arrow keys.
+/// Mission Control uses the Dock's own notification; Spaces post the same
+/// Control-arrow chord a keyboard would, so macOS runs its normal animated
+/// Space transition.
 enum HostActions {
     private typealias CoreDockSendNotificationFn = @convention(c) (CFString, UnsafeMutableRawPointer?) -> Void
-    private typealias CGSMainConnectionIDFn = @convention(c) () -> UInt32
-    private typealias CGSCopyManagedDisplaySpacesFn = @convention(c) (UInt32) -> Unmanaged<CFArray>?
-    private typealias CGSManagedDisplaySetCurrentSpaceFn = @convention(c) (UInt32, CFString, UInt64) -> Void
 
     private static let coreDockSendNotification: CoreDockSendNotificationFn? = {
         guard let handle = dlopen("/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices", RTLD_LAZY),
@@ -688,26 +684,14 @@ enum HostActions {
         return unsafeBitCast(symbol, to: CoreDockSendNotificationFn.self)
     }()
 
-    private static let skyLight: UnsafeMutableRawPointer? = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_LAZY)
-    private static let mainConnectionID: CGSMainConnectionIDFn? = {
-        guard let skyLight, let symbol = dlsym(skyLight, "CGSMainConnectionID") else { return nil }
-        return unsafeBitCast(symbol, to: CGSMainConnectionIDFn.self)
-    }()
-    private static let copyManagedDisplaySpaces: CGSCopyManagedDisplaySpacesFn? = {
-        guard let skyLight, let symbol = dlsym(skyLight, "CGSCopyManagedDisplaySpaces") else { return nil }
-        return unsafeBitCast(symbol, to: CGSCopyManagedDisplaySpacesFn.self)
-    }()
-    private static let setCurrentSpace: CGSManagedDisplaySetCurrentSpaceFn? = {
-        guard let skyLight, let symbol = dlsym(skyLight, "CGSManagedDisplaySetCurrentSpace") else { return nil }
-        return unsafeBitCast(symbol, to: CGSManagedDisplaySetCurrentSpaceFn.self)
-    }()
+    private static let spaceQueue = DispatchQueue(label: "dz.host.spaces", qos: .userInteractive)
 
     static func perform(_ action: HostAction) {
         switch action {
         case .missionControl: toggleMissionControl()
         case .applicationWindows: toggleApplicationWindows()
-        case .spaceLeft: switchSpace(-1)
-        case .spaceRight: switchSpace(1)
+        case .spaceLeft: postSpaceChord(right: false)
+        case .spaceRight: postSpaceChord(right: true)
         }
     }
 
@@ -719,39 +703,33 @@ enum HostActions {
         coreDockSendNotification?("com.apple.expose.front.awake" as CFString, nil)
     }
 
-    static func switchSpace(_ direction: Int) {
-        guard let mainConnectionID, let copyManagedDisplaySpaces, let setCurrentSpace else { return }
-        let connection = mainConnectionID()
-        guard let displays = copyManagedDisplaySpaces(connection)?.takeRetainedValue() as? [[String: Any]] else { return }
-        let screen = NSApp.keyWindow?.screen ?? NSApp.mainWindow?.screen ?? NSScreen.main
-        let uuid = screen.flatMap(displayUUID)
-        let display = displays.first { display in
-            guard let id = display["Display Identifier"] as? String, let uuid else { return false }
-            return id.caseInsensitiveCompare(uuid) == .orderedSame
-        } ?? displays.first
-        guard let display,
-              let spaces = display["Spaces"] as? [[String: Any]],
-              let displayID = display["Display Identifier"] as? String else { return }
-        let ids = spaces.compactMap { spaceID($0["id64"]) }
-        guard let current = spaceID((display["Current Space"] as? [String: Any])?["id64"]),
-              let index = ids.firstIndex(of: current) else { return }
-        let target = index + direction
-        guard ids.indices.contains(target) else { return }
-        setCurrentSpace(connection, displayID as CFString, ids[target])
-    }
-
-    private static func displayUUID(_ screen: NSScreen) -> String? {
-        guard let number = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber else { return nil }
-        let displayID = CGDirectDisplayID(number.uint32Value)
-        let uuid = CGDisplayCreateUUIDFromDisplayID(displayID).takeRetainedValue()
-        return CFUUIDCreateString(nil, uuid) as String
-    }
-
-    private static func spaceID(_ value: Any?) -> UInt64? {
-        if let number = value as? NSNumber { return number.uint64Value }
-        if let value = value as? UInt64 { return value }
-        if let value = value as? Int { return UInt64(value) }
-        return nil
+    private static func postSpaceChord(right: Bool) {
+        spaceQueue.async {
+            let source = CGEventSource(stateID: .hidSystemState)
+            let control: CGEventFlags = .maskControl
+            let keyCode: CGKeyCode = right ? 124 : 123
+            let controlKey: CGKeyCode = 59
+            func flags(_ down: Bool) {
+                guard let event = CGEvent(source: source) else { return }
+                event.type = .flagsChanged
+                event.setIntegerValueField(.keyboardEventKeycode, value: Int64(controlKey))
+                event.flags = down ? control : []
+                event.post(tap: .cghidEventTap)
+            }
+            flags(true)
+            Thread.sleep(forTimeInterval: 0.012)
+            if let down = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: true) {
+                down.flags = control
+                down.post(tap: .cghidEventTap)
+            }
+            Thread.sleep(forTimeInterval: 0.012)
+            if let up = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: false) {
+                up.flags = control
+                up.post(tap: .cghidEventTap)
+            }
+            Thread.sleep(forTimeInterval: 0.012)
+            flags(false)
+        }
     }
 }
 

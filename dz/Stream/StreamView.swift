@@ -1030,7 +1030,13 @@ final class StreamView: NSView {
         onInput?(mouseEvent(kind, event, button: button))
     }
 
-    override func mouseMoved(with event: NSEvent) { sendMouse(.mouseMove, event) }
+    override func mouseMoved(with event: NSEvent) {
+        if pointerCapture != .locked {
+            let point = convert(event.locationInWindow, from: nil)
+            guard pictureRect.contains(point) else { return }
+        }
+        sendMouse(.mouseMove, event)
+    }
     override func mouseDragged(with event: NSEvent) { sendMouse(.mouseDrag, event) }
     override func rightMouseDragged(with event: NSEvent) { sendMouse(.mouseDrag, event, button: 1) }
     override func otherMouseDragged(with event: NSEvent) { sendMouse(.mouseDrag, event, button: 2) }
