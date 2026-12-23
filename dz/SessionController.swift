@@ -207,7 +207,7 @@ final class SessionController: NSObject {
         // is AppKit.
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             do {
-                let channel = try ControlChannel(host: address, port: 47901)
+                let channel = try Self.connectChannel(host: address, port: 47901)
                 DispatchQueue.main.async {
                     guard let self else { channel.close(); return }
                     guard self.sessionGeneration == generation, self.role == nil else {
@@ -223,6 +223,27 @@ final class SessionController: NSObject {
                 }
             }
         }
+    }
+
+    /// The host may still be binding its listener when the first Connect is
+    /// clicked, and the network route may still be settling. Retry the
+    /// transient connect errors briefly before showing an error.
+    private static func connectChannel(host: String, port: UInt16) throws -> ControlChannel {
+        let retryable: Set<Int32> = [ECONNREFUSED, EHOSTUNREACH, ENETUNREACH, ETIMEDOUT]
+        var last: Error?
+        for attempt in 0..<4 {
+            do {
+                return try ControlChannel(host: host, port: port, timeout: 1.5)
+            } catch let error as ControlError {
+                last = error
+                if case .connect(let code) = error, retryable.contains(code), attempt < 3 {
+                    Thread.sleep(forTimeInterval: 0.25)
+                    continue
+                }
+                throw error
+            }
+        }
+        throw last ?? ControlError.connect(ETIMEDOUT)
     }
 
     /// Builds the session around a connection that is already established.
@@ -409,7 +430,6 @@ final class SessionController: NSObject {
     func showWindow(for view: StreamView, size streamSize: NSSize, show: Bool = true) {
         currentStreamSize = streamSize
         let size = fitted(streamSize)
-        NSApp.setActivationPolicy(.regular)
         let window = NSWindow(contentRect: NSRect(origin: .zero, size: size),
                               styleMask: [.titled, .closable, .resizable, .miniaturizable],
                               backing: .buffered, defer: false)
@@ -505,7 +525,6 @@ final class SessionController: NSObject {
         window?.touchBar = nil
         window = nil
         pointerTouchBarButton = nil
-        NSApp.setActivationPolicy(.accessory)
         onChange?()
     }
 

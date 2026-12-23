@@ -5317,7 +5317,7 @@ enum SelfTest {
             ok = false
         }
         let app = NSApplication.shared
-        app.setActivationPolicy(.accessory)
+        app.setActivationPolicy(.regular)
         let view = StreamView(frame: NSRect(x: 0, y: 0, width: 320, height: 200))
         SessionController.shared.showWindow(for: view, size: NSSize(width: 320, height: 200), show: false)
         guard let window = SessionController.shared.window else {
@@ -5354,8 +5354,8 @@ enum SelfTest {
         if SessionController.shared.isFullScreen { fail("a new window started fullscreen") }
         say("  regular app, titled resizable window, fullScreenPrimary")
         SessionController.shared.stop()
-        if app.activationPolicy() != .accessory {
-            fail("closing the client window left dz a regular app: \(app.activationPolicy().rawValue)")
+        if app.activationPolicy() != .regular {
+            fail("closing the client window left dz a non-regular app: \(app.activationPolicy().rawValue)")
         }
         say(ok ? "  PASS" : "  FAIL: the client window mode did not restore")
         return ok

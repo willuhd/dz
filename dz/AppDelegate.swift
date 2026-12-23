@@ -5,14 +5,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     var popover: NSPopover!
     var popVC: PopoverVC!
 
-    func applicationWillFinishLaunching(_ notification: Notification) {
-        // Menubar app: no Dock icon while idle. Accessory is safe for the
-        // Touch Bar function row; .prohibited tears it down.
-        NSApp.setActivationPolicy(.accessory)
-    }
-
     func applicationDidFinishLaunching(_ notification: Notification) {
         ProcessInfo.processInfo.disableAutomaticTermination("menubar-mcp")
+        // Start regular so AppKit sets up the Touch Bar function row, then
+        // hide the Dock icon. Switching to accessory after launch keeps the
+        // Touch Bar alive; switching at launch does not.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+            NSApp.setActivationPolicy(.accessory)
+        }
         // load menubar icon: MenuIcon.png is the template (Finder icon is the
         // Icon Composer AppIcon.icon, separate). Fall back to an arrow if missing.
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
