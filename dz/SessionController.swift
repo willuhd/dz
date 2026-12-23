@@ -250,6 +250,24 @@ final class SessionController: NSObject {
         throw last ?? ControlError.connect(ETIMEDOUT)
     }
 
+    /// The host's display and the requested resolution scale decide the
+    /// window's first shape. Using the saved profile alone made the window
+    /// open at one aspect and jump to the host's when the first frame arrived.
+    private static func initialStreamSize(settings: StreamSettings, hostState: HostSessionState?) -> NSSize {
+        if let state = hostState {
+            if let display = state.displays.first(where: { $0.id == state.displayID }) ?? state.displays.first {
+                let scale = max(0.1, min(1.0, settings.resolutionScale ?? 1.0))
+                var width = max(16, Int((Double(display.width) * scale).rounded(.down)))
+                var height = max(16, Int((Double(display.height) * scale).rounded(.down)))
+                width -= width % 2
+                height -= height % 2
+                return NSSize(width: width, height: height)
+            }
+            return NSSize(width: state.settings.width, height: state.settings.height)
+        }
+        return NSSize(width: settings.width, height: settings.height)
+    }
+
     /// Builds the session around a connection that is already established.
     private func finishConnect(channel: ControlChannel, settings: StreamSettings) {
         do {
@@ -271,7 +289,10 @@ final class SessionController: NSObject {
             client = session
             role = .client
             startStatsWatch()
-            showWindow(for: session.view, size: NSSize(width: settings.width, height: settings.height))
+            session.beginReading()
+            let initial = session.waitForInitialHostState(timeout: 1.0)
+            let initialSize = Self.initialStreamSize(settings: settings, hostState: initial)
+            showWindow(for: session.view, size: initialSize)
             session.start()
             onChange?()
         } catch {

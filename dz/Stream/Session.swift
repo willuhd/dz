@@ -1702,6 +1702,9 @@ final class ClientSession {
     /// changed shape without reporting it) and are adopted.
     private var expectedVideoSize: (width: Int, height: Int)?
     private var expectedSizeSetAt = Date.distantPast
+    private let hostStateReady = DispatchSemaphore(value: 0)
+    private var sawHostState = false
+    private var readingStarted = false
     /// The per-frame clock: the newest 256 frames, by `seq`. A ring rather than
     /// a growing array, because a session runs for hours and this is an
     /// instrument, not a log. Written from the decode queue and from the
@@ -1881,7 +1884,7 @@ final class ClientSession {
         clipboardStream?.onPayload = { [weak self] payload in self?.clipboard.apply(payload) }
         clipboard.onCopy = { [weak self] payload in self?.sendClipboard(payload) }
         clipboard.start()
-        control.startReading()
+        beginReading()
         startLinkReport()
     }
 
@@ -2117,11 +2120,32 @@ final class ClientSession {
         // and be rejected against the shape that is being replaced. The last
         // valid picture stays on screen until that replacement is handed over.
         view.expectGeometry(width: target.width, height: target.height)
+        if !sawHostState {
+            sawHostState = true
+            hostStateReady.signal()
+        }
         stateLock.unlock()
         if let error = state.error {
             DispatchQueue.main.async { [weak view] in view?.setStatus(error) }
         }
         notifyChanged()
+    }
+
+    /// Starts reading the control channel before the window exists, so the
+    /// host's first state can size the window before the first frame arrives.
+    func beginReading() {
+        guard !readingStarted else { return }
+        readingStarted = true
+        control.startReading()
+    }
+
+    /// Waits for the host's first state, or returns nil if it does not arrive
+    /// within the timeout. An older host that never sends state still opens a
+    /// window with the saved profile.
+    func waitForInitialHostState(timeout: TimeInterval) -> HostSessionState? {
+        _ = hostStateReady.wait(timeout: .now() + timeout)
+        stateLock.lock(); defer { stateLock.unlock() }
+        return hostState
     }
 
     /// Sends a new profile to the host. The host replies with hostState once
