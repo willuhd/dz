@@ -251,7 +251,7 @@ final class FrameAssembler {
     /// Frames that can be waiting at once, and fragments per frame. Both come
     /// from the network, so both are bounded.
     private let maxPendingFrames = 24
-    private let maxFragments = 4_096
+    private let maxFragments = Int(UInt16.max)
     /// Completed frames waiting behind a gap. A lossy second at 75 fps is 75
     /// frames at most; 128 leaves reorder headroom while stopping an attacker
     /// from accumulating completed frames for ever (they used to be unbounded).
@@ -395,13 +395,17 @@ final class FrameAssembler {
         // The gap timer belonged to the frame just skipped past.
         gapSince = nil
         for stale in ready.keys.filter({ $0 < index }) {
-            if let gone = ready.removeValue(forKey: stale) { bufferedBytes -= gone.count }
+            if let gone = ready.removeValue(forKey: stale) {
+                bufferedBytes -= gone.count
+                dropped += 1
+            }
             readySince.removeValue(forKey: stale)
             readyKeyframe.removeValue(forKey: stale)
         }
         for stale in pending.keys.filter({ $0 < index }) {
             if let gone = pending.removeValue(forKey: stale) {
                 bufferedBytes -= gone.byteCount
+                dropped += 1
             }
         }
     }
@@ -612,6 +616,8 @@ final class FrameAssembler {
                     // A frame given up on breaks the chain just as surely as
                     // one that expired part-way through: the next decodable
                     // picture has to be a keyframe.
+                    let skipped = Int(min(lowest &- nextExpected, 1_024))
+                    if skipped > 0 { dropped += skipped }
                     nextExpected = lowest
                     gapSince = nil
                     needsKeyframe = true

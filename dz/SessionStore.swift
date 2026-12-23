@@ -52,15 +52,20 @@ final class SessionStore {
         case foregroundActive
     }
 
-    private func newSession(pid: Int32, scope: LeaseScope, wid: UInt32?, coordSpace: CoordSpace, agent: String?) -> Session {
+    private func sessionInfo(pid: Int32, wid: UInt32?) -> (name: String, bid: String, title: String?) {
         let name = pid == 0 ? "This Mac" : appNameForPid(pid)
         let bid = pid == 0 ? "?" : (NSWorkspace.shared.runningApplications.first(where: { $0.processIdentifier == pid })?.bundleIdentifier ?? "?")
-        return Session(id: shortID(), token: shortID(), pid: pid, agent: agent, appName: name, bid: bid,
-                       scope: scope, wid: wid, coordSpace: coordSpace,
-                       windowTitle: wid.flatMap { windowTitle(wid: $0) })
+        return (name, bid, wid.flatMap { windowTitle(wid: $0) })
+    }
+
+    private func newSession(pid: Int32, scope: LeaseScope, wid: UInt32?, coordSpace: CoordSpace,
+                            agent: String?, info: (name: String, bid: String, title: String?)) -> Session {
+        Session(id: shortID(), token: shortID(), pid: pid, agent: agent, appName: info.name, bid: info.bid,
+                scope: scope, wid: wid, coordSpace: coordSpace, windowTitle: info.title)
     }
 
     func acquire(pid: Int32, scope: LeaseScope, wid: UInt32?, coordSpace: CoordSpace, agent: String?) -> Result<Session, LeaseError> {
+        let info = sessionInfo(pid: pid, wid: scope == .app ? nil : wid)
         lock.lock(); defer { lock.unlock() }
         // The foreground grant is a global hard preemption. acquireForeground
         // installs it under this same lock, so checking here is atomic with
@@ -83,7 +88,8 @@ final class SessionStore {
         case .foreground:
             return .failure(.badRequest("foreground grants are created through request_foreground"))
         }
-        let s = newSession(pid: pid, scope: scope, wid: (scope == .app ? nil : wid), coordSpace: coordSpace, agent: agent)
+        let s = newSession(pid: pid, scope: scope, wid: (scope == .app ? nil : wid),
+                           coordSpace: coordSpace, agent: agent, info: info)
         byId[s.id] = s
         byToken[s.token.lowercased()] = s.id
         return .success(s)
@@ -93,11 +99,13 @@ final class SessionStore {
     /// lease is revoked before the foreground session is created. The caller
     /// must have user approval and the global input lock already held.
     func acquireForeground(coordSpace: CoordSpace, agent: String?) -> Session {
+        let info = sessionInfo(pid: 0, wid: nil)
         lock.lock(); defer { lock.unlock() }
         byId.removeAll()
         byToken.removeAll()
         cursors.removeAll()
-        let s = newSession(pid: 0, scope: .foreground, wid: nil, coordSpace: coordSpace, agent: agent)
+        let s = newSession(pid: 0, scope: .foreground, wid: nil, coordSpace: coordSpace,
+                           agent: agent, info: info)
         byId[s.id] = s
         byToken[s.token.lowercased()] = s.id
         return s
@@ -121,6 +129,7 @@ final class SessionStore {
         if !pidAlive(s.pid) {
             forgetLocked(s)
             lock.unlock()
+            dropSessionCaches(s.id)
             return .failure(.invalidId(reason: "the target app exited; acquire again"))
         }
         lock.unlock()
@@ -135,6 +144,7 @@ final class SessionStore {
                 lock.lock()
                 forgetLocked(s)
                 lock.unlock()
+                dropSessionCaches(s.id)
                 return .failure(.invalidId(reason: "the pid now belongs to a different app; acquire again"))
             }
         }
@@ -142,23 +152,29 @@ final class SessionStore {
     }
 
     func release(id: String) -> Result<Void, LeaseError> {
-        lock.lock(); defer { lock.unlock() }
+        lock.lock()
         guard let s = lookupLocked(id) else {
+            lock.unlock()
             return .failure(.invalidId(reason: "no active lease with this acquisitionId or token"))
         }
         forgetLocked(s)
+        lock.unlock()
+        dropSessionCaches(s.id)
         return .success(())
     }
 
     func remove(id: String) {
-        lock.lock(); defer { lock.unlock() }
-        if let s = lookupLocked(id) { forgetLocked(s) }
+        lock.lock()
+        let s = lookupLocked(id)
+        if let s { forgetLocked(s) }
+        lock.unlock()
+        if let s { dropSessionCaches(s.id) }
     }
 
     /// UI action. With a wid, free that window lease; without one, free every
     /// lease belonging to the pid (the app row's "Free all").
     func free(pid: Int32, wid: UInt32? = nil) {
-        lock.lock(); defer { lock.unlock() }
+        lock.lock()
         let victims: [Session]
         if let wid = wid {
             victims = byId.values.filter { $0.pid == pid && $0.wid == wid }
@@ -166,22 +182,34 @@ final class SessionStore {
             victims = byId.values.filter { $0.pid == pid }
         }
         for s in victims { forgetLocked(s) }
+        lock.unlock()
+        for s in victims { dropSessionCaches(s.id) }
     }
 
 
     func sessions() -> [Session] {
-        lock.lock(); defer { lock.unlock() }
-        var live: [Session] = []
+        lock.lock()
         let all = Array(byId.values)
+        lock.unlock()
+        var live: [Session] = []
+        var forgotten: [String] = []
         for s in all {
             if s.scope == .foreground {
                 live.append(s)
                 continue
             }
-            if !pidAlive(s.pid) { forgetLocked(s); continue }
-            if s.bid != "?" && currentBid(s.pid) != s.bid { forgetLocked(s); continue }
+            var dead = !pidAlive(s.pid)
+            if !dead, s.bid != "?" { dead = currentBid(s.pid) != s.bid }
+            if dead {
+                lock.lock()
+                if let current = byId[s.id], current.token == s.token { forgetLocked(s) }
+                lock.unlock()
+                forgotten.append(s.id)
+                continue
+            }
             live.append(s)
         }
+        for id in forgotten { dropSessionCaches(id) }
         return live.sorted {
             if $0.appName != $1.appName { return $0.appName.localizedCaseInsensitiveCompare($1.appName) == .orderedAscending }
             if $0.scope != $1.scope { return $0.scope == .app && $1.scope != .app }

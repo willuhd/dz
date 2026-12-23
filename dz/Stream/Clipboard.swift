@@ -292,7 +292,7 @@ final class ClipboardSync {
 
     /// Writes a remote clip without sending it back out again.
     func apply(_ payload: ClipboardPayload) {
-        guard automatic else { return }
+        guard automatic, !payload.isEmpty, payload.fitsTheChannel else { return }
         queue.async { [weak self] in
             guard let self else { return }
             let item = self.read()

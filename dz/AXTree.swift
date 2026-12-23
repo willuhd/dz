@@ -20,12 +20,14 @@ final class AXIndexStore {
     private var bySession: [String: AXTreeSnapshot] = [:]
     private var globalEpoch: UInt64 = 0
     private var sessionEpochs: [String: UInt64] = [:]
+    private var inflight: [String: Int] = [:]
 
     func build(sessionID: String, pid: Int32, wid: UInt32?, maxDepth: Int, limit: Int,
                deadline: Date? = nil) -> Bool {
         lock.lock()
         let buildGlobal = globalEpoch
         let buildSession = sessionEpochs[sessionID] ?? 0
+        inflight[sessionID, default: 0] += 1
         lock.unlock()
         var nodes: [AXNode] = []
         var truncated = false
@@ -55,6 +57,13 @@ final class AXIndexStore {
             bySession[sessionID] = AXTreeSnapshot(nodes: nodes, truncated: truncated, timedOut: timedOut,
                                                   pid: pid, wid: scopedWid)
         }
+        let remaining = (inflight[sessionID] ?? 1) - 1
+        if remaining > 0 {
+            inflight[sessionID] = remaining
+        } else {
+            inflight.removeValue(forKey: sessionID)
+            sessionEpochs.removeValue(forKey: sessionID)
+        }
         lock.unlock()
         return current
     }
@@ -62,17 +71,30 @@ final class AXIndexStore {
     func nodes(sessionID: String) -> (nodes: [AXNode], truncated: Bool, timedOut: Bool)? {
         lock.lock(); defer { lock.unlock() }
         guard let tree = bySession[sessionID] else { return nil }
+        if SessionStore.shared.find(id: sessionID) == nil {
+            bySession.removeValue(forKey: sessionID)
+            return nil
+        }
         return (tree.nodes, tree.truncated, tree.timedOut)
     }
 
     func snapshot(sessionID: String) -> AXTreeSnapshot? {
         lock.lock(); defer { lock.unlock() }
-        return bySession[sessionID]
+        guard let tree = bySession[sessionID] else { return nil }
+        if SessionStore.shared.find(id: sessionID) == nil {
+            bySession.removeValue(forKey: sessionID)
+            return nil
+        }
+        return tree
     }
 
     func remove(sessionID: String) {
         lock.lock()
-        sessionEpochs[sessionID] = (sessionEpochs[sessionID] ?? 0) &+ 1
+        if inflight[sessionID] != nil {
+            sessionEpochs[sessionID] = (sessionEpochs[sessionID] ?? 0) &+ 1
+        } else {
+            sessionEpochs.removeValue(forKey: sessionID)
+        }
         bySession.removeValue(forKey: sessionID)
         lock.unlock()
     }
@@ -80,6 +102,7 @@ final class AXIndexStore {
     func removeAll() {
         lock.lock()
         globalEpoch &+= 1
+        sessionEpochs.removeAll()
         bySession.removeAll()
         lock.unlock()
     }

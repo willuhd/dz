@@ -87,14 +87,16 @@ final class AV1Decoder {
     /// Pushes one packet and returns a decoded frame if one came out.
     func decode(_ packet: Data) throws -> CVPixelBuffer? {
         guard let context else { return nil }
-        guard pending.count < Self.maxPending else {
-            throw DecodeError.queueOverflow
-        }
-        pending.append(packet)
 
         // Take anything already finished, and retry a held packet while there
-        // is room for it.
-        if let frame = try drain(context) { return frame }
+        // is room for it, before deciding the queue is full.
+        if let frame = try drain(context) {
+            guard pending.count < Self.maxPending else { throw DecodeError.queueOverflow }
+            pending.append(packet)
+            return frame
+        }
+        guard pending.count < Self.maxPending else { throw DecodeError.queueOverflow }
+        pending.append(packet)
         if carry != nil { return nil }
         guard !pending.isEmpty else { return nil }
         let next = pending.removeFirst()
@@ -139,9 +141,11 @@ final class AV1Decoder {
                     // `held` here would leave carry dangling and double-free
                     // it on the next retry or in reset()/deinit.
                     carry = held
+                } else if retried < 0 {
+                    dav1d_data_unref(&held)
+                    carry = nil
+                    throw DecodeError.send(retried)
                 } else {
-                    // On success dav1d already unreffed `held` (so this is a
-                    // no-op); on a hard error the caller still owns its ref.
                     dav1d_data_unref(&held)
                     carry = nil
                 }
