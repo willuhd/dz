@@ -409,11 +409,6 @@ final class SessionController: NSObject {
     func showWindow(for view: StreamView, size streamSize: NSSize, show: Bool = true) {
         currentStreamSize = streamSize
         let size = fitted(streamSize)
-        // A regular app while the client window is open: it owns a menu bar and
-        // a Dock tile, so a native fullscreen Space reveals the user's menu bar
-        // at the top edge (an accessory app has no menu bar to reveal - only its
-        // titlebar showed) and the window can be found and quit normally.
-        let wasAccessory = NSApp.activationPolicy() != .regular
         NSApp.setActivationPolicy(.regular)
         let window = NSWindow(contentRect: NSRect(origin: .zero, size: size),
                               styleMask: [.titled, .closable, .resizable, .miniaturizable],
@@ -449,34 +444,15 @@ final class SessionController: NSObject {
         // The view takes focus for input; the window must not eat key events.
         window.makeFirstResponder(view)
         window.center()
+        window.delegate = self
+        self.window = window
         // A menubar app is not frontmost, so a window created in code opens
         // behind whatever the user was doing. Take focus explicitly only for a
         // real session; a headless test builds the same window unshown.
         if show {
             window.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
-            window.makeKey()
-            window.orderFrontRegardless()
-            window.touchBar = touchBar
-            // Switching from accessory to regular at runtime leaves the app's
-            // system UI (menu bar and Touch Bar app region) associated with the
-            // previously active app until focus leaves and comes back. Toggle
-            // through the Dock once, then reactivate dz.
-            if wasAccessory,
-               let dock = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.dock").first,
-               dock.activate(options: []) {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self, weak window] in
-                    guard let self, let window, self.window === window else { return }
-                    NSApp.setActivationPolicy(.regular)
-                    NSApp.activate(ignoringOtherApps: true)
-                    window.makeKeyAndOrderFront(nil)
-                    window.makeKey()
-                    window.touchBar = touchBar
-                }
-            }
         }
-        window.delegate = self
-        self.window = window
     }
 
     // MARK: - file share
@@ -529,7 +505,6 @@ final class SessionController: NSObject {
         window?.touchBar = nil
         window = nil
         pointerTouchBarButton = nil
-        // Back to the menubar-only app when the client window is gone.
         NSApp.setActivationPolicy(.accessory)
         onChange?()
     }

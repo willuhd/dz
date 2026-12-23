@@ -767,9 +767,9 @@ final class StreamView: NSView {
 
     private var inputTap: InputTap?
 
-    /// Captures every key and gesture before the local system can act on it.
-    /// Without this the client's own Spotlight opens on Command-Space and the
-    /// client's own desktop changes on Control-arrow.
+    /// Observes trackpad gestures without taking events out of the stream.
+    /// Keys are captured by the local monitor below because an active
+    /// session-level key tap prevents Touch Bar buttons from highlighting.
     private func installInputTap() {
         guard inputTap == nil else { return }
         let tap = InputTap.shared
@@ -796,17 +796,16 @@ final class StreamView: NSView {
         }
     }
 
-    /// Captures keys at the application level when the session tap is not
-    /// available.
+    /// Captures keys at the application level.
     ///
-    /// A local monitor cannot take a gesture away from the window server, but
-    /// it does run before the application acts on a key, which is enough to
-    /// swallow Command-Space and the Fn modifier and forward them. Without this
-    /// the fallback path only carried ordinary typing.
+    /// An active session-level key tap prevents Touch Bar buttons from
+    /// highlighting, so keys are taken here instead. A local monitor runs
+    /// before the application acts on a key, which is enough to swallow
+    /// Command-Space and the Fn modifier and forward them.
     private var keyFallback: Any?
 
     private func installKeyFallback() {
-        guard keyFallback == nil, inputTap == nil else { return }
+        guard keyFallback == nil else { return }
         keyFallback = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp, .flagsChanged]) { [weak self] event in
             guard let self, self.window?.isKeyWindow == true else { return event }
             let kind: InputEvent.Kind = event.type == .keyDown ? .keyDown
