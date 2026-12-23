@@ -18,9 +18,15 @@ final class AXIndexStore {
     static let shared = AXIndexStore()
     private let lock = NSLock()
     private var bySession: [String: AXTreeSnapshot] = [:]
+    private var globalEpoch: UInt64 = 0
+    private var sessionEpochs: [String: UInt64] = [:]
 
     func build(sessionID: String, pid: Int32, wid: UInt32?, maxDepth: Int, limit: Int,
                deadline: Date? = nil) -> Bool {
+        lock.lock()
+        let buildGlobal = globalEpoch
+        let buildSession = sessionEpochs[sessionID] ?? 0
+        lock.unlock()
         var nodes: [AXNode] = []
         var truncated = false
         var timedOut = false
@@ -42,10 +48,15 @@ final class AXIndexStore {
         axWalk(root, depth: 0, maxDepth: max(1, min(maxDepth, 64)), limit: max(1, min(limit, 20_000)),
                deadline: deadline, nodes: &nodes, truncated: &truncated, timedOut: &timedOut)
         lock.lock()
-        bySession[sessionID] = AXTreeSnapshot(nodes: nodes, truncated: truncated, timedOut: timedOut,
-                                              pid: pid, wid: scopedWid)
+        let current = globalEpoch == buildGlobal
+            && (sessionEpochs[sessionID] ?? 0) == buildSession
+            && SessionStore.shared.find(id: sessionID) != nil
+        if current {
+            bySession[sessionID] = AXTreeSnapshot(nodes: nodes, truncated: truncated, timedOut: timedOut,
+                                                  pid: pid, wid: scopedWid)
+        }
         lock.unlock()
-        return true
+        return current
     }
 
     func nodes(sessionID: String) -> (nodes: [AXNode], truncated: Bool, timedOut: Bool)? {
@@ -60,11 +71,17 @@ final class AXIndexStore {
     }
 
     func remove(sessionID: String) {
-        lock.lock(); bySession.removeValue(forKey: sessionID); lock.unlock()
+        lock.lock()
+        sessionEpochs[sessionID] = (sessionEpochs[sessionID] ?? 0) &+ 1
+        bySession.removeValue(forKey: sessionID)
+        lock.unlock()
     }
 
     func removeAll() {
-        lock.lock(); bySession.removeAll(); lock.unlock()
+        lock.lock()
+        globalEpoch &+= 1
+        bySession.removeAll()
+        lock.unlock()
     }
 }
 

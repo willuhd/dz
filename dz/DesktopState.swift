@@ -35,6 +35,8 @@ final class SnapshotStore {
 
     func save(_ snapshot: Snapshot) {
         lock.lock(); defer { lock.unlock() }
+        // A capture can finish after its lease was released; do not put it back.
+        guard SessionStore.shared.find(id: snapshot.sessionID) != nil else { return }
         let now = Date()
         for (k, held) in byKey where now.timeIntervalSince(held.capturedAt) > maxAge {
             byKey.removeValue(forKey: k)
