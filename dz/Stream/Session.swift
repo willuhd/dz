@@ -197,22 +197,6 @@ final class HostSession {
     private var windowFrames = 0
     private var lastBytesSent = 0
     private var lastFrameSignature: UInt64 = 0
-    /// Real-session diagnostics, never read by a control decision. The sender
-    /// tick prints what the host actually did in the last second so a report of
-    /// "it reconnects at high FPS" can be told apart from a pacer, encoder or
-    /// network limit without guessing. All guarded by stateLock.
-    private var encodeWorkNanos: UInt64 = 0
-    private var encodeFailures = 0
-    private var keyframeRequests = 0
-    private var keyframesEncoded = 0
-    private var lastTickFramesSent = 0
-    private var lastTickEncodeNanos: UInt64 = 0
-    private var lastTickEncodeFailures = 0
-    private var lastTickKeyframeRequests = 0
-    private var lastTickKeyframesEncoded = 0
-    private var lastTickSkippedBusy = 0
-    private var lastTickSkippedCadence = 0
-    private var lastTickSkippedIdentical = 0
     /// The newest captured frame waiting for the encoder, and whether the
     /// worker is already running.
     private var pendingFrame: CVPixelBuffer?
@@ -391,10 +375,6 @@ final class HostSession {
             case .configure(let requested):
                 self.acceptConfiguration(requested)
             case .requestKeyframe:
-                // Counted for the diagnostic tick before the encoder sees it:
-                // requests answered by a keyframe, and requests that never
-                // become one, are different failures.
-                self.stateLock.lock(); self.keyframeRequests += 1; self.stateLock.unlock()
                 self.encodeQueue.async { self.encoder?.requestKeyframe() }
             case .audio:
                 break
@@ -510,32 +490,7 @@ final class HostSession {
             let parity = self.congestion.overhead(keyframe: false)
             stats.fecOverhead = parity
             stats.targetBitrate = self.appliedBitrate
-            // Presentation rate, encode cost, skips by cause and refresh
-            // traffic, as the host itself measured them. Diagnostics only.
-            let sent = self.framesSent
-            let sentDelta = max(0, sent - self.lastTickFramesSent)
-            self.lastTickFramesSent = sent
-            let workDelta = self.encodeWorkNanos >= self.lastTickEncodeNanos
-                ? self.encodeWorkNanos - self.lastTickEncodeNanos : 0
-            self.lastTickEncodeNanos = self.encodeWorkNanos
-            let failuresDelta = self.encodeFailures - self.lastTickEncodeFailures
-            self.lastTickEncodeFailures = self.encodeFailures
-            let requestsDelta = self.keyframeRequests - self.lastTickKeyframeRequests
-            self.lastTickKeyframeRequests = self.keyframeRequests
-            let keyframesDelta = self.keyframesEncoded - self.lastTickKeyframesEncoded
-            self.lastTickKeyframesEncoded = self.keyframesEncoded
-            let busyDelta = self.skippedBusy - self.lastTickSkippedBusy
-            self.lastTickSkippedBusy = self.skippedBusy
-            let cadenceDelta = self.skippedCadence - self.lastTickSkippedCadence
-            self.lastTickSkippedCadence = self.skippedCadence
-            let identicalDelta = self.skippedIdentical - self.lastTickSkippedIdentical
-            self.lastTickSkippedIdentical = self.skippedIdentical
-            let meanEncodeMs = sentDelta > 0 ? Double(workDelta) / Double(sentDelta) / 1_000_000 : 0
-            let encoderKbps = self.appliedBitrate / 1000
             self.stateLock.unlock()
-            _ = meanEncodeMs; _ = encoderKbps
-            _ = busyDelta; _ = cadenceDelta; _ = identicalDelta
-            _ = requestsDelta; _ = keyframesDelta; _ = failuresDelta
             _ = channel.send(stats: stats)
             // The same tick, the same second: whether the audio path the panel
             // was told about is real. Nothing else looks, and nothing else can.
@@ -1107,12 +1062,12 @@ final class HostSession {
         // The display decides the size. Whatever pixel count the profile
         // carries, the fraction of this display is what was asked for, so
         // picking a 5K panel streams at 5K and a 1080p one at 1080p.
-        let scale = max(0.1, min(1.0, accepted.resolutionScale ?? 1.0))
-        accepted.resolutionScale = scale
-        accepted.width = max(16, Int((Double(display.width) * scale).rounded(.down)))
-        accepted.height = max(16, Int((Double(display.height) * scale).rounded(.down)))
-        accepted.width -= accepted.width % 2
-        accepted.height -= accepted.height % 2
+        accepted.resolutionScale = max(0.1, min(1.0, accepted.resolutionScale ?? 1.0))
+        let scaled = StreamSettings.scaledSize(displayWidth: display.width,
+                                               displayHeight: display.height,
+                                               resolutionScale: accepted.resolutionScale)
+        accepted.width = scaled.width
+        accepted.height = scaled.height
         stateLock.lock()
         let refresh = clientDisplayRefreshRate
         stateLock.unlock()
@@ -1476,7 +1431,6 @@ final class HostSession {
         lastEncodeAt = Date()
 
         lastEncodeMicros = nowMicros
-        let workStarted = DispatchTime.now().uptimeNanoseconds
         do {
             let converted = try converter.convert(buffer)
             guard let frame = I420Frame(converted) else { return }
@@ -1487,7 +1441,6 @@ final class HostSession {
             // disagree as soon as a frame is dropped, and then the doubled
             // parity lands on delta frames while the real keyframe gets none.
             let keyframe = currentEncoder.lastPacketWasKeyframe
-            let workElapsed = DispatchTime.now().uptimeNanoseconds &- workStarted
             let stamp = DispatchTime.now().uptimeNanoseconds / 1000
             let sender = currentSender()
             for packet in packets {
@@ -1529,13 +1482,10 @@ final class HostSession {
             }
             frameIndex &+= 1
             stateLock.lock()
-            encodeWorkNanos &+= workElapsed
-            if keyframe { keyframesEncoded += 1 }
             framesSent += 1
             windowFrames += 1
             stateLock.unlock()
         } catch {
-            stateLock.lock(); encodeFailures += 1; stateLock.unlock()
             NSLog("dz: encode failed: %@", "\(error)")
         }
     }

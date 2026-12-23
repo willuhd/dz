@@ -254,12 +254,10 @@ final class SessionController: NSObject {
     private static func initialStreamSize(settings: StreamSettings, hostState: HostSessionState?) -> NSSize {
         if let state = hostState {
             if let display = state.displays.first(where: { $0.id == state.displayID }) ?? state.displays.first {
-                let scale = max(0.1, min(1.0, settings.resolutionScale ?? 1.0))
-                var width = max(16, Int((Double(display.width) * scale).rounded(.down)))
-                var height = max(16, Int((Double(display.height) * scale).rounded(.down)))
-                width -= width % 2
-                height -= height % 2
-                return NSSize(width: width, height: height)
+                let size = StreamSettings.scaledSize(displayWidth: display.width,
+                                                     displayHeight: display.height,
+                                                     resolutionScale: settings.resolutionScale)
+                return NSSize(width: size.width, height: size.height)
             }
             return NSSize(width: state.settings.width, height: state.settings.height)
         }

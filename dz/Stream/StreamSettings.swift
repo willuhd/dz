@@ -77,6 +77,17 @@ struct StreamSettings: Codable, Equatable {
     /// Opus bitrate in kilobits per second. Independent of the video budget.
     var audioKbps: Int = 96
 
+    /// The even pixel size of a display at a resolution scale, shared by the
+    /// host's encoder sizing and the client's initial window sizing.
+    static func scaledSize(displayWidth: Int, displayHeight: Int, resolutionScale: Double?) -> (width: Int, height: Int) {
+        let scale = max(0.1, min(1.0, resolutionScale ?? 1.0))
+        var width = max(16, Int((Double(displayWidth) * scale).rounded(.down)))
+        var height = max(16, Int((Double(displayHeight) * scale).rounded(.down)))
+        width -= width % 2
+        height -= height % 2
+        return (width, height)
+    }
+
     /// Sanity clamp so a bad config fails here rather than inside the encoder.
     func validated() throws -> StreamSettings {
         // Copied, not reconstructed: `adaptive` is the user's answer about the
