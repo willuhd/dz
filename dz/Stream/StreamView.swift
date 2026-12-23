@@ -67,6 +67,7 @@ final class StreamView: NSView {
     /// composite it instead of scanning it straight to the display.
     private var fullScreenCompositing = false
     private var pipeline: MTLRenderPipelineState?
+    private var setupAttempted = false
     private var textureCache: CVMetalTextureCache?
 
     private var currentFrame: CVPixelBuffer?
@@ -205,6 +206,8 @@ final class StreamView: NSView {
     }
 
     private func setupIfNeeded() {
+        guard !setupAttempted else { return }
+        setupAttempted = true
         guard pipeline == nil, let device, let metalLayer = layer as? CAMetalLayer else { return }
         self.metalLayer = metalLayer
         metalLayer.device = device
