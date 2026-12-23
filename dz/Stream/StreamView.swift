@@ -289,6 +289,7 @@ final class StreamView: NSView {
         }
         tornDown = true
         NotificationCenter.default.removeObserver(self)
+        removeInputTap()
         removeKeyFallback()
         // Never leave the pointer hidden behind us.
         pointerCapture = .free
@@ -738,6 +739,7 @@ final class StreamView: NSView {
                                            owner: self, userInfo: nil))
         }
         applyPointerCapture()
+        installInputTap()
         installKeyFallback()
         NotificationCenter.default.removeObserver(self)
         if let window {
@@ -765,9 +767,9 @@ final class StreamView: NSView {
 
     private var inputTap: InputTap?
 
-    /// Observes trackpad gestures without taking events out of the stream.
-    /// Keys are captured by the local monitor below because an active
-    /// session-level key tap prevents Touch Bar buttons from highlighting.
+    /// Captures every key while the client window is key, so the host gets
+    /// the same keys and shortcuts the local keyboard produced. The tap is
+    /// key-only; Touch Bar touches are direct-touch events and never enter it.
     private func installInputTap() {
         guard inputTap == nil else { return }
         let tap = InputTap.shared
@@ -780,10 +782,6 @@ final class StreamView: NSView {
             inputTap = tap
             InputTapStatus.shared.update(installed: true, reason: nil)
         } else {
-            // Without the tap, keys still work through the view, but anything
-            // the system handles itself (Command-Space, the Fn modifier, a
-            // three finger swipe) never reaches us. Saying so is the difference
-            // between a bug report and a permission prompt.
             let trusted = AXIsProcessTrusted()
             InputTapStatus.shared.update(installed: false,
                                          reason: trusted
@@ -794,23 +792,20 @@ final class StreamView: NSView {
         }
     }
 
-    /// Captures keys at the application level.
-    ///
-    /// An active session-level key tap prevents Touch Bar buttons from
-    /// highlighting, so keys are taken here instead. A local monitor runs
-    /// before the application acts on a key, which is enough to swallow
-    /// Command-Space and the Fn modifier and forward them.
+    /// Captures keys at the application level when the session tap could not
+    /// be created. This cannot see system-consumed shortcuts, but ordinary
+    /// typing and application shortcuts still reach the host.
     private var keyFallback: Any?
 
     private func installKeyFallback() {
-        guard keyFallback == nil else { return }
+        guard keyFallback == nil, inputTap == nil else { return }
         keyFallback = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp, .flagsChanged]) { [weak self] event in
             guard let self, self.window?.isKeyWindow == true else { return event }
             let kind: InputEvent.Kind = event.type == .keyDown ? .keyDown
                 : (event.type == .keyUp ? .keyUp : .flagsChanged)
             var out = InputEvent(kind: kind)
             out.code = event.keyCode
-            out.flags = self.cgFlags(event.modifierFlags)
+            out.flags = self.cgFlags(event)
             out.isRepeat = event.isARepeat
             out.timestampMicros = DispatchTime.now().uptimeNanoseconds / 1000
             self.onInput?(out)
@@ -825,8 +820,10 @@ final class StreamView: NSView {
     }
 
     private func removeInputTap() {
-        inputTap?.stop()
-        inputTap = nil
+        guard let inputTap else { return }
+        inputTap.stop()
+        self.inputTap = nil
+        InputTapStatus.shared.update(installed: false, reason: nil)
     }
 
     private var currentDisplayID: CGDirectDisplayID {
@@ -955,6 +952,14 @@ final class StreamView: NSView {
 
     /// NSEvent carries Fn as .function; CGEvent calls it maskSecondaryFn. This
     /// mapping is the thing the game-streaming protocols have no slot for.
+    /// The event's own flags are the exact ones the keyboard produced.
+    /// Rebuilding them from NSEvent adds an Fn bit to arrow keys, which turns
+    /// Cmd-Opt-arrow into Cmd-Opt-Fn-arrow on the host.
+    private func cgFlags(_ event: NSEvent) -> UInt64 {
+        if let cg = event.cgEvent { return cg.flags.rawValue }
+        return cgFlags(event.modifierFlags)
+    }
+
     private func cgFlags(_ flags: NSEvent.ModifierFlags) -> UInt64 {
         var out: CGEventFlags = []
         if flags.contains(.shift) { out.insert(.maskShift) }
@@ -969,10 +974,8 @@ final class StreamView: NSView {
     private func keyEvent(_ kind: InputEvent.Kind, _ event: NSEvent) -> InputEvent {
         var out = InputEvent(kind: kind)
         out.code = event.keyCode
-        out.flags = cgFlags(event.modifierFlags)
+        out.flags = cgFlags(event)
         out.isRepeat = event.isARepeat
-        if kind != .flagsChanged {
-        }
         out.timestampMicros = DispatchTime.now().uptimeNanoseconds / 1000
         return out
     }
@@ -999,7 +1002,7 @@ final class StreamView: NSView {
     private func mouseEvent(_ kind: InputEvent.Kind, _ event: NSEvent, button: UInt16 = 0) -> InputEvent {
         var out = InputEvent(kind: kind)
         out.code = button
-        out.flags = cgFlags(event.modifierFlags)
+        out.flags = cgFlags(event)
         if pointerCapture == .locked {
             out.pointerConfined = true
             out.dx = Double(event.deltaX)
@@ -1052,7 +1055,16 @@ final class StreamView: NSView {
         // application ignores: NSEvent and CGSGesturePhase number their phases
         // differently, so this has to be translated rather than copied.
         out.phase = scrollPhase(event.phase)
-        out.flags = cgFlags(event.modifierFlags)
+        out.flags = cgFlags(event)
+        out.timestampMicros = DispatchTime.now().uptimeNanoseconds / 1000
+        onInput?(out)
+    }
+
+    override func swipe(with event: NSEvent) {
+        var out = InputEvent(kind: .gesture)
+        out.dx = Double(event.deltaX)
+        out.dy = Double(event.deltaY)
+        out.flags = cgFlags(event)
         out.timestampMicros = DispatchTime.now().uptimeNanoseconds / 1000
         onInput?(out)
     }

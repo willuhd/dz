@@ -576,16 +576,23 @@ extension SessionController: NSTouchBarDelegate {
     }
 
     /// Sends a Control-arrow chord to the host through the normal input path,
-    /// so the host's own Spaces and Mission Control react.
+    /// so the host's own Spaces and Mission Control react. The Control
+    /// modifier transition matters: the host's system shortcuts check the
+    /// modifier state, not just the flag carried on the arrow event.
     private func sendHostKey(_ keyCode: UInt16) {
         guard let view = streamView else { return }
-        for kind in [InputEvent.Kind.keyDown, .keyUp] {
+        let control = CGEventFlags.maskControl.rawValue
+        func send(_ kind: InputEvent.Kind, code: UInt16, flags: UInt64) {
             var event = InputEvent(kind: kind)
-            event.code = keyCode
-            event.flags = CGEventFlags.maskControl.rawValue
+            event.code = code
+            event.flags = flags
             event.timestampMicros = DispatchTime.now().uptimeNanoseconds / 1000
             view.onInput?(event)
         }
+        send(.flagsChanged, code: 59, flags: control)
+        send(.keyDown, code: keyCode, flags: control)
+        send(.keyUp, code: keyCode, flags: control)
+        send(.flagsChanged, code: 59, flags: 0)
     }
 }
 
@@ -603,10 +610,12 @@ final class SpacesTouchBarView: NSView {
         wantsLayer = true
         allowedTouchTypes = [.direct]
         let click = NSClickGestureRecognizer(target: self, action: #selector(handleClick(_:)))
+        click.buttonMask = 0
         click.allowedTouchTypes = [.direct]
         click.numberOfTouchesRequired = 1
         addGestureRecognizer(click)
         let pan = NSPanGestureRecognizer(target: self, action: #selector(handlePan(_:)))
+        pan.buttonMask = 0
         pan.allowedTouchTypes = [.direct]
         pan.numberOfTouchesRequired = 1
         addGestureRecognizer(pan)

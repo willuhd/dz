@@ -1,11 +1,11 @@
 import Foundation
 
-/// Whether key and gesture capture is actually running.
+/// Whether key capture is actually running.
 ///
 /// When it is not, keys still reach the host through the view, but everything
-/// the local system handles on its own, such as Command-Space, the Fn modifier
-/// and a three finger swipe, never arrives. The UI says which of the two it is
-/// instead of leaving it to guesswork.
+/// the local system handles on its own, such as Command-Space and the Fn
+/// modifier, never arrives. The UI says which of the two it is instead of
+/// leaving it to guesswork.
 final class InputTapStatus {
     static let shared = InputTapStatus()
     private(set) var installed = false
