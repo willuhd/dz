@@ -289,7 +289,6 @@ final class StreamView: NSView {
         }
         tornDown = true
         NotificationCenter.default.removeObserver(self)
-        removeInputTap()
         removeKeyFallback()
         // Never leave the pointer hidden behind us.
         pointerCapture = .free
@@ -739,7 +738,6 @@ final class StreamView: NSView {
                                            owner: self, userInfo: nil))
         }
         applyPointerCapture()
-        installInputTap()
         installKeyFallback()
         NotificationCenter.default.removeObserver(self)
         if let window {
