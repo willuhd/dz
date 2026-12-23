@@ -289,9 +289,6 @@ extension HostSessionState {
 /// and Mission Control directly.
 enum HostAction: String, Codable {
     case missionControl
-    case applicationWindows
-    case spaceLeft
-    case spaceRight
 }
 
 enum ControlMessage: Codable {

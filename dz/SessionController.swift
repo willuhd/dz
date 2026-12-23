@@ -586,7 +586,7 @@ extension SessionController: NSTouchBarDelegate {
             item.customizationLabel = "Mission Control"
             let view = SpacesTouchBarView(frame: NSRect(x: 0, y: 0, width: 140, height: 30))
             view.onTap = { [weak self] in self?.sendHostAction(.missionControl) }
-            view.onSwipe = { [weak self] direction in self?.sendHostAction(direction > 0 ? .spaceRight : .spaceLeft) }
+            view.onSwipe = { [weak self] direction in self?.sendHostSpace(direction) }
             item.view = view
             return item
         }
@@ -599,6 +599,29 @@ extension SessionController: NSTouchBarDelegate {
 
     private func sendHostAction(_ action: HostAction) {
         client?.sendHostAction(action)
+    }
+
+    /// Sends a normal Control-Left/Right chord through the client's input path.
+    /// The arrow carries the same Fn and numeric-pad flags a real arrow key
+    /// carries; without them macOS treats the synthetic chord as plain arrows.
+    private func sendHostSpace(_ direction: Int) {
+        guard let view = streamView else { return }
+        let control = CGEventFlags.maskControl.rawValue
+        let arrowFlags = CGEventFlags.maskControl.rawValue
+            | CGEventFlags.maskSecondaryFn.rawValue
+            | CGEventFlags.maskNumericPad.rawValue
+        let arrow: UInt16 = direction > 0 ? 124 : 123
+        func send(_ kind: InputEvent.Kind, code: UInt16, flags: UInt64) {
+            var event = InputEvent(kind: kind)
+            event.code = code
+            event.flags = flags
+            event.timestampMicros = DispatchTime.now().uptimeNanoseconds / 1000
+            view.onInput?(event)
+        }
+        send(.keyDown, code: 59, flags: control)
+        send(.keyDown, code: arrow, flags: arrowFlags)
+        send(.keyUp, code: arrow, flags: arrowFlags)
+        send(.keyUp, code: 59, flags: 0)
     }
 }
 
@@ -684,52 +707,14 @@ enum HostActions {
         return unsafeBitCast(symbol, to: CoreDockSendNotificationFn.self)
     }()
 
-    private static let spaceQueue = DispatchQueue(label: "dz.host.spaces", qos: .userInteractive)
-
     static func perform(_ action: HostAction) {
         switch action {
         case .missionControl: toggleMissionControl()
-        case .applicationWindows: toggleApplicationWindows()
-        case .spaceLeft: postSpaceChord(right: false)
-        case .spaceRight: postSpaceChord(right: true)
         }
     }
 
     static func toggleMissionControl() {
         coreDockSendNotification?("com.apple.expose.awake" as CFString, nil)
-    }
-
-    static func toggleApplicationWindows() {
-        coreDockSendNotification?("com.apple.expose.front.awake" as CFString, nil)
-    }
-
-    private static func postSpaceChord(right: Bool) {
-        spaceQueue.async {
-            let source = CGEventSource(stateID: .hidSystemState)
-            let control: CGEventFlags = .maskControl
-            let keyCode: CGKeyCode = right ? 124 : 123
-            let controlKey: CGKeyCode = 59
-            func flags(_ down: Bool) {
-                guard let event = CGEvent(source: source) else { return }
-                event.type = .flagsChanged
-                event.setIntegerValueField(.keyboardEventKeycode, value: Int64(controlKey))
-                event.flags = down ? control : []
-                event.post(tap: .cghidEventTap)
-            }
-            flags(true)
-            Thread.sleep(forTimeInterval: 0.012)
-            if let down = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: true) {
-                down.flags = control
-                down.post(tap: .cghidEventTap)
-            }
-            Thread.sleep(forTimeInterval: 0.012)
-            if let up = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: false) {
-                up.flags = control
-                up.post(tap: .cghidEventTap)
-            }
-            Thread.sleep(forTimeInterval: 0.012)
-            flags(false)
-        }
     }
 }
 
