@@ -9,6 +9,7 @@
 //
 
 import Cocoa
+import CoreGraphics
 
 final class SessionController: NSObject {
     static let shared = SessionController()
@@ -28,6 +29,7 @@ final class SessionController: NSObject {
     private var windowIsClosing = false
     private var pointerTouchBarButton: NSButtonTouchBarItem?
     private static let pointerLockTouchBarItem = NSTouchBarItem.Identifier("com.willuhd.dz.pointerLock")
+    private static let spacesTouchBarItem = NSTouchBarItem.Identifier("com.willuhd.dz.spaces")
     /// Held separately so closing never has to message a window that AppKit
     /// has already taken apart.
     private(set) var streamView: StreamView?
@@ -430,6 +432,9 @@ final class SessionController: NSObject {
     func showWindow(for view: StreamView, size streamSize: NSSize, show: Bool = true) {
         currentStreamSize = streamSize
         let size = fitted(streamSize)
+        // Become regular before the window exists so the Touch Bar attaches
+        // to a regular app and the window has dz's own menubar.
+        NSApp.setActivationPolicy(.regular)
         let window = NSWindow(contentRect: NSRect(origin: .zero, size: size),
                               styleMask: [.titled, .closable, .resizable, .miniaturizable],
                               backing: .buffered, defer: false)
@@ -459,7 +464,7 @@ final class SessionController: NSObject {
         }
         let touchBar = NSTouchBar()
         touchBar.delegate = self
-        touchBar.defaultItemIdentifiers = [Self.pointerLockTouchBarItem, .otherItemsProxy]
+        touchBar.defaultItemIdentifiers = [Self.pointerLockTouchBarItem, Self.spacesTouchBarItem, .otherItemsProxy]
         window.touchBar = touchBar
         // The view takes focus for input; the window must not eat key events.
         window.makeFirstResponder(view)
@@ -525,6 +530,7 @@ final class SessionController: NSObject {
         window?.touchBar = nil
         window = nil
         pointerTouchBarButton = nil
+        NSApp.setActivationPolicy(.accessory)
         onChange?()
     }
 
@@ -542,22 +548,113 @@ final class SessionController: NSObject {
 
 extension SessionController: NSTouchBarDelegate {
     func touchBar(_ touchBar: NSTouchBar, makeItemForIdentifier identifier: NSTouchBarItem.Identifier) -> NSTouchBarItem? {
-        guard identifier == Self.pointerLockTouchBarItem else { return nil }
-        let locked = streamView?.pointerCapture == .locked
-        let item = NSButtonTouchBarItem(identifier: identifier,
-                                        title: locked ? "Release Pointer" : "Lock Pointer",
-                                        target: self,
-                                        action: #selector(touchBarTogglePointerLock(_:)))
-        item.customizationLabel = "Pointer Lock"
-        item.isEnabled = true
-        pointerTouchBarButton = item
-        return item
+        if identifier == Self.pointerLockTouchBarItem {
+            let locked = streamView?.pointerCapture == .locked
+            let item = NSButtonTouchBarItem(identifier: identifier,
+                                            title: locked ? "Release Pointer" : "Lock Pointer",
+                                            target: self,
+                                            action: #selector(touchBarTogglePointerLock(_:)))
+            item.customizationLabel = "Pointer Lock"
+            item.isEnabled = true
+            pointerTouchBarButton = item
+            return item
+        }
+        if identifier == Self.spacesTouchBarItem {
+            let item = NSCustomTouchBarItem(identifier: identifier)
+            item.customizationLabel = "Mission Control"
+            let view = SpacesTouchBarView(frame: NSRect(x: 0, y: 0, width: 140, height: 30))
+            view.onTap = { [weak self] in self?.sendHostKey(126) }
+            view.onSwipe = { [weak self] direction in self?.sendHostKey(direction > 0 ? 124 : 123) }
+            item.view = view
+            return item
+        }
+        return nil
     }
 
     @objc private func touchBarTogglePointerLock(_ sender: Any?) {
         togglePointerLock()
     }
+
+    /// Sends a Control-arrow chord to the host through the normal input path,
+    /// so the host's own Spaces and Mission Control react.
+    private func sendHostKey(_ keyCode: UInt16) {
+        guard let view = streamView else { return }
+        for kind in [InputEvent.Kind.keyDown, .keyUp] {
+            var event = InputEvent(kind: kind)
+            event.code = keyCode
+            event.flags = CGEventFlags.maskControl.rawValue
+            event.timestampMicros = DispatchTime.now().uptimeNanoseconds / 1000
+            view.onInput?(event)
+        }
+    }
 }
+
+/// The Touch Bar control for Spaces and Mission Control. A click opens
+/// Mission Control; a horizontal swipe moves one Space in that direction.
+final class SpacesTouchBarView: NSView {
+    var onTap: (() -> Void)?
+    var onSwipe: ((Int) -> Void)?
+    private var highlighted = false {
+        didSet { needsDisplay = true }
+    }
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        allowedTouchTypes = [.direct]
+        let click = NSClickGestureRecognizer(target: self, action: #selector(handleClick(_:)))
+        click.allowedTouchTypes = [.direct]
+        click.numberOfTouchesRequired = 1
+        addGestureRecognizer(click)
+        let pan = NSPanGestureRecognizer(target: self, action: #selector(handlePan(_:)))
+        pan.allowedTouchTypes = [.direct]
+        pan.numberOfTouchesRequired = 1
+        addGestureRecognizer(pan)
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    override var intrinsicContentSize: NSSize { NSSize(width: 140, height: 30) }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let rect = bounds.insetBy(dx: 1, dy: 1)
+        let path = NSBezierPath(roundedRect: rect, xRadius: 6, yRadius: 6)
+        NSColor.white.withAlphaComponent(highlighted ? 0.28 : 0.12).setFill()
+        path.fill()
+        let title = "Mission Control" as NSString
+        let attributes: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 15, weight: .medium),
+            .foregroundColor: NSColor.white
+        ]
+        let size = title.size(withAttributes: attributes)
+        title.draw(at: NSPoint(x: (bounds.width - size.width) / 2,
+                               y: (bounds.height - size.height) / 2),
+                   withAttributes: attributes)
+    }
+
+    @objc private func handleClick(_ sender: NSClickGestureRecognizer) {
+        guard sender.state == .ended else { return }
+        onTap?()
+    }
+
+    @objc private func handlePan(_ sender: NSPanGestureRecognizer) {
+        switch sender.state {
+        case .began:
+            highlighted = true
+        case .ended:
+            highlighted = false
+            let translation = sender.translation(in: self)
+            guard abs(translation.x) >= 20, abs(translation.x) > abs(translation.y) else { return }
+            onSwipe?(translation.x < 0 ? 1 : -1)
+        case .cancelled, .failed:
+            highlighted = false
+        default:
+            break
+        }
+    }
+}
+
+
 
 extension SessionController: NSWindowDelegate {
     func windowWillClose(_ notification: Notification) {

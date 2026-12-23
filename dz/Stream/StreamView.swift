@@ -818,6 +818,7 @@ final class StreamView: NSView {
         }
     }
 
+
     private func removeKeyFallback() {
         if let keyFallback { NSEvent.removeMonitor(keyFallback) }
         keyFallback = nil

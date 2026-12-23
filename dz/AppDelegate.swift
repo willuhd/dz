@@ -52,6 +52,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         MCPServer.bindAll = MCPServer.expose
         MCPServer.shared.start(port: MCPServer.shared.port)
         SessionController.shared.updateShare()
+        // Start regular so AppKit sets up the Touch Bar function row, then
+        // hide the Dock icon while dz is idle. Opening a client window brings
+        // the regular policy back before the window is created.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+            guard SessionController.shared.window == nil else { return }
+            NSApp.setActivationPolicy(.accessory)
+        }
         clog("launched, MCP on 127.0.0.1:\(MCPServer.shared.port)")
     }
 

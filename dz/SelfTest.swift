@@ -5305,10 +5305,10 @@ enum SelfTest {
     }
 
     /// The client window is a normal titled resizable window eligible for a
-    /// native fullscreen Space, and the app is a regular app for its lifetime
-    /// so that Space has a menu bar to reveal at the top edge. Closing the
-    /// window returns dz to the menubar-only accessory app. The title stays the
-    /// app's own word.
+    /// native fullscreen Space, and the app is regular while the window is
+    /// open so that Space has a menu bar to reveal at the top edge. Closing
+    /// the window returns dz to the menubar-only accessory app. The title
+    /// stays the app's own word.
     private static func windowModeTest() -> Bool {
         say("client window modes")
         var ok = true
@@ -5351,11 +5351,22 @@ enum SelfTest {
         } else {
             fail("the Touch Bar pointer control did not build a button item")
         }
+        if let bar = window.touchBar, bar.defaultItemIdentifiers.count >= 2,
+           let item = SessionController.shared.touchBar(bar, makeItemForIdentifier: bar.defaultItemIdentifiers[1]) as? NSCustomTouchBarItem {
+            let view = item.view
+            let hasClick = view.gestureRecognizers.contains { $0 is NSClickGestureRecognizer }
+            let hasPan = view.gestureRecognizers.contains { $0 is NSPanGestureRecognizer }
+            if !hasClick || !hasPan {
+                fail("the Touch Bar spaces control has no click and swipe gestures")
+            }
+        } else {
+            fail("the Touch Bar spaces control did not build a custom view")
+        }
         if SessionController.shared.isFullScreen { fail("a new window started fullscreen") }
         say("  regular app, titled resizable window, fullScreenPrimary")
         SessionController.shared.stop()
-        if app.activationPolicy() != .regular {
-            fail("closing the client window left dz a non-regular app: \(app.activationPolicy().rawValue)")
+        if app.activationPolicy() != .accessory {
+            fail("closing the client window left dz a regular app: \(app.activationPolicy().rawValue)")
         }
         say(ok ? "  PASS" : "  FAIL: the client window mode did not restore")
         return ok
