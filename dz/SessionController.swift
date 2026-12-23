@@ -417,6 +417,7 @@ final class SessionController: NSObject {
         // a Dock tile, so a native fullscreen Space reveals the user's menu bar
         // at the top edge (an accessory app has no menu bar to reveal - only its
         // titlebar showed) and the window can be found and quit normally.
+        let wasAccessory = NSApp.activationPolicy() != .regular
         NSApp.setActivationPolicy(.regular)
         let window = NSWindow(contentRect: NSRect(origin: .zero, size: size),
                               styleMask: [.titled, .closable, .resizable, .miniaturizable],
@@ -456,9 +457,27 @@ final class SessionController: NSObject {
         // behind whatever the user was doing. Take focus explicitly only for a
         // real session; a headless test builds the same window unshown.
         if show {
-            NSApp.activate(ignoringOtherApps: true)
             window.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+            window.makeKey()
             window.orderFrontRegardless()
+            window.touchBar = touchBar
+            // Switching from accessory to regular at runtime leaves the app's
+            // system UI (menu bar and Touch Bar app region) associated with the
+            // previously active app until focus leaves and comes back. Toggle
+            // through the Dock once, then reactivate dz.
+            if wasAccessory,
+               let dock = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.dock").first,
+               dock.activate(options: []) {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self, weak window] in
+                    guard let self, let window, self.window === window else { return }
+                    NSApp.setActivationPolicy(.regular)
+                    NSApp.activate(ignoringOtherApps: true)
+                    window.makeKeyAndOrderFront(nil)
+                    window.makeKey()
+                    window.touchBar = touchBar
+                }
+            }
         }
         window.delegate = self
         self.window = window
@@ -538,14 +557,14 @@ extension SessionController: NSTouchBarDelegate {
         let item = NSButtonTouchBarItem(identifier: identifier,
                                         title: locked ? "Release Pointer" : "Lock Pointer",
                                         target: self,
-                                        action: #selector(touchBarTogglePointerLock))
+                                        action: #selector(touchBarTogglePointerLock(_:)))
         item.customizationLabel = "Pointer Lock"
         item.isEnabled = true
         pointerTouchBarButton = item
         return item
     }
 
-    @objc private func touchBarTogglePointerLock() {
+    @objc private func touchBarTogglePointerLock(_ sender: Any?) {
         togglePointerLock()
     }
 }

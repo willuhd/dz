@@ -5,6 +5,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     var popover: NSPopover!
     var popVC: PopoverVC!
 
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        // Launch as a regular app so LaunchServices registers dz as a
+        // foreground app (a UIElement app's Touch Bar app region is drawn but
+        // never receives touches). Hide the Dock icon before the first frame.
+        NSApp.setActivationPolicy(.prohibited)
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         ProcessInfo.processInfo.disableAutomaticTermination("menubar-mcp")
         NSApp.setActivationPolicy(.accessory)

@@ -5337,6 +5337,9 @@ enum SelfTest {
         if app.activationPolicy() != .regular {
             fail("the client window is not a regular app: \(app.activationPolicy().rawValue)")
         }
+        if (Bundle.main.object(forInfoDictionaryKey: "LSUIElement") as? Bool) == true {
+            fail("the app is registered as a UIElement; its Touch Bar app region will not receive touches")
+        }
         if window.title != "dz" { fail("the window title is \(window.title), not dz") }
         if window.colorSpace?.localizedName != NSColorSpace.sRGB.localizedName {
             fail("the client window colour space is \(String(describing: window.colorSpace?.localizedName)), not sRGB")

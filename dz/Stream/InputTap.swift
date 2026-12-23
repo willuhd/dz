@@ -35,8 +35,10 @@ final class InputTap {
     /// Only capture while the session window is the one being used.
     var shouldCapture: (() -> Bool)?
 
-    private var port: CFMachPort?
-    private var source: CFRunLoopSource?
+    private var keyPort: CFMachPort?
+    private var keySource: CFRunLoopSource?
+    private var gesturePort: CFMachPort?
+    private var gestureSource: CFRunLoopSource?
 
     /// Gesture events are not in the public enum, but the window server
     /// produces them and they pass through a tap.
@@ -50,34 +52,61 @@ final class InputTap {
     }
 
     func start() -> Bool {
-        guard port == nil else { return true }
-        var mask = (1 << CGEventType.keyDown.rawValue)
+        guard keyPort == nil else { return true }
+        let keyMask = (1 << CGEventType.keyDown.rawValue)
             | (1 << CGEventType.keyUp.rawValue)
             | (1 << CGEventType.flagsChanged.rawValue)
-            | (1 << Self.gestureType.rawValue)
 
-        guard let port = CGEvent.tapCreate(tap: .cgSessionEventTap,
-                                           place: .headInsertEventTap,
-                                           options: .defaultTap,
-                                           eventsOfInterest: CGEventMask(mask),
-                                           callback: inputTapCallback,
-                                           userInfo: Unmanaged.passUnretained(self).toOpaque())
+        guard let keyPort = CGEvent.tapCreate(tap: .cgSessionEventTap,
+                                              place: .headInsertEventTap,
+                                              options: .defaultTap,
+                                              eventsOfInterest: CGEventMask(keyMask),
+                                              callback: inputTapCallback,
+                                              userInfo: Unmanaged.passUnretained(self).toOpaque())
         else { return false }
+        guard let keySource = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, keyPort, 0) else {
+            CFMachPortInvalidate(keyPort)
+            return false
+        }
+        self.keyPort = keyPort
+        self.keySource = keySource
+        CFRunLoopAddSource(CFRunLoopGetMain(), keySource, .commonModes)
+        CGEvent.tapEnable(tap: keyPort, enable: true)
 
-        self.port = port
-        guard let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, port, 0) else { return false }
-        self.source = source
-        CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
-        CGEvent.tapEnable(tap: port, enable: true)
+        // Gesture events must be observed, never taken. An active tap on
+        // gesture events leaves the Touch Bar unresponsive to touch even when
+        // the callback returns the event unchanged, because Touch Bar touches
+        // travel through the same event type.
+        let gestureMask = 1 << Self.gestureType.rawValue
+        if let gesturePort = CGEvent.tapCreate(tap: .cgSessionEventTap,
+                                               place: .headInsertEventTap,
+                                               options: .listenOnly,
+                                               eventsOfInterest: CGEventMask(gestureMask),
+                                               callback: inputTapCallback,
+                                               userInfo: Unmanaged.passUnretained(self).toOpaque()) {
+            if let gestureSource = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, gesturePort, 0) {
+                self.gesturePort = gesturePort
+                self.gestureSource = gestureSource
+                CFRunLoopAddSource(CFRunLoopGetMain(), gestureSource, .commonModes)
+                CGEvent.tapEnable(tap: gesturePort, enable: true)
+            } else {
+                CFMachPortInvalidate(gesturePort)
+            }
+        }
         return true
     }
 
     func stop() {
-        if let port { CGEvent.tapEnable(tap: port, enable: false) }
-        if let source { CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes) }
-        if let port { CFMachPortInvalidate(port) }
-        source = nil
-        port = nil
+        if let keyPort { CGEvent.tapEnable(tap: keyPort, enable: false) }
+        if let keySource { CFRunLoopRemoveSource(CFRunLoopGetMain(), keySource, .commonModes) }
+        if let keyPort { CFMachPortInvalidate(keyPort) }
+        keySource = nil
+        keyPort = nil
+        if let gesturePort { CGEvent.tapEnable(tap: gesturePort, enable: false) }
+        if let gestureSource { CFRunLoopRemoveSource(CFRunLoopGetMain(), gestureSource, .commonModes) }
+        if let gesturePort { CFMachPortInvalidate(gesturePort) }
+        gestureSource = nil
+        gesturePort = nil
     }
 
     fileprivate func handle(_ event: CGEvent) -> Unmanaged<CGEvent>? {
@@ -85,26 +114,23 @@ final class InputTap {
         // silently stops capturing: capture works in one session and never
         // again. It has to be asked to resume.
         if event.type == .tapDisabledByTimeout || event.type == .tapDisabledByUserInput {
-            if let port { CGEvent.tapEnable(tap: port, enable: true) }
+            if let keyPort { CGEvent.tapEnable(tap: keyPort, enable: true) }
+            if let gesturePort { CGEvent.tapEnable(tap: gesturePort, enable: true) }
             return Unmanaged.passUnretained(event)
         }
 
         guard shouldCapture?() == true else { return Unmanaged.passUnretained(event) }
 
         if event.type == Self.gestureType {
-            // Touch Bar touches arrive as gesture events too. They belong to
-            // the local Touch Bar, not the remote Mac; swallowing them makes
-            // the whole Touch Bar unresponsive while the session window is key.
+            // The gesture tap is listen-only, so Touch Bar touches pass
+            // through untouched. Forward only trackpad zoom and navigation
+            // swipes; everything else is local UI.
             if isTouchBarEvent(event) { return Unmanaged.passUnretained(event) }
-            // Only zoom and navigation swipes are trackpad gestures we replay.
-            // Anything else is local UI, including Touch Bar button presses.
             guard isTrackpadGesture(event) else { return Unmanaged.passUnretained(event) }
             if let input = gestureEvent(from: event) {
                 onEvent?(input)
             }
-            // Swallow every phase of a captured gesture: passing the later
-            // phases through lets the local desktop act on a swipe we took.
-            return nil
+            return Unmanaged.passUnretained(event)
         }
 
         guard let input = keyEvent(from: event) else { return Unmanaged.passUnretained(event) }
