@@ -942,6 +942,8 @@ final class AudioPlayout {
     /// -1 sentinel also dropped the first block's mid-block data shards.
     /// Entries at or below `nextSequence` are pruned by advance().
     private var closedBases: Set<Int64> = []
+    private var closedOrder: [Int64] = []
+    private let maxClosedBases = 64
     /// Sixteen bits wrap every eleven minutes at a hundred frames a second, so
     /// the wire's sequence is unwrapped on arrival and everything after that
     /// compares one monotonic count.
@@ -1061,7 +1063,12 @@ final class AudioPlayout {
     /// forgets the block.
     private func close(_ base: Int64) {
         guard let block = blocks.removeValue(forKey: base) else { return }
-        closedBases.insert(base)
+        if closedBases.insert(base).inserted {
+            closedOrder.append(base)
+            if closedOrder.count > maxClosedBases {
+                closedBases.remove(closedOrder.removeFirst())
+            }
+        }
         var shards: [UInt8: Data] = block.data
         let missing = (0..<block.dataCount).filter { shards[$0] == nil }
         if !missing.isEmpty, !block.parity.isEmpty {
@@ -1106,7 +1113,20 @@ final class AudioPlayout {
             // lands in the middle of a block by definition, and calling its
             // earlier frames losses would report every connect as damage.
             if stat.delivered == 0 {
-                nextSequence += 1
+                if let nearest = nextDeliverableSequence(), nearest > nextSequence {
+                    nextSequence = nearest
+                } else {
+                    nextSequence += 1
+                }
+                continue
+            }
+            let nearest = nextDeliverableSequence() ?? nextSequence + 1
+            let gap = max(1, Int(min(nearest - nextSequence, Int64(Int32.max))))
+            if gap > 16 {
+                // A wild sequence jump must not synthesize a concealment frame
+                // for every missing number. Skip the hole and count it once.
+                stat.underruns += gap
+                nextSequence = nearest
                 continue
             }
             stat.underruns += 1
@@ -1118,8 +1138,20 @@ final class AudioPlayout {
         // bounded by the reordering window.
         if !closedBases.isEmpty {
             closedBases = Set(closedBases.filter { $0 >= nextSequence })
+            closedOrder.removeAll { !closedBases.contains($0) }
         }
         return out
+    }
+
+    private func nextDeliverableSequence() -> Int64? {
+        var next: Int64?
+        for key in ready.keys where key > nextSequence {
+            next = min(next ?? key, key)
+        }
+        for base in blocks.keys where base > nextSequence {
+            next = min(next ?? base, base)
+        }
+        return next
     }
 
     /// Whether any block still in hand holds, or can rebuild, this sequence.
