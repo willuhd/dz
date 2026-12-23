@@ -97,6 +97,13 @@ jobs:
             MARKETING_VERSION="$VERSION" \
             build
 
+      - name: Run self test
+        run: |
+          set -euo pipefail
+          APP="$(find build -maxdepth 4 -name "${{ env.APP_NAME }}.app" -type d -print -quit)"
+          [ -n "$APP" ] || { echo "::error::no app bundle to test"; exit 1; }
+          "$APP/Contents/MacOS/${{ env.APP_NAME }}" --selftest
+
       - name: Strip the libraries
         run: |
           set -euo pipefail
