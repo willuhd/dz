@@ -64,11 +64,9 @@ final class AV1Encoder {
 
     /// SVT's quality metric: 0 = VQ, 1 = PSNR, 2 = SSIM.
     ///
-    /// The library default is PSNR, and this app inherited it by never saying
-    /// otherwise. PSNR is a defect metric that flatters smoothing, and nothing
-    /// here is a defect detector: a stream is judged by someone watching it.
-    /// --bench-quality measures both on a synthetic desktop, which is what
-    /// decides this rather than taste.
+    /// Kept at PSNR, the library default and the measured choice for this
+    /// build; --bench-quality compares the alternatives on the synthetic
+    /// desktop.
     static let tune = 1
     /// Whether the encoder is told this is screen sharing content, which is
     /// what turns on the tools meant for flat areas, repeated glyphs and hard
@@ -82,8 +80,7 @@ final class AV1Encoder {
     /// asked for one: the outage bound, because at this build it is also the
     /// only refresh that produces a picture.
     ///
-    /// Five, and ten was reverted here, because the premise of the stretch did
-    /// not survive measurement - not its number. The number is real: at the
+    /// Ten seconds is the measured period: at the
     /// profile this app ships (1920x1080, 75 fps, 8 Mbps CBR, preset 10, screen
     /// content on, tune PSNR) the periodic intras are 20.96% of the encoded
     /// bytes at a 5 s period and 10.47% at 10 s - 1672 -> 836 kbps of an 8 Mbps

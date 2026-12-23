@@ -9,8 +9,8 @@
 //  missing. That makes this an erasure code, far simpler and cheaper than an
 //  error correcting one, because there is nothing to guess.
 //
-//  The ratio is fixed by settings.fecOverhead. Nothing here reacts to observed
-//  loss: the user says how much redundancy to carry and that is what goes out.
+//  The ratio comes from the caller: the session prices parity from the
+//  profile and observed loss, and encodes exactly the parity it asks for.
 //
 
 import Foundation
