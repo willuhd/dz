@@ -317,14 +317,6 @@ final class SessionController: NSObject {
         if let view = streamView { window.makeFirstResponder(view) }
     }
 
-    /// Releases whatever the pointer is doing and leaves fullscreen, for the
-    /// case where the session has captured the pointer and the user needs out.
-    func escapeSessionWindow() {
-        guard let client else { return }
-        if isFullScreen { toggleFullScreen() }
-        client.releasePointer()
-    }
-
     /// Locks the client pointer for games (relative motion) or releases it.
     func togglePointerLock() {
         guard let view = streamView else { return }
@@ -452,29 +444,8 @@ final class SessionController: NSObject {
         view.onPointerCaptureChange = { [weak self] _ in self?.updatePointerTouchBar() }
         let touchBar = NSTouchBar()
         touchBar.delegate = self
-        touchBar.defaultItemIdentifiers = [Self.pointerLockTouchBarItem]
+        touchBar.defaultItemIdentifiers = [Self.pointerLockTouchBarItem, .otherItemsProxy]
         window.touchBar = touchBar
-        // Control-Option-F toggles fullscreen, Control-Option-R releases the
-        // pointer and leaves it. Both are handled here, so the host never sees
-        // them and the user always has a way out of a captured session.
-        // Escape is deliberately not one of these: Command-Option-Escape is
-        // force quit and Escape itself belongs to whatever is running.
-        view.onLocalShortcut = { [weak self] code in
-            guard let self else { return false }
-            switch code {
-            case 3:  // F: toggle fullscreen
-                self.toggleFullScreen()
-                return true
-            case 15:  // R: release the pointer and leave fullscreen
-                self.escapeSessionWindow()
-                return true
-            case 37:  // L: lock or release the pointer
-                self.togglePointerLock()
-                return true
-            default:
-                return false
-            }
-        }
         // The view takes focus for input; the window must not eat key events.
         window.makeFirstResponder(view)
         window.center()
@@ -565,7 +536,6 @@ extension SessionController: NSTouchBarDelegate {
         let button = NSButton(title: locked ? "Release Pointer" : "Lock Pointer",
                               target: self,
                               action: #selector(touchBarTogglePointerLock))
-        button.bezelStyle = .rounded
         item.view = button
         item.customizationLabel = "Pointer Lock"
         pointerTouchBarButton = button

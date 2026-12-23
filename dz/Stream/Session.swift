@@ -2137,11 +2137,6 @@ final class ClientSession {
         _ = control.send(clipboard: payload, packed: packed)
     }
 
-    /// Releases the pointer, for a user who needs out of a fullscreen session.
-    func releasePointer() {
-        view.pointerCapture = .free
-    }
-
     func start() {
         view.setStatus("Connecting...")
         stateLock.lock(); running = true; loopRunning = true; stateLock.unlock()

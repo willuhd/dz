@@ -294,7 +294,6 @@ final class StreamView: NSView {
         // Never leave the pointer hidden behind us.
         pointerCapture = .free
         onInput = nil
-        onLocalShortcut = nil
         stateLock.lock()
         currentFrame = nil
         currentTrace = nil
@@ -765,8 +764,6 @@ final class StreamView: NSView {
     }
 
     private var inputTap: InputTap?
-    /// Control-Option chords handled on this Mac instead of the host.
-    var onLocalShortcut: ((UInt16) -> Bool)?
 
     /// Captures every key and gesture before the local system can act on it.
     /// Without this the client's own Spotlight opens on Command-Space and the
@@ -779,7 +776,6 @@ final class StreamView: NSView {
             return self.window?.isKeyWindow == true
         }
         tap.onEvent = { [weak self] event in self?.onInput?(event) }
-        tap.onLocalShortcut = { [weak self] code in self?.onLocalShortcut?(code) ?? false }
         if tap.start() {
             inputTap = tap
             InputTapStatus.shared.update(installed: true, reason: nil)
@@ -811,12 +807,6 @@ final class StreamView: NSView {
         guard keyFallback == nil, inputTap == nil else { return }
         keyFallback = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp, .flagsChanged]) { [weak self] event in
             guard let self, self.window?.isKeyWindow == true else { return event }
-            if event.type == .keyDown,
-               event.modifierFlags.contains(.control), event.modifierFlags.contains(.option) {
-                if event.keyCode == 3 { _ = self.onLocalShortcut?(3); return nil }
-                if event.keyCode == 15 { _ = self.onLocalShortcut?(15); return nil }
-                if event.keyCode == 37 { _ = self.onLocalShortcut?(37); return nil }
-            }
             let kind: InputEvent.Kind = event.type == .keyDown ? .keyDown
                 : (event.type == .keyUp ? .keyUp : .flagsChanged)
             var out = InputEvent(kind: kind)

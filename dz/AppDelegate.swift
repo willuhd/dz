@@ -105,13 +105,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
 
         let view = NSMenu(title: "View")
         let full = NSMenuItem(title: "Enter Full Screen", action: #selector(toggleFullScreenFromMenu),
-                              keyEquivalent: "f")
-        full.keyEquivalentModifierMask = [.control, .command]
+                              keyEquivalent: "")
         full.target = self
         view.addItem(full)
         let lock = NSMenuItem(title: "Lock Pointer", action: #selector(togglePointerLockFromMenu),
-                              keyEquivalent: "l")
-        lock.keyEquivalentModifierMask = [.control, .option]
+                              keyEquivalent: "")
         lock.target = self
         view.addItem(lock)
         let viewItem = NSMenuItem()

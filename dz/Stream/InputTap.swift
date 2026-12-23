@@ -34,9 +34,6 @@ final class InputTap {
     var onEvent: ((InputEvent) -> Void)?
     /// Only capture while the session window is the one being used.
     var shouldCapture: (() -> Bool)?
-    /// Local chords, handled here and never forwarded: leaving fullscreen or
-    /// releasing a grab has to work even while every key is being captured.
-    var onLocalShortcut: ((UInt16) -> Bool)?
 
     private var port: CFMachPort?
     private var source: CFRunLoopSource?
@@ -95,6 +92,10 @@ final class InputTap {
         guard shouldCapture?() == true else { return Unmanaged.passUnretained(event) }
 
         if event.type == Self.gestureType {
+            // Touch Bar touches arrive as gesture events too. They belong to
+            // the local Touch Bar, not the remote Mac; swallowing them makes
+            // the whole Touch Bar unresponsive while the session window is key.
+            if isTouchBarEvent(event) { return Unmanaged.passUnretained(event) }
             if let input = gestureEvent(from: event) {
                 onEvent?(input)
             }
@@ -103,15 +104,19 @@ final class InputTap {
             return nil
         }
 
-        if event.type == .keyDown {
-            let code = UInt16(truncatingIfNeeded: event.getIntegerValueField(.keyboardEventKeycode))
-            let wantsControl = event.flags.contains(.maskControl) && event.flags.contains(.maskAlternate)
-            if wantsControl, onLocalShortcut?(code) == true { return nil }
-        }
-
         guard let input = keyEvent(from: event) else { return Unmanaged.passUnretained(event) }
         onEvent?(input)
         return nil
+    }
+
+    /// Whether a gesture event came from the Touch Bar rather than the
+    /// trackpad. Direct touches are the Touch Bar; indirect touches are the
+    /// trackpad. The event tap runs on the main run loop, which is where
+    /// AppKit requires NSEvent(cgEvent:) to be used.
+    private func isTouchBarEvent(_ event: CGEvent) -> Bool {
+        guard let nsEvent = NSEvent(cgEvent: event) else { return false }
+        if nsEvent.type == .directTouch { return true }
+        return nsEvent.allTouches().contains { $0.type == .direct }
     }
 
     private func keyEvent(from event: CGEvent) -> InputEvent? {
