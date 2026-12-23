@@ -366,7 +366,7 @@ final class HostSession {
         return sender
     }
 
-    func start() async throws {
+    func start() throws {
         stateLock.lock(); running = true; stateLock.unlock()
         if displayObserver == nil {
             displayObserver = NotificationCenter.default.addObserver(

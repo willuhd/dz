@@ -156,7 +156,6 @@ final class SessionController: NSObject {
         lastError = nil
         hostState = nil
         sessionGeneration &+= 1
-        let generation = sessionGeneration
         do {
             let session = try HostSession(settings: settings, displayID: displayID)
             // The session owns this closure, so capturing it strongly made a
@@ -170,18 +169,15 @@ final class SessionController: NSObject {
             }
             host = session
             role = .host
-            onChange?()
-            Task { [weak self] in
-                do {
-                    try await session.start()
-                } catch {
-                    await MainActor.run {
-                        guard let self, self.sessionGeneration == generation else { return }
-                        self.present(error, title: "Could not start sharing")
-                        self.stop()
-                    }
-                }
+            do {
+                try session.start()
+            } catch {
+                host = nil
+                role = nil
+                present(error, title: "Could not start sharing")
+                return
             }
+            onChange?()
         } catch {
             present(error, title: "Could not start sharing")
         }

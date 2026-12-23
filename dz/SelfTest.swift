@@ -5017,15 +5017,10 @@ enum SelfTest {
                 fail("the pointer maps into " + NSStringFromRect(before)
                      + ", not the shared display's " + NSStringFromRect(panelPoints))
             }
-            let started = DispatchSemaphore(value: 0)
-            Task {
-                do { try await host.start() } catch {
-                    NSLog("dz: host did not start: %@", "\(error)")
-                }
-                started.signal()
-            }
-            if started.wait(timeout: .now() + 5) == .timedOut {
-                fail("the host session did not start")
+            do {
+                try host.start()
+            } catch {
+                fail("the host session did not start: \(error)")
                 return false
             }
             let viewer = try ControlChannel(host: "127.0.0.1", port: hostPort)
@@ -5186,15 +5181,10 @@ enum SelfTest {
             let host = try HostSession(settings: settings, displayID: seedID,
                                        videoPort: try Ports.free(), controlPort: port,
                                        audioPort: try Ports.free())
-            let started = DispatchSemaphore(value: 0)
-            Task {
-                do { try await host.start() } catch {
-                    NSLog("dz: host did not start: %@", "\(error)")
-                }
-                started.signal()
-            }
-            if started.wait(timeout: .now() + 5) == .timedOut {
-                fail("the host session did not start")
+            do {
+                try host.start()
+            } catch {
+                fail("the host session did not start: \(error)")
                 return false
             }
             let viewer = try ControlChannel(host: "127.0.0.1", port: port)
