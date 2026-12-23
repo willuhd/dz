@@ -183,7 +183,7 @@ final class Congestion {
             }
             raiseWindows = 0
         } else if dropped == 0 {
-            if presentationPressure || coalescedFraction >= 0.01 {
+            if presentationPressure {
                 raiseWindows = 0
             } else {
                 raiseWindows += 1

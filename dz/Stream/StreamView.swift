@@ -206,9 +206,6 @@ final class StreamView: NSView {
 
     private func setupIfNeeded() {
         guard pipeline == nil, let device, let metalLayer = layer as? CAMetalLayer else { return }
-        if responds(to: NSSelectorFromString("setWantsExtendedDynamicRange:")) {
-            setValue(false, forKey: "wantsExtendedDynamicRange")
-        }
         self.metalLayer = metalLayer
         metalLayer.device = device
         metalLayer.pixelFormat = .bgra8Unorm
@@ -632,6 +629,10 @@ final class StreamView: NSView {
         drawCount += 1
         let drawStart = DispatchTime.now().uptimeNanoseconds / 1000
         updateDrawableSize()
+        // Audit the SDR contract before asking Metal for the drawable. A
+        // fullscreen Space or display change may have revisited the layer's
+        // presentation defaults since the last draw.
+        applySDRPolicy()
         guard let queue, let pipeline, let textureCache,
               let metalLayer,
               metalLayer.drawableSize.width > 0, metalLayer.drawableSize.height > 0,

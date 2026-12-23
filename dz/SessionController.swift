@@ -9,7 +9,9 @@
 //
 
 import Cocoa
+import ColorSync
 import CoreGraphics
+import Darwin
 
 final class SessionController: NSObject {
     static let shared = SessionController()
@@ -564,8 +566,8 @@ extension SessionController: NSTouchBarDelegate {
             let item = NSCustomTouchBarItem(identifier: identifier)
             item.customizationLabel = "Mission Control"
             let view = SpacesTouchBarView(frame: NSRect(x: 0, y: 0, width: 140, height: 30))
-            view.onTap = { [weak self] in self?.sendHostKey(126) }
-            view.onSwipe = { [weak self] direction in self?.sendHostKey(direction > 0 ? 124 : 123) }
+            view.onTap = { [weak self] in self?.sendHostAction(.missionControl) }
+            view.onSwipe = { [weak self] direction in self?.sendHostAction(direction > 0 ? .spaceRight : .spaceLeft) }
             item.view = view
             return item
         }
@@ -576,24 +578,8 @@ extension SessionController: NSTouchBarDelegate {
         togglePointerLock()
     }
 
-    /// Sends a Control-arrow chord to the host through the normal input path,
-    /// so the host's own Spaces and Mission Control react. The Control
-    /// modifier transition matters: the host's system shortcuts check the
-    /// modifier state, not just the flag carried on the arrow event.
-    private func sendHostKey(_ keyCode: UInt16) {
-        guard let view = streamView else { return }
-        let control = CGEventFlags.maskControl.rawValue
-        func send(_ kind: InputEvent.Kind, code: UInt16, flags: UInt64) {
-            var event = InputEvent(kind: kind)
-            event.code = code
-            event.flags = flags
-            event.timestampMicros = DispatchTime.now().uptimeNanoseconds / 1000
-            view.onInput?(event)
-        }
-        send(.flagsChanged, code: 59, flags: control)
-        send(.keyDown, code: keyCode, flags: control)
-        send(.keyUp, code: keyCode, flags: control)
-        send(.flagsChanged, code: 59, flags: 0)
+    private func sendHostAction(_ action: HostAction) {
+        client?.sendHostAction(action)
     }
 }
 
@@ -665,6 +651,88 @@ final class SpacesTouchBarView: NSView {
 }
 
 
+
+/// Native desktop actions performed on the host at the client's request.
+/// These invoke the host's own Spaces and Mission Control rather than
+/// synthesizing arrow keys.
+enum HostActions {
+    private typealias CoreDockSendNotificationFn = @convention(c) (CFString, UnsafeMutableRawPointer?) -> Void
+    private typealias CGSMainConnectionIDFn = @convention(c) () -> UInt32
+    private typealias CGSCopyManagedDisplaySpacesFn = @convention(c) (UInt32) -> Unmanaged<CFArray>?
+    private typealias CGSManagedDisplaySetCurrentSpaceFn = @convention(c) (UInt32, CFString, UInt64) -> Void
+
+    private static let coreDockSendNotification: CoreDockSendNotificationFn? = {
+        guard let handle = dlopen("/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices", RTLD_LAZY),
+              let symbol = dlsym(handle, "CoreDockSendNotification") else { return nil }
+        return unsafeBitCast(symbol, to: CoreDockSendNotificationFn.self)
+    }()
+
+    private static let skyLight: UnsafeMutableRawPointer? = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_LAZY)
+    private static let mainConnectionID: CGSMainConnectionIDFn? = {
+        guard let skyLight, let symbol = dlsym(skyLight, "CGSMainConnectionID") else { return nil }
+        return unsafeBitCast(symbol, to: CGSMainConnectionIDFn.self)
+    }()
+    private static let copyManagedDisplaySpaces: CGSCopyManagedDisplaySpacesFn? = {
+        guard let skyLight, let symbol = dlsym(skyLight, "CGSCopyManagedDisplaySpaces") else { return nil }
+        return unsafeBitCast(symbol, to: CGSCopyManagedDisplaySpacesFn.self)
+    }()
+    private static let setCurrentSpace: CGSManagedDisplaySetCurrentSpaceFn? = {
+        guard let skyLight, let symbol = dlsym(skyLight, "CGSManagedDisplaySetCurrentSpace") else { return nil }
+        return unsafeBitCast(symbol, to: CGSManagedDisplaySetCurrentSpaceFn.self)
+    }()
+
+    static func perform(_ action: HostAction) {
+        switch action {
+        case .missionControl: toggleMissionControl()
+        case .applicationWindows: toggleApplicationWindows()
+        case .spaceLeft: switchSpace(-1)
+        case .spaceRight: switchSpace(1)
+        }
+    }
+
+    static func toggleMissionControl() {
+        coreDockSendNotification?("com.apple.expose.awake" as CFString, nil)
+    }
+
+    static func toggleApplicationWindows() {
+        coreDockSendNotification?("com.apple.expose.front.awake" as CFString, nil)
+    }
+
+    static func switchSpace(_ direction: Int) {
+        guard let mainConnectionID, let copyManagedDisplaySpaces, let setCurrentSpace else { return }
+        let connection = mainConnectionID()
+        guard let displays = copyManagedDisplaySpaces(connection)?.takeRetainedValue() as? [[String: Any]] else { return }
+        let screen = NSApp.keyWindow?.screen ?? NSApp.mainWindow?.screen ?? NSScreen.main
+        let uuid = screen.flatMap(displayUUID)
+        let display = displays.first { display in
+            guard let id = display["Display Identifier"] as? String, let uuid else { return false }
+            return id.caseInsensitiveCompare(uuid) == .orderedSame
+        } ?? displays.first
+        guard let display,
+              let spaces = display["Spaces"] as? [[String: Any]],
+              let displayID = display["Display Identifier"] as? String else { return }
+        let ids = spaces.compactMap { spaceID($0["id64"]) }
+        guard let current = spaceID((display["Current Space"] as? [String: Any])?["id64"]),
+              let index = ids.firstIndex(of: current) else { return }
+        let target = index + direction
+        guard ids.indices.contains(target) else { return }
+        setCurrentSpace(connection, displayID as CFString, ids[target])
+    }
+
+    private static func displayUUID(_ screen: NSScreen) -> String? {
+        guard let number = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber else { return nil }
+        let displayID = CGDirectDisplayID(number.uint32Value)
+        let uuid = CGDisplayCreateUUIDFromDisplayID(displayID).takeRetainedValue()
+        return CFUUIDCreateString(nil, uuid) as String
+    }
+
+    private static func spaceID(_ value: Any?) -> UInt64? {
+        if let number = value as? NSNumber { return number.uint64Value }
+        if let value = value as? UInt64 { return value }
+        if let value = value as? Int { return UInt64(value) }
+        return nil
+    }
+}
 
 extension SessionController: NSWindowDelegate {
     func windowWillClose(_ notification: Notification) {

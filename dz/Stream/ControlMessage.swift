@@ -284,6 +284,16 @@ extension HostSessionState {
     var readsPackedClipboard: Bool { binaryClipboard == true }
 }
 
+/// A native desktop action the client asks the host to perform. These are
+/// host-side system actions, not key events: the host invokes its own Spaces
+/// and Mission Control directly.
+enum HostAction: String, Codable {
+    case missionControl
+    case applicationWindows
+    case spaceLeft
+    case spaceRight
+}
+
 enum ControlMessage: Codable {
     case input(InputEvent)
     case stats(SessionStats)
@@ -308,9 +318,11 @@ enum ControlMessage: Codable {
     /// own cursor in the stream while locked and hides it while free so the
     /// client's local cursor is the only pointer in ordinary desktop use.
     case pointerCapture(Bool)
+    /// The client asking the host to perform a native desktop action.
+    case hostAction(HostAction)
 
-    private enum CodingKeys: String, CodingKey { case kind, input, stats, clipboard, configure, hostState, requestKeyframe, audio, link, display, capabilities, ping, pong, pointerCapture }
-    private enum Kind: String, Codable { case input, stats, clipboard, configure, hostState, requestKeyframe, audio, link, display, capabilities, ping, pong, pointerCapture }
+    private enum CodingKeys: String, CodingKey { case kind, input, stats, clipboard, configure, hostState, requestKeyframe, audio, link, display, capabilities, ping, pong, pointerCapture, hostAction }
+    private enum Kind: String, Codable { case input, stats, clipboard, configure, hostState, requestKeyframe, audio, link, display, capabilities, ping, pong, pointerCapture, hostAction }
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
@@ -328,6 +340,7 @@ enum ControlMessage: Codable {
         case .ping: self = .ping(try container.decode(RttProbe.self, forKey: .ping))
         case .pong: self = .pong(try container.decode(RttProbe.self, forKey: .pong))
         case .pointerCapture: self = .pointerCapture(try container.decode(Bool.self, forKey: .pointerCapture))
+        case .hostAction: self = .hostAction(try container.decode(HostAction.self, forKey: .hostAction))
         }
     }
 
@@ -372,6 +385,9 @@ enum ControlMessage: Codable {
         case .pointerCapture(let locked):
             try container.encode(Kind.pointerCapture, forKey: .kind)
             try container.encode(locked, forKey: .pointerCapture)
+        case .hostAction(let action):
+            try container.encode(Kind.hostAction, forKey: .kind)
+            try container.encode(action, forKey: .hostAction)
         }
     }
 }
