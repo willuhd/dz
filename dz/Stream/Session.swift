@@ -430,8 +430,6 @@ final class HostSession {
                     self.pointerLocked = locked
                     self.source?.setShowsCursor(locked)
                 }
-            case .hostAction(let action):
-                DispatchQueue.main.async { HostActions.perform(action) }
             case .stats, .hostState, .pong:
                 break
             }
@@ -1065,6 +1063,8 @@ final class HostSession {
                 self.settings = accepted
                 self.displayID = display
                 self.configurationError = nil
+                self.stateLock.unlock()
+                self.stateLock.lock()
                 self.profileBitrate = accepted.bitrate
                 // The encoder starts inside the profile's wire budget, with
                 // the profile's parity and the minimum-one-block floor already
@@ -1872,7 +1872,7 @@ final class ClientSession {
                 self.playAudioFrame(packet)
             case .pong(let probe):
                 self.acceptRoundTrip(probe)
-            case .input, .configure, .requestKeyframe, .link, .display, .capabilities, .ping, .pointerCapture, .hostAction:
+            case .input, .configure, .requestKeyframe, .link, .display, .capabilities, .ping, .pointerCapture:
                 break
             }
         }
@@ -2058,10 +2058,6 @@ final class ClientSession {
     }
 
     /// Sends one event, packed once the host has said it reads the format.
-    func sendHostAction(_ action: HostAction) {
-        _ = control.send(hostAction: action)
-    }
-
     private func sendInput(_ event: InputEvent) {
         stateLock.lock()
         let packed = hostState?.binaryInput == true
