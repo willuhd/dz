@@ -48,7 +48,7 @@ final class AudioSource: NSObject, SCStreamOutput, SCStreamDelegate {
         let stillWantedAfterContent = !stopped && generation == mine
         stateLock.unlock()
         guard stillWantedAfterContent else { return }
-        guard let display = content.displays.first(where: { $0.displayID == displayID }) ?? content.displays.first else {
+        guard let display = content.displays.first(where: { $0.displayID == displayID }) else {
             throw CaptureError.noDisplay
         }
         let config = SCStreamConfiguration()
@@ -115,13 +115,12 @@ final class AudioSource: NSObject, SCStreamOutput, SCStreamDelegate {
     func stream(_ stream: SCStream, didStopWithError error: Error) {
         stateLock.lock()
         let current = self.stream === stream
-        let gen = generation
+        if current {
+            self.stream = nil
+            generation &+= 1
+        }
         stateLock.unlock()
         guard current else { return }
-        stateLock.lock()
-        let stillCurrent = self.stream === stream && generation == gen
-        stateLock.unlock()
-        guard stillCurrent else { return }
         onError?(error)
     }
 }

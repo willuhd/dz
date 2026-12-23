@@ -164,7 +164,6 @@ final class HostSession {
     var skippedCadenceCount: Int { stateLock.lock(); defer { stateLock.unlock() }; return skippedCadence }
     private(set) var measuredFps: Double = 0
     private(set) var measuredMbps: Double = 0
-    var onInput: ((InputEvent) -> Void)?
     var onStateChange: (() -> Void)?
 
     private var lastEncodeMicros: UInt64 = 0
@@ -369,7 +368,6 @@ final class HostSession {
                 // writer: a display switch only moves the session's record.
                 self.injector.updateScreenBounds(self.pointerBounds)
                 self.injector.inject(event)
-                self.onInput?(event)
             case .clipboard(let payload):
                 self.clipboard.apply(payload)
             case .configure(let requested):
@@ -458,6 +456,7 @@ final class HostSession {
                 // running, a host with no client kept reading the screen,
                 // converting it and encoding audio for nobody.
                 self.suspendPipeline()
+                self.injector.reset()
                 NSLog("dz: client disconnected")
             }
         }
@@ -578,6 +577,8 @@ final class HostSession {
         audioReportsAtLastLook = 0
         audioLiveness = AudioLiveness()
         stateLock.unlock()
+        _ = control?.send(hostState: state)
+        onStateChange?()
     }
 
     /// The client says what actually arrived. The host has no other way to
@@ -651,7 +652,9 @@ final class HostSession {
             let active = self.configured && self.running
             self.stateLock.unlock()
             guard active, self.currentSender() != nil, ceiling > 0, bitrate > 0 else { return }
-            next.bitrate = min(ceiling, max(100_000, bitrate))
+            // The controller already priced parity out of the profile budget;
+            // do not floor the encoder above the data share it returned.
+            next.bitrate = min(ceiling, max(1, bitrate))
             guard next.bitrate != current, let replacement = try? AV1Encoder(settings: next) else { return }
             // A stop or rebuild may have retired this pipeline while the
             // replacement was being built.
@@ -1132,11 +1135,9 @@ final class HostSession {
         captureRetry?.cancel()
         captureRetry = nil
         captureFailures = 0
-        // A pipeline is installed before capture is started, because a frame
-        // that arrives while the stream is coming up has to be encoded rather
-        // than dropped: the new encoder's first picture is a keyframe, and
-        // losing it gates the client until the next periodic one.
-        configured = true
+        // The pipeline is installed before capture starts, but it is not
+        // configured until capture is actually running.
+        configured = false
         stateLock.unlock()
 
         // A frame of the old shape already being spread on the wire must not
@@ -1149,15 +1150,32 @@ final class HostSession {
 
         audioSource?.stop()
         audioSource = nil
+        // Drain callbacks queued by the old capture before replacing its pipe.
+        audioQueue.sync {
+            self.stateLock.lock(); self.audioPipe = nil; self.stateLock.unlock()
+            self.audioBlock.reset()
+        }
         // Zero kbps is off: no capture stream, no encoder, no messages. Capture
         // is the expensive half and it runs whether or not anything is audible.
         // The pipe is owned by audioQueue, so the capture callback that runs on
         // the capture queue does not read it: it reads it inside the block it
         // hands to the queue, which is the only place it is pushed anyway.
-        let pipe = accepted.audioKbps > 0 ? try? AudioPipe(bitrate: accepted.audioKbps * 1000) : nil
-        stateLock.lock(); audioPipe = pipe; stateLock.unlock()
+        var pipe: AudioPipe?
         if accepted.audioKbps > 0 {
+            do {
+                pipe = try AudioPipe(bitrate: accepted.audioKbps * 1000)
+            } catch {
+                NSLog("dz: audio pipe failed on display %u: %@", display, String(describing: error))
+                self.audioCaptureFailed(error, generation: generation)
+            }
+        }
+        stateLock.lock(); audioPipe = pipe; stateLock.unlock()
+        if accepted.audioKbps > 0, pipe != nil {
             let nextAudio = AudioSource(displayID: display)
+            nextAudio.onError = { [weak self] error in
+                NSLog("dz: audio capture stopped on display %u: %@", display, String(describing: error))
+                self?.audioCaptureFailed(error, generation: generation)
+            }
             // Audio leaves on its own socket when the client offered one, and on
             // the control stream when it did not. This closure only decides what
             // to encode and when; where it goes is sendAudio's.
@@ -1228,7 +1246,7 @@ final class HostSession {
             guard let self else { nextSource.stop(); return }
             self.stateLock.lock()
             let current = self.captureGeneration
-            let stillCurrent = current == generation && self.running && self.configured
+            let stillCurrent = current == generation && self.running
             if stillCurrent {
                 self.captureFailures = 0
                 self.configured = true
@@ -1510,6 +1528,7 @@ final class HostSession {
         clipboard.stop()
         statsTimer?.cancel()
         statsTimer = nil
+        injector.reset()
         encodeQueue.sync {
             audioSource?.stop()
             audioSource = nil
@@ -1555,7 +1574,7 @@ final class InputCoalescer {
         let continues = event.kind == .mouseMove || event.kind == .mouseDrag
         if continues, let last = pending.last, last.kind == event.kind,
            last.code == event.code, last.pointerConfined == event.pointerConfined {
-            let relative = event.pointerConfined || event.dx != 0 || event.dy != 0
+            let relative = event.pointerConfined
             if relative {
                 // Relative motion is a sum of deltas; replacing the last event
                 // would throw away every movement before the newest one. The
@@ -1580,7 +1599,7 @@ final class InputCoalescer {
         let events = pending
         pending.removeAll(keepingCapacity: true)
         for event in events {
-            if (event.pointerConfined || event.dx != 0 || event.dy != 0),
+            if event.pointerConfined,
                event.kind == .mouseMove || event.kind == .mouseDrag,
                abs(event.dx) > 8_000 || abs(event.dy) > 8_000 {
                 var remainingX = event.dx
@@ -2065,7 +2084,8 @@ final class ClientSession {
         var state = incoming
         // A peer can send any numbers in hostState. Clamp them before they
         // reach the assembler's age arithmetic or the geometry gate.
-        state.settings = (try? state.settings.validated()) ?? StreamSettings()
+        let previous = effectiveSettings
+        state.settings = (try? state.settings.validated()) ?? previous ?? StreamSettings()
         stateLock.lock()
         let target = (width: state.settings.width, height: state.settings.height)
         let changedSize = effectiveSettings?.width != target.width
@@ -2115,6 +2135,11 @@ final class ClientSession {
     /// window with the saved profile.
     func waitForInitialHostState(timeout: TimeInterval) -> HostSessionState? {
         _ = hostStateReady.wait(timeout: .now() + timeout)
+        stateLock.lock(); defer { stateLock.unlock() }
+        return hostState
+    }
+
+    func currentHostState() -> HostSessionState? {
         stateLock.lock(); defer { stateLock.unlock() }
         return hostState
     }

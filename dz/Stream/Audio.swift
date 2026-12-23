@@ -207,6 +207,8 @@ final class AudioPlayer {
     /// engine or player, so every play checks this on the same serial queue
     /// that owns all AVAudioEngine/player/started state.
     private var stopped = false
+    private var playbackGeneration = 0
+    private var reportedStartFailure = false
 
     init() {
         // Float, not Int16: the engine's mixer is happiest with the standard
@@ -230,8 +232,14 @@ final class AudioPlayer {
 
     private func playLocked(_ samples: [Int16], format: AVAudioFormat) {
         if !started {
-            do { try engine.start() } catch {
-                NSLog("dz: could not start audio output: %@", String(describing: error))
+            do {
+                try engine.start()
+                reportedStartFailure = false
+            } catch {
+                if !reportedStartFailure {
+                    NSLog("dz: could not start audio output: %@", String(describing: error))
+                    reportedStartFailure = true
+                }
                 return
             }
             player.play()
@@ -250,14 +258,16 @@ final class AudioPlayer {
         // bound, a stalled stream queues seconds of stale sound and resumes
         // into a queue that replays the past.
         queuedFrames += Int(frames)
+        let generation = playbackGeneration
         player.scheduleBuffer(buffer) { [weak self] in
             guard let self else { return }
             self.queue.async {
-                guard !self.stopped else { return }
+                guard !self.stopped, self.playbackGeneration == generation else { return }
                 self.queuedFrames -= Int(frames)
             }
         }
         if queuedFrames > Int(AudioSettings.sampleRate) * 2 / 5 {
+            playbackGeneration &+= 1
             queuedFrames = 0
             player.stop()
             player.play()
@@ -270,10 +280,12 @@ final class AudioPlayer {
         // a no-op instead of restarting the engine after teardown.
         queue.sync {
             stopped = true
+            playbackGeneration &+= 1
             player.stop()
             engine.stop()
             queuedFrames = 0
             started = false
+            reportedStartFailure = false
         }
     }
 }
@@ -328,35 +340,52 @@ enum AudioInput {
         let channels = Int(AudioSettings.channels)
         var out = [Int16](repeating: 0, count: frames * channels)
 
+        guard asbd.mFormatID == kAudioFormatLinearPCM else { return nil }
         let isFloat = asbd.mFormatFlags & kAudioFormatFlagIsFloat != 0
         let isInterleaved = asbd.mFormatFlags & kAudioFormatFlagIsNonInterleaved == 0
+        let bits = Int(asbd.mBitsPerChannel)
+        let sourceChannels = Int(asbd.mChannelsPerFrame)
+        guard sourceChannels > 0 else { return nil }
+        let bytesPerSample = bits / 8
+        if isFloat {
+            guard bits == 32 else { return nil }
+        } else {
+            guard bits == 16 || bits == 32,
+                  asbd.mFormatFlags & kAudioFormatFlagIsSignedInteger != 0 else { return nil }
+        }
+        func sample(_ data: UnsafeMutableRawPointer, _ index: Int) -> Float {
+            if isFloat {
+                return data.assumingMemoryBound(to: Float.self)[index]
+            }
+            if bits == 16 {
+                return Float(data.assumingMemoryBound(to: Int16.self)[index]) / 32768
+            }
+            return Float(data.assumingMemoryBound(to: Int32.self)[index]) / 2_147_483_648
+        }
 
-        for frame in 0..<frames {
-            for channel in 0..<channels {
-                var value: Float = 0
-                if isInterleaved {
-                    guard buffers.count > 0, let data = buffers[0].mData else { continue }
-                    let sourceChannels = max(1, Int(asbd.mChannelsPerFrame))
+        if isInterleaved {
+            guard buffers.count > 0, let data = buffers[0].mData,
+                  Int(buffers[0].mDataByteSize) >= frames * sourceChannels * bytesPerSample else { return nil }
+            for frame in 0..<frames {
+                for channel in 0..<channels {
                     let index = frame * sourceChannels + min(channel, sourceChannels - 1)
-                    if isFloat {
-                        let pointer = data.assumingMemoryBound(to: Float.self)
-                        value = pointer[index]
-                    } else {
-                        let pointer = data.assumingMemoryBound(to: Int16.self)
-                        value = Float(pointer[index]) / 32768
-                    }
-                } else {
-                    guard channel < buffers.count, let data = buffers[channel].mData else { continue }
-                    if isFloat {
-                        let pointer = data.assumingMemoryBound(to: Float.self)
-                        value = pointer[frame]
-                    } else {
-                        let pointer = data.assumingMemoryBound(to: Int16.self)
-                        value = Float(pointer[frame]) / 32768
-                    }
+                    let clamped = max(-1, min(1, sample(data, index)))
+                    out[frame * channels + channel] = Int16(clamped * 32767)
                 }
-                let clamped = max(-1, min(1, value))
-                out[frame * channels + channel] = Int16(clamped * 32767)
+            }
+        } else {
+            var channelData: [UnsafeMutableRawPointer] = []
+            for channel in 0..<channels {
+                let sourceChannel = min(channel, sourceChannels - 1)
+                guard sourceChannel < buffers.count, let data = buffers[sourceChannel].mData,
+                      Int(buffers[sourceChannel].mDataByteSize) >= frames * bytesPerSample else { return nil }
+                channelData.append(data)
+            }
+            for frame in 0..<frames {
+                for channel in 0..<channels {
+                    let clamped = max(-1, min(1, sample(channelData[channel], frame)))
+                    out[frame * channels + channel] = Int16(clamped * 32767)
+                }
             }
         }
         return out
@@ -658,7 +687,7 @@ final class AudioBlockEncoder {
 /// One-way audio sender: the host's own socket on the audio port.
 ///
 /// Every method here is called from the audio queue and from nowhere else, so
-/// the counters are plain properties. What they say is limited on purpose: a
+/// the counters are lock-backed for the reader. What they say is limited on purpose: a
 /// sendto only fails when the socket itself is broken. A filtered port accepts
 /// every datagram and delivers none, so "delivered" is not a thing this end can
 /// measure - that is what AudioLiveness is for.
@@ -812,7 +841,10 @@ final class AudioReceiver {
     /// appliedTimeout and malformed are owned by the same lock.
     private let lock = NSLock()
     private var fd: Int32 = -1
-    private var scratch = [UInt8](repeating: 0, count: AudioWire.maxDatagram)
+    // One byte larger than the maximum, so recv reports an oversized datagram
+    // as more than maxDatagram instead of silently truncating it to a length
+    // the decoder would accept.
+    private var scratch = [UInt8](repeating: 0, count: AudioWire.maxDatagram + 1)
     private var appliedTimeout: TimeInterval = -1
     /// Datagrams the link dropped are invisible here; datagrams the port
     /// rejected are not, and a malformed one is counted rather than fatal.
@@ -855,6 +887,10 @@ final class AudioReceiver {
         }
         let count = recv(fd, &scratch, scratch.count, 0)
         guard count > 0 else { return nil }
+        guard count <= AudioWire.maxDatagram else {
+            malformedCount += 1
+            return nil
+        }
         let datagram = scratch.withUnsafeBufferPointer { Data(bytes: $0.baseAddress!, count: count) }
         guard let packet = AudioPacket.decode(datagram) else {
             malformedCount += 1
@@ -933,6 +969,9 @@ final class AudioPlayout {
 
     private var blocks: [Int64: Block] = [:]
     private var ready: [Int64: Data] = [:]
+    private var readyBytes = 0
+    private let maxReadyFrames = 256
+    private let maxReadyBytes = 2 * 1024 * 1024
     private var nextSequence: Int64 = 0
     private var started = false
     /// Bases of blocks that have been closed (completed, expired or evicted).
@@ -1008,16 +1047,22 @@ final class AudioPlayout {
             if !block.closed { block.dataCount = max(block.dataCount, packet.dataCount) }
         } else {
             if packet.isParity {
-                if block.parity[packet.shardIndex] != nil { stat.duplicates += 1 }
-                block.parity[packet.shardIndex] = packet.payload
+                if let existing = block.parity[packet.shardIndex] {
+                    if existing != packet.payload { stat.duplicates += 1 }
+                } else {
+                    block.parity[packet.shardIndex] = packet.payload
+                }
             }
             // Parity and the close marker both say how many frames the block
-            // really has, and an arrived one is final: a data shard that
-            // overtook it used to raise the count back to the block size, which
-            // is a block that can never complete. Two frames the sender never
-            // encoded were waited for on every reordered phrase end.
-            block.dataCount = packet.dataCount
-            block.closed = true
+            // really has, and the first one is final. A later duplicate must
+            // not shrink or expand an already-final block or rewrite its
+            // parity equations.
+            if block.closed {
+                if packet.dataCount != block.dataCount { stat.duplicates += 1 }
+            } else {
+                block.dataCount = packet.dataCount
+                block.closed = true
+            }
         }
         blocks[base] = block
 
@@ -1090,7 +1135,17 @@ final class AudioPlayout {
                 stat.late += 1
                 continue
             }
-            if ready[sequence] == nil { ready[sequence] = frame }
+            if ready[sequence] == nil {
+                if ready.count >= maxReadyFrames || readyBytes + frame.count > maxReadyBytes {
+                    if let farthest = ready.keys.max() {
+                        if let dropped = ready.removeValue(forKey: farthest) {
+                            readyBytes -= dropped.count
+                        }
+                    }
+                }
+                ready[sequence] = frame
+                readyBytes += frame.count
+            }
         }
     }
 
@@ -1100,6 +1155,7 @@ final class AudioPlayout {
         guard started else { return out }
         while true {
             if let frame = ready.removeValue(forKey: nextSequence) {
+                readyBytes -= frame.count
                 stat.delivered += 1
                 out.append(frame)
                 nextSequence += 1
