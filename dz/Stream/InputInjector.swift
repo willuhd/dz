@@ -115,32 +115,43 @@ final class InputInjector {
         }
     }
 
-    /// Relative motion: accumulate fractional deltas, move the host cursor by
-    /// the integer part unless the host app has hidden/locked it, and always
-    /// carry the integer delta on the event so GLFW/Minecraft can read it.
+    /// Relative-only motion (old locked mode) keeps the host cursor where it
+    /// is and carries the motion on the delta fields. Confined visible motion
+    /// carries both an absolute position and deltas: desktop apps follow the
+    /// position, while a captured game reads the deltas.
     private func injectMotion(_ event: InputEvent) {
-        let relative = event.pointerConfined || event.dx != 0 || event.dy != 0
-        if !relative {
-            fractionalDX = 0
-            fractionalDY = 0
+        if event.pointerConfined {
+            fractionalDX += event.dx
+            fractionalDY += event.dy
+            let dx = fractionalDX.rounded(.towardZero)
+            let dy = fractionalDY.rounded(.towardZero)
+            fractionalDX -= dx
+            fractionalDY -= dy
+            if event.kind == .mouseMove, dx == 0, dy == 0 { return }
+            let location = currentCursorLocation()
             let type: CGEventType = event.kind == .mouseDrag ? dragType(for: event.code) : .mouseMoved
-            post(type: type, at: point(event.x, event.y), button: button(for: event.code), event: event)
+            post(type: type, at: location, button: button(for: event.code), event: event,
+                 deltaX: Int64(dx), deltaY: Int64(dy))
             return
         }
-        fractionalDX += event.dx
-        fractionalDY += event.dy
-        let dx = fractionalDX.rounded(.towardZero)
-        let dy = fractionalDY.rounded(.towardZero)
-        fractionalDX -= dx
-        fractionalDY -= dy
-        if event.kind == .mouseMove, dx == 0, dy == 0 { return }
-        // Keep the host cursor where it is and carry the motion on the delta
-        // fields. A locked game reads the deltas; moving the location as well
-        // would bump the cursor against the screen edge and add warp noise.
-        let location = currentCursorLocation()
+        var dx: Int64 = 0
+        var dy: Int64 = 0
+        if event.dx != 0 || event.dy != 0 {
+            fractionalDX += event.dx
+            fractionalDY += event.dy
+            let wholeX = fractionalDX.rounded(.towardZero)
+            let wholeY = fractionalDY.rounded(.towardZero)
+            fractionalDX -= wholeX
+            fractionalDY -= wholeY
+            dx = Int64(wholeX)
+            dy = Int64(wholeY)
+        } else {
+            fractionalDX = 0
+            fractionalDY = 0
+        }
         let type: CGEventType = event.kind == .mouseDrag ? dragType(for: event.code) : .mouseMoved
-        post(type: type, at: location, button: button(for: event.code), event: event,
-             deltaX: Int64(dx), deltaY: Int64(dy))
+        post(type: type, at: point(event.x, event.y), button: button(for: event.code), event: event,
+             deltaX: dx, deltaY: dy)
     }
 
     private func currentCursorLocation() -> CGPoint {

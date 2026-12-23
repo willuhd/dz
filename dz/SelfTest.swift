@@ -2407,6 +2407,27 @@ enum SelfTest {
             say("  FAIL: relative motion was not summed: " + String(describing: sent.map { ($0.dx, $0.dy) }))
             return false
         }
+        // The confined visible pointer carries absolute position plus deltas;
+        // coalescing keeps the newest position and sums the deltas.
+        var confinedA = InputEvent(kind: .mouseMove)
+        confinedA.x = 0.25
+        confinedA.y = 0.25
+        confinedA.dx = 1.0
+        confinedA.dy = 2.0
+        var confinedB = confinedA
+        confinedB.x = 0.5
+        confinedB.y = 0.5
+        confinedB.dx = 3.0
+        confinedB.dy = 4.0
+        sent.removeAll()
+        coalescer.submit(confinedA)
+        coalescer.submit(confinedB)
+        RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+        guard sent.count == 1, abs(sent[0].x - 0.5) < 0.001, abs(sent[0].y - 0.5) < 0.001,
+              abs(sent[0].dx - 4.0) < 0.001, abs(sent[0].dy - 6.0) < 0.001 else {
+            say("  FAIL: confined motion did not keep position and sum deltas")
+            return false
+        }
         // The packed audio frame is the same shape and the same trap: a peer
         // that cannot read it has to skip it rather than treat the stream as
         // corrupt, and the Opus bytes have to arrive unaltered, because half an

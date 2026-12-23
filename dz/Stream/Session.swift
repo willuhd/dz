@@ -1569,9 +1569,11 @@ final class InputCoalescer {
         let continues = event.kind == .mouseMove || event.kind == .mouseDrag
         if continues, let last = pending.last, last.kind == event.kind,
            last.code == event.code, last.pointerConfined == event.pointerConfined {
-            if event.pointerConfined {
+            let relative = event.pointerConfined || event.dx != 0 || event.dy != 0
+            if relative {
                 // Relative motion is a sum of deltas; replacing the last event
-                // would throw away every movement before the newest one.
+                // would throw away every movement before the newest one. The
+                // confined pointer keeps the newest position and sums deltas.
                 var merged = event
                 merged.dx = last.dx + event.dx
                 merged.dy = last.dy + event.dy
@@ -1592,7 +1594,8 @@ final class InputCoalescer {
         let events = pending
         pending.removeAll(keepingCapacity: true)
         for event in events {
-            if event.pointerConfined, event.kind == .mouseMove || event.kind == .mouseDrag,
+            if (event.pointerConfined || event.dx != 0 || event.dy != 0),
+               event.kind == .mouseMove || event.kind == .mouseDrag,
                abs(event.dx) > 8_000 || abs(event.dy) > 8_000 {
                 var remainingX = event.dx
                 var remainingY = event.dy

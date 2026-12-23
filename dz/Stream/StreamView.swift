@@ -20,6 +20,12 @@ import Metal
 import MetalKit
 import CoreVideo
 
+/// A cursor drawn inside the client window while the pointer is confined.
+/// It never takes mouse events; the view underneath keeps receiving them.
+private final class PointerOverlayView: NSImageView {
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}
+
 /// One frame's clock.
 ///
 /// Every stamp is this Mac's own uptime in microseconds, and
@@ -294,6 +300,8 @@ final class StreamView: NSView {
         // Never leave the pointer hidden behind us.
         pointerCapture = .free
         onInput = nil
+        pointerOverlay?.removeFromSuperview()
+        pointerOverlay = nil
         stateLock.lock()
         currentFrame = nil
         currentTrace = nil
@@ -359,6 +367,7 @@ final class StreamView: NSView {
         super.setFrameSize(newSize)
         updateDrawableSize()
         updateStatusLayer()
+        updatePointerOverlay()
         renderNow()
     }
 
@@ -366,6 +375,7 @@ final class StreamView: NSView {
         super.viewDidChangeBackingProperties()
         applySDRPolicy()
         updateDrawableSize()
+        updatePointerOverlay()
         needsDisplay = true
         renderNow()
     }
@@ -704,7 +714,8 @@ final class StreamView: NSView {
     /// Everything the user does in this view, for the client to ship to the host.
     var onInput: ((InputEvent) -> Void)?
 
-    /// Locked confines and hides the cursor for games; free is ordinary desktop use.
+    /// Locked confines a drawn pointer to the window and sends both its
+    /// position and deltas; free is ordinary desktop use.
     var onPointerCaptureChange: ((PointerCapture) -> Void)?
     var pointerCapture: PointerCapture = .free {
         didSet {
@@ -718,6 +729,9 @@ final class StreamView: NSView {
     private var nsCursorHidden = false
     private var suppressMotionUntil = Date.distantPast
     private var heldButtons: Set<UInt16> = []
+    private var pointerOverlay: PointerOverlayView?
+    private var virtualPointer: CGPoint = .zero
+    private var pointerHotSpot: CGPoint = .zero
 
     override var acceptsFirstResponder: Bool { true }
 
@@ -728,6 +742,7 @@ final class StreamView: NSView {
         super.viewDidMoveToWindow()
         window?.makeFirstResponder(self)
         window?.acceptsMouseMovedEvents = true
+        setupPointerOverlayIfNeeded()
         setupIfNeeded()
         updateDrawableSize()
         renderNow()
@@ -847,11 +862,57 @@ final class StreamView: NSView {
         CGWarpMouseCursorPosition(CGPoint(x: screenPoint.x, y: mainHeight - screenPoint.y))
     }
 
+    private func setupPointerOverlayIfNeeded() {
+        guard pointerOverlay == nil else { return }
+        let image = NSCursor.arrow.image
+        let overlay = PointerOverlayView(frame: .zero)
+        overlay.image = image
+        overlay.imageScaling = .scaleNone
+        overlay.isHidden = true
+        overlay.wantsLayer = true
+        addSubview(overlay)
+        pointerOverlay = overlay
+        pointerHotSpot = NSCursor.arrow.hotSpot
+    }
+
+    private func updatePointerOverlay() {
+        guard let pointerOverlay else { return }
+        let locked = pointerCapture == .locked
+        pointerOverlay.isHidden = !locked
+        guard locked else { return }
+        let rect = pictureRect
+        guard rect.width > 0, rect.height > 0 else { return }
+        virtualPointer.x = min(max(virtualPointer.x, rect.minX), rect.maxX)
+        virtualPointer.y = min(max(virtualPointer.y, rect.minY), rect.maxY)
+        let size = pointerOverlay.image?.size ?? .zero
+        pointerOverlay.frame = CGRect(x: virtualPointer.x - pointerHotSpot.x,
+                                      y: virtualPointer.y - pointerHotSpot.y,
+                                      width: size.width, height: size.height)
+    }
+
+    private func advanceVirtualPointer(_ event: NSEvent) {
+        guard pointerCapture == .locked else { return }
+        let rect = pictureRect
+        virtualPointer.x = min(max(virtualPointer.x + event.deltaX, rect.minX), rect.maxX)
+        virtualPointer.y = min(max(virtualPointer.y + event.deltaY, rect.minY), rect.maxY)
+        updatePointerOverlay()
+    }
+
+    private func initialVirtualPointer(in window: NSWindow) -> CGPoint {
+        let rect = pictureRect
+        let point = convert(window.mouseLocationOutsideOfEventStream, from: nil)
+        if rect.contains(point) { return point }
+        return CGPoint(x: rect.midX, y: rect.midY)
+    }
+
     private func releaseHeldButtons() {
+        let (x, y) = normalized(virtualPointer)
         for button in heldButtons {
             var out = InputEvent(kind: .mouseUp)
             out.code = button
-            out.pointerConfined = true
+            out.x = x
+            out.y = y
+            out.pointerConfined = false
             out.timestampMicros = DispatchTime.now().uptimeNanoseconds / 1000
             onInput?(out)
         }
@@ -865,6 +926,8 @@ final class StreamView: NSView {
             if !window.isKeyWindow { window.makeKey() }
             pointerLockActive = true
             savedCursorPosition = CGEvent(source: nil)?.location
+            virtualPointer = initialVirtualPointer(in: window)
+            updatePointerOverlay()
             warpCursorToPictureCenter()
             CGAssociateMouseAndMouseCursorPosition(0)
             if !nsCursorHidden {
@@ -895,6 +958,7 @@ final class StreamView: NSView {
             }
             suppressMotionUntil = Date().addingTimeInterval(0.15)
             releaseHeldButtons()
+            updatePointerOverlay()
         }
     }
 
@@ -998,13 +1062,16 @@ final class StreamView: NSView {
         var out = InputEvent(kind: kind)
         out.code = button
         out.flags = cgFlags(event.modifierFlags)
-        let (x, y) = normalized(convert(event.locationInWindow, from: nil))
-        out.x = x
-        out.y = y
         if pointerCapture == .locked {
-            out.pointerConfined = true
+            let (x, y) = normalized(virtualPointer)
+            out.x = x
+            out.y = y
             out.dx = Double(event.deltaX)
             out.dy = Double(event.deltaY)
+        } else {
+            let (x, y) = normalized(convert(event.locationInWindow, from: nil))
+            out.x = x
+            out.y = y
         }
         out.timestampMicros = DispatchTime.now().uptimeNanoseconds / 1000
         return out
@@ -1017,6 +1084,7 @@ final class StreamView: NSView {
     private func sendMouse(_ kind: InputEvent.Kind, _ event: NSEvent, button: UInt16 = 0) {
         if kind == .mouseMove || kind == .mouseDrag {
             if pointerCapture == .locked, Date() < suppressMotionUntil { return }
+            advanceVirtualPointer(event)
         }
         onInput?(mouseEvent(kind, event, button: button))
     }
