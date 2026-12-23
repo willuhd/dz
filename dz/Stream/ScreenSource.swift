@@ -73,6 +73,7 @@ final class ScreenSource: NSObject, SCStreamOutput, SCStreamDelegate {
     /// The configuration the running stream was built with, so a cursor
     /// visibility change can be applied without rebuilding capture.
     private var configuration: SCStreamConfiguration?
+    private var cursorUpdate: Task<Void, Never>?
     /// Whether the host cursor is included in captured frames. Off in free
     /// mode so the client's local cursor is the only pointer; on in locked
     /// mode so the host's pointer is what the client sees.
@@ -125,9 +126,17 @@ final class ScreenSource: NSObject, SCStreamOutput, SCStreamDelegate {
         let running = stream
         let config = configuration
         if let config { config.showsCursor = show }
+        let previous = cursorUpdate
+        let update: Task<Void, Never>? = if let running, let config {
+            Task {
+                _ = await previous?.value
+                try? await running.updateConfiguration(config)
+            }
+        } else {
+            nil
+        }
+        cursorUpdate = update
         streamLock.unlock()
-        guard let running, let config else { return }
-        Task { try? await running.updateConfiguration(config) }
     }
 
     /// The display's refresh rate, or 60 when it cannot be read.
@@ -173,12 +182,12 @@ final class ScreenSource: NSObject, SCStreamOutput, SCStreamDelegate {
         config.width = settings.width
         config.height = settings.height
         config.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+        config.captureResolution = .best
+        config.queueDepth = 3
         streamLock.lock()
         config.showsCursor = showsCursor
         configuration = config
         streamLock.unlock()
-        config.captureResolution = .best
-        config.queueDepth = 3
         // The capture cadence is capped at what the display can actually show.
         // Asking for more made ScreenCaptureKit deliver duplicated frames at
         // the requested rate, so a 240 setting spun the capture pipeline four
@@ -245,7 +254,10 @@ final class ScreenSource: NSObject, SCStreamOutput, SCStreamDelegate {
     func stream(_ stream: SCStream, didStopWithError error: Error) {
         streamLock.lock()
         let current = self.stream
-        if current === stream { self.stream = nil }
+        if current === stream {
+            self.stream = nil
+            self.configuration = nil
+        }
         streamLock.unlock()
         guard current === stream else { return }
         onError?(error)

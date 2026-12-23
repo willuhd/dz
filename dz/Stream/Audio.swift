@@ -4,8 +4,8 @@
 //
 //  Opus audio, the same codec Moonlight and Sunshine carry.
 //
-//  Ten to twenty millisecond frames at 48 kHz stereo, which is what a voice
-//  rate codec is good at and what every one of those tools settled on.
+//  Ten millisecond frames at 48 kHz stereo, which is what a voice rate codec
+//  is good at and what every one of those tools settled on.
 //
 //  These frames used to ride the control channel rather than UDP, on the
 //  argument that they are small, that they are useless if late, and that the
@@ -189,7 +189,7 @@ final class AudioPipe {
             }
         }
         // A stream that has stalled should not replay stale audio later.
-        if pending.count > perFrame * 80 { pending.removeAll() }
+        if pending.count > perFrame * 40 { pending.removeAll() }
         return packets
     }
 }
@@ -399,7 +399,7 @@ enum AudioWire {
     /// per block when FEC is on.
     static let blockFrames = 4
     /// A datagram no larger than this never depends on IP fragmentation. An Opus
-    /// frame at even the profile's 512 kbit/s ceiling (1.3 kB) fits.
+    /// frame at even the profile's 512 kbit/s ceiling (640 B) fits.
     static let maxDatagram = 1_400
 }
 
@@ -683,8 +683,8 @@ final class AudioSender {
         guard fd >= 0 else { throw TransportError.socket(errno) }
         var one: Int32 = 1
         setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
-        // Fifty datagrams a second never fill this, but a paste on the control
-        // stream must not be able to make the audio socket block either.
+        // A hundred datagrams a second never fill this, but a paste on the
+        // control stream must not be able to make the audio socket block either.
         var buffer: Int32 = 512 * 1024
         setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &buffer, socklen_t(MemoryLayout<Int32>.size))
         to.sin_family = sa_family_t(AF_INET)
@@ -927,7 +927,7 @@ final class AudioPlayout {
     /// decoder can run Opus packet-loss concealment before later frames are
     /// queued. Tests that inspect only decoded payloads leave this off.
     private let emitConcealmentMarkers: Bool
-    /// Blocks held before the oldest is given up on. Eight is 640 ms of audio in
+    /// Blocks held before the oldest is given up on. Eight is 320 ms of audio in
     /// flight, far past any reordering a link produces.
     private let maxBlocks = 8
 

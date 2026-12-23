@@ -632,7 +632,7 @@ final class StreamView: NSView {
         drawCount += 1
         let drawStart = DispatchTime.now().uptimeNanoseconds / 1000
         updateDrawableSize()
-        guard let device, let queue, let pipeline, let textureCache,
+        guard let queue, let pipeline, let textureCache,
               let metalLayer,
               metalLayer.drawableSize.width > 0, metalLayer.drawableSize.height > 0,
               let drawable = metalLayer.nextDrawable(),
@@ -697,7 +697,6 @@ final class StreamView: NSView {
         }
         commandBuffer.present(drawable)
         commandBuffer.commit()
-        _ = device
     }
 
     // MARK: - Input
@@ -717,6 +716,7 @@ final class StreamView: NSView {
     private var pointerLockActive = false
     private var savedCursorPosition: CGPoint?
     private var cgCursorHidden = false
+    private var lockedDisplayID: CGDirectDisplayID?
     private var nsCursorHidden = false
     private var suppressMotionUntil = Date.distantPast
     private var heldButtons: Set<UInt16> = []
@@ -869,7 +869,8 @@ final class StreamView: NSView {
                 nsCursorHidden = true
             }
             if !cgCursorHidden {
-                CGDisplayHideCursor(currentDisplayID)
+                lockedDisplayID = currentDisplayID
+                CGDisplayHideCursor(lockedDisplayID ?? currentDisplayID)
                 cgCursorHidden = true
             }
             suppressMotionUntil = Date().addingTimeInterval(0.15)
@@ -878,7 +879,8 @@ final class StreamView: NSView {
             pointerLockActive = false
             CGAssociateMouseAndMouseCursorPosition(1)
             if cgCursorHidden {
-                CGDisplayShowCursor(currentDisplayID)
+                CGDisplayShowCursor(lockedDisplayID ?? currentDisplayID)
+                lockedDisplayID = nil
                 cgCursorHidden = false
             }
             if nsCursorHidden {

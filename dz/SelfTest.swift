@@ -58,7 +58,7 @@ enum SelfTest {
         if !windowModeTest() { failures += 1 }
         // No environment-variable launch of a windowed test from the gate. A
         // self test that shows frames on the user's desktop is not a diagnostic
-        // they asked for; the frame-clock instrument stays code, not a mode.
+        // they asked for.
         say(failures == 0 ? "PASS" : "FAIL: " + String(failures) + " check(s) failed")
         return failures == 0 ? 0 : 1
     }
@@ -2436,6 +2436,14 @@ enum SelfTest {
         guard !captureCorrupt, captureMessages.count == 1,
               case .pointerCapture(let locked) = captureMessages[0], locked else {
             say("  FAIL: pointer capture state did not round trip")
+            return false
+        }
+        var actionFramed = ControlFraming.encode(.hostAction(.missionControl)) ?? Data()
+        var actionCorrupt = false
+        let actionMessages = ControlFraming.drain(&actionFramed, corrupted: &actionCorrupt)
+        guard !actionCorrupt, actionMessages.count == 1,
+              case .hostAction(let action) = actionMessages[0], action == .missionControl else {
+            say("  FAIL: host action did not round trip")
             return false
         }
         // The packed audio frame is the same shape and the same trap: a peer
@@ -5354,10 +5362,12 @@ enum SelfTest {
         if let bar = window.touchBar, bar.defaultItemIdentifiers.count >= 2,
            let item = SessionController.shared.touchBar(bar, makeItemForIdentifier: bar.defaultItemIdentifiers[1]) as? NSCustomTouchBarItem {
             let view = item.view
-            let hasClick = view.gestureRecognizers.contains { $0 is NSClickGestureRecognizer }
-            let hasPan = view.gestureRecognizers.contains { $0 is NSPanGestureRecognizer }
-            if !hasClick || !hasPan {
+            let click = view.gestureRecognizers.compactMap { $0 as? NSClickGestureRecognizer }.first
+            let pan = view.gestureRecognizers.compactMap { $0 as? NSPanGestureRecognizer }.first
+            if click == nil || pan == nil {
                 fail("the Touch Bar spaces control has no click and swipe gestures")
+            } else if click?.buttonMask != 0 || pan?.buttonMask != 0 {
+                fail("the Touch Bar spaces control gestures are not direct-touch only")
             }
         } else {
             fail("the Touch Bar spaces control did not build a custom view")
