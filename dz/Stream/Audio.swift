@@ -188,8 +188,6 @@ final class AudioPipe {
                 packets.append(packet)
             }
         }
-        // A stream that has stalled should not replay stale audio later.
-        if pending.count > perFrame * 40 { pending.removeAll() }
         return packets
     }
 }
@@ -1114,6 +1112,7 @@ final class AudioPlayout {
         }
         var shards: [UInt8: Data] = block.data
         let missing = (0..<block.dataCount).filter { shards[$0] == nil }
+        var recovered: Set<UInt8> = []
         if !missing.isEmpty, !block.parity.isEmpty {
             var known: [Int: Data] = [:]
             for (index, shard) in block.data { known[Int(index)] = shard }
@@ -1122,24 +1121,26 @@ final class AudioPlayout {
             if missing.count <= parity.count,
                let rebuilt = try? FEC.decode(received: known, dataCount: Int(block.dataCount),
                                              parity: parity) {
-                for index in missing { shards[index] = rebuilt[Int(index)] }
-                stat.recovered += missing.count
+                for index in missing {
+                    shards[index] = rebuilt[Int(index)]
+                    recovered.insert(index)
+                }
             }
         }
         for index in 0..<block.dataCount {
             let sequence = base + Int64(index)
             guard let shard = shards[index], let frame = AudioPacket.frame(in: shard) else { continue }
+            if recovered.contains(index) { stat.recovered += 1 }
             if started, sequence < nextSequence {
                 stat.late += 1
                 continue
             }
             if ready[sequence] == nil {
-                if ready.count >= maxReadyFrames || readyBytes + frame.count > maxReadyBytes {
-                    if let farthest = ready.keys.max() {
-                        if let dropped = ready.removeValue(forKey: farthest) {
-                            readyBytes -= dropped.count
-                        }
-                    }
+                if frame.count > maxReadyBytes { continue }
+                while ready.count >= maxReadyFrames || readyBytes + frame.count > maxReadyBytes {
+                    guard let farthest = ready.keys.max(),
+                          let dropped = ready.removeValue(forKey: farthest) else { break }
+                    readyBytes -= dropped.count
                 }
                 ready[sequence] = frame
                 readyBytes += frame.count
