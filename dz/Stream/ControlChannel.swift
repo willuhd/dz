@@ -228,6 +228,7 @@ final class ControlChannel {
         let previous = connFd
         connFd = client
         connectionGeneration &+= 1
+        let generation = connectionGeneration
         buffer.removeAll()
         if previous >= 0, previous != client {
             shutdown(previous, SHUT_RDWR)
@@ -241,15 +242,15 @@ final class ControlChannel {
         }
 
         lock.lock()
-        let stillCurrent = connFd == client
+        let stillCurrent = connFd == client && connectionGeneration == generation
         lock.unlock()
-        if stillCurrent { readLoop(client) }
+        if stillCurrent { readLoop(client, generation: generation) }
 
         // Exactly one owner closes each accepted descriptor. A failed writer or
         // close() may already have closed it through closeLocked; closing the
         // raw number unconditionally then could close an unrelated reused fd.
         lock.lock()
-        let ownsClose = connFd == client
+        let ownsClose = connFd == client && connectionGeneration == generation
         if ownsClose {
             connFd = -1
             connectionGeneration &+= 1
@@ -264,15 +265,16 @@ final class ControlChannel {
             guard let self else { return }
             self.lock.lock()
             let fd = self.connFd
+            let generation = self.connectionGeneration
             self.lock.unlock()
             guard fd >= 0 else { return }
-            self.readLoop(fd)
+            self.readLoop(fd, generation: generation)
             // EOF, error or corruption ends the reader. Retire the connection
             // so isConnected reflects it and the descriptor is not leaked.
             // Only close if this reader still owns the installed fd; a
             // reconnect may have replaced it while readLoop was returning.
             self.lock.lock()
-            if self.connFd == fd { self.closeLocked() }
+            if self.connFd == fd && self.connectionGeneration == generation { self.closeLocked() }
             self.lock.unlock()
         }
     }
@@ -407,11 +409,11 @@ final class ControlChannel {
         }
     }
 
-    private func readLoop(_ fd: Int32) {
+    private func readLoop(_ fd: Int32, generation: UInt64) {
         var chunk = [UInt8](repeating: 0, count: 16 * 1024)
         while true {
             lock.lock()
-            guard connFd == fd else { lock.unlock(); return }
+            guard connFd == fd, connectionGeneration == generation else { lock.unlock(); return }
             let probe = dup(fd)
             lock.unlock()
             guard probe >= 0 else { return }
@@ -425,8 +427,7 @@ final class ControlChannel {
                 // A superseded reader may wake with bytes already in flight.
                 // Only the connection currently installed owns the buffer and
                 // may deliver messages.
-                guard connFd == fd else { lock.unlock(); return }
-                let generation = connectionGeneration
+                guard connFd == fd, connectionGeneration == generation else { lock.unlock(); return }
                 buffer.append(contentsOf: chunk[0..<n])
                 var corrupted = false
                 let frames = ControlFraming.takeFrames(&buffer, corrupted: &corrupted)
