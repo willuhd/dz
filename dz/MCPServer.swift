@@ -38,7 +38,7 @@ let dzInstructions = [
     "",
     "When you are done, release. If a call answers LEASE_HELD or GLOBAL_FOREGROUND_ACTIVE, someone else has it: stop and ask, do not retry in a loop.",
     "",
-    "dz has no JavaScript evaluation, no clipboard API, and no file transfer: text and images are all its clipboard carries."
+    "dz has no JavaScript evaluation. Clipboard sync carries text and images; files and terminal are separate tools."
 ].joined(separator: "\n")
 
 // MARK: - MCP tool definitions (served by tools/list)
@@ -228,17 +228,20 @@ final class MCPServer: NSObject {
     private let unleasedQueue = DispatchQueue(label: "dz.lease.unleased", qos: .userInitiated)
 
     private func queueForLease(_ id: String) -> DispatchQueue {
-        let key = id.lowercased()
+        let session = SessionStore.shared.find(id: id)
+        let key = (session?.id ?? id).lowercased()
         leaseQueueLock.lock(); defer { leaseQueueLock.unlock() }
         if let q = leaseQueues[key] { return q }
-        guard SessionStore.shared.find(id: id) != nil else { return unleasedQueue }
+        guard session != nil else { return unleasedQueue }
         let q = DispatchQueue(label: "dz.lease.\(key)", qos: .userInitiated)
         leaseQueues[key] = q
         return q
     }
 
     private func dropLeaseQueue(_ id: String) {
-        leaseQueueLock.lock(); leaseQueues.removeValue(forKey: id.lowercased()); leaseQueueLock.unlock()
+        let session = SessionStore.shared.find(id: id)
+        let key = (session?.id ?? id).lowercased()
+        leaseQueueLock.lock(); leaseQueues.removeValue(forKey: key); leaseQueueLock.unlock()
     }
 
     private func dropAllLeaseQueues() {
@@ -247,6 +250,9 @@ final class MCPServer: NSObject {
 
     func runTool(name: String, args: [String: Any]) -> [String: Any] {
         var result: [String: Any] = [:]
+        let releaseSessionID: String? = name == "release"
+            ? (args["acquisitionId"] as? String).flatMap { SessionStore.shared.find(id: $0)?.id }
+            : nil
         if name == "request_foreground" {
             // This call deliberately waits for menubar approval. It runs on its
             // own queue so background sessions can keep working until the user
@@ -276,7 +282,7 @@ final class MCPServer: NSObject {
             controlQueue.sync { result = DzEngine.shared.dispatch(tool: name, params: args) }
         }
         if name == "release", let id = args["acquisitionId"] as? String {
-            dropLeaseQueue(id)
+            dropLeaseQueue(releaseSessionID ?? id)
         }
         if name == "acquire" || name == "release" {
             onStateChange?()
@@ -608,6 +614,15 @@ final class MCPServer: NSObject {
             send(fd, status: "403 Forbidden", body: Data("{\"error\":\"invalid origin\"}".utf8))
             return
         }
+        // The local control API is private to the menubar panel. Loopback is
+        // trusted for the socket, but any local process can reach loopback;
+        // the page carries a per-launch token injected by the WKWebView.
+        if pathOnly.hasPrefix("/api/") {
+            guard Self.constantTimeEquals(req.headers["x-dz-ui-token"] ?? "", uiToken) else {
+                send(fd, status: "403 Forbidden", body: Data("{\"error\":\"menubar token required\"}".utf8))
+                return
+            }
+        }
         let isJSON = (req.headers["content-type"] ?? "").lowercased().contains("application/json")
         // --- Web UI + APIs for the transparent WebView popover (native glass behind) ---
         if pathOnly == "/" || pathOnly == "/index.html" {
@@ -712,7 +727,7 @@ final class MCPServer: NSObject {
         }
         if pathOnly == "/api/foreground" && req.method == "POST" {
             guard isJSON else { send(fd, status: "415 Unsupported Media Type", body: Data("{\"error\":\"application/json required\"}".utf8)); return }
-            guard req.headers["x-dz-ui-token"] == uiToken else {
+            guard Self.constantTimeEquals(req.headers["x-dz-ui-token"] ?? "", uiToken) else {
                 send(fd, status: "403 Forbidden", body: Data("{\"error\":\"foreground approval must come from the dz menubar\"}".utf8))
                 return
             }
@@ -884,9 +899,6 @@ final class MCPServer: NSObject {
             let obj = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any] ?? [:]
             let folder = (obj["folder"] as? String) ?? ""
             MCPServer.shareFolder = folder.isEmpty ? nil : folder
-            if let auth = obj["auth"] as? Bool {
-                UserDefaults.standard.set(auth, forKey: "dz.share.auth")
-            }
             // Starting or stopping the share touches an app object, so the
             // answer is sent from the main thread once it has actually happened.
             DispatchQueue.main.async { [weak self] in
@@ -898,7 +910,7 @@ final class MCPServer: NSObject {
         }
         if pathOnly == "/api/remote" && req.method == "POST" {
             guard isJSON else { send(fd, status: "415 Unsupported Media Type", body: Data("{\"error\":\"application/json required\"}".utf8)); return }
-            guard req.headers["x-dz-ui-token"] == uiToken else {
+            guard Self.constantTimeEquals(req.headers["x-dz-ui-token"] ?? "", uiToken) else {
                 send(fd, status: "403 Forbidden", body: Data("{\"error\":\"computer toggle must come from the dz menubar\"}".utf8))
                 return
             }
