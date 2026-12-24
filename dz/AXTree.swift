@@ -22,6 +22,16 @@ final class AXIndexStore {
     private var sessionEpochs: [String: UInt64] = [:]
     private var inflight: [String: Int] = [:]
 
+    private func finishBuildLocked(_ sessionID: String) {
+        let remaining = (inflight[sessionID] ?? 1) - 1
+        if remaining > 0 {
+            inflight[sessionID] = remaining
+        } else {
+            inflight.removeValue(forKey: sessionID)
+            sessionEpochs.removeValue(forKey: sessionID)
+        }
+    }
+
     func build(sessionID: String, pid: Int32, wid: UInt32?, maxDepth: Int, limit: Int,
                deadline: Date? = nil) -> Bool {
         lock.lock()
@@ -40,7 +50,11 @@ final class AXIndexStore {
             guard let window = axWindowElement(pid: pid, wid: wid) else {
                 // A failed build must not leave the previous reading usable by
                 // press after the window has gone away.
-                remove(sessionID: sessionID)
+                lock.lock()
+                sessionEpochs[sessionID] = (sessionEpochs[sessionID] ?? 0) &+ 1
+                bySession.removeValue(forKey: sessionID)
+                finishBuildLocked(sessionID)
+                lock.unlock()
                 return false
             }
             root = window
@@ -57,13 +71,7 @@ final class AXIndexStore {
             bySession[sessionID] = AXTreeSnapshot(nodes: nodes, truncated: truncated, timedOut: timedOut,
                                                   pid: pid, wid: scopedWid)
         }
-        let remaining = (inflight[sessionID] ?? 1) - 1
-        if remaining > 0 {
-            inflight[sessionID] = remaining
-        } else {
-            inflight.removeValue(forKey: sessionID)
-            sessionEpochs.removeValue(forKey: sessionID)
-        }
+        finishBuildLocked(sessionID)
         lock.unlock()
         return current
     }
