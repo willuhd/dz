@@ -213,6 +213,7 @@ final class ClipboardSync {
 
     private let pasteboard = NSPasteboard.general
     private var timer: DispatchSourceTimer?
+    private let stateLock = NSLock()
     private var lastSeenChange = -1
     /// The clip last announced or applied, either way.
     private var knownDigest: Int?
@@ -226,10 +227,18 @@ final class ClipboardSync {
     ]
     private let queue = DispatchQueue(label: "dz.clipboard")
 
+    /// NSPasteboard is not documented thread-safe; every read and write goes
+    /// through the main thread, where the rest of the app touches it.
+    private func onMain<T>(_ body: () -> T) -> T {
+        if Thread.isMainThread { return body() }
+        return DispatchQueue.main.sync(execute: body)
+    }
+
     func start(interval: TimeInterval = 0.1) {
         guard automatic else { return }
         guard timer == nil else { return }
-        lastSeenChange = pasteboard.changeCount
+        let change = onMain { pasteboard.changeCount }
+        stateLock.lock(); lastSeenChange = change; stateLock.unlock()
         let timer = DispatchSource.makeTimerSource(queue: queue)
         timer.schedule(deadline: .now() + interval, repeating: interval)
         timer.setEventHandler { [weak self] in self?.poll() }
@@ -243,10 +252,13 @@ final class ClipboardSync {
     }
 
     private func poll() {
-        let change = pasteboard.changeCount
-        guard change != lastSeenChange else { return }
-        lastSeenChange = change
-        let item = read()
+        let change = onMain { pasteboard.changeCount }
+        stateLock.lock()
+        let seen = lastSeenChange
+        if change != seen { lastSeenChange = change }
+        stateLock.unlock()
+        guard change != seen else { return }
+        let item = onMain { read() }
         if let blocked = item.blocked {
             NSLog("dz: clipboard holds %@; it is not synced", blocked)
             return
@@ -295,7 +307,7 @@ final class ClipboardSync {
         guard automatic, !payload.isEmpty, payload.fitsTheChannel else { return }
         queue.async { [weak self] in
             guard let self else { return }
-            let item = self.read()
+            let item = self.onMain { self.read() }
             if let blocked = item.blocked {
                 NSLog("dz: clipboard holds %@; the remote clip was left alone", blocked)
                 return
@@ -305,17 +317,21 @@ final class ClipboardSync {
             // something to send straight back.
             if let current = item.payload, current.digest == payload.digest {
                 self.remember(payload)
-                self.lastSeenChange = self.pasteboard.changeCount
+                let change = self.onMain { self.pasteboard.changeCount }
+                self.stateLock.lock(); self.lastSeenChange = change; self.stateLock.unlock()
                 return
             }
-            self.pasteboard.clearContents()
-            if let text = payload.text {
-                self.pasteboard.setString(text, forType: .string)
-            } else if let png = payload.imagePNG {
-                self.pasteboard.setData(png, forType: .png)
+            let change = self.onMain {
+                self.pasteboard.clearContents()
+                if let text = payload.text {
+                    self.pasteboard.setString(text, forType: .string)
+                } else if let png = payload.imagePNG {
+                    self.pasteboard.setData(png, forType: .png)
+                }
+                return self.pasteboard.changeCount
             }
             self.remember(payload)
-            self.lastSeenChange = self.pasteboard.changeCount
+            self.stateLock.lock(); self.lastSeenChange = change; self.stateLock.unlock()
         }
     }
 
@@ -325,8 +341,13 @@ final class ClipboardSync {
     /// what it says was already announced, and nothing about written out here is
     /// about which form the clip crossed in - the digest is over the bytes, and
     /// the packed wire carries the same bytes.
-    func isEcho(_ payload: ClipboardPayload) -> Bool { payload.digest == knownDigest }
+    func isEcho(_ payload: ClipboardPayload) -> Bool {
+        stateLock.lock(); defer { stateLock.unlock() }
+        return payload.digest == knownDigest
+    }
 
     /// The clip this side last announced or applied, whichever it was.
-    func remember(_ payload: ClipboardPayload) { knownDigest = payload.digest }
+    func remember(_ payload: ClipboardPayload) {
+        stateLock.lock(); knownDigest = payload.digest; stateLock.unlock()
+    }
 }
