@@ -80,6 +80,15 @@ async function copyText(text){
   try { await navigator.clipboard.writeText(text); return true; } catch (e) { return false; }
 }
 
+// The prompt a person hands their agent so it can finish the job itself.
+function setupPrompt(s){
+  const url = s.url || ('http://127.0.0.1:' + portInForce(s) + '/mcp');
+  return '<dz>This is the setup prompt copied from dz, a computer use tool with MCP available at ' + url
+    + '. Help the user set it up the way they want. You can ask questions if available and if additional'
+    + " context isn't given, like what their harness of choice is (this harness, others, their own loop?)"
+    + ' or how they prefer agents to access this tool (MCP, skill, http?).</dz>';
+}
+
 // A value that copies itself on click. The overlay keeps the element's size, so
 // a row of facts does not jump because one of them was copied.
 function copyable(text, cls, copyValue){
@@ -550,15 +559,26 @@ function renderMain(s){
   }
 
   if (sharing) {
-    const line = el('div','mcp-line');
-    const pair = (name, value) => {
-      line.append(el('span','name', name));
-      line.append(copyable(value, 'value'));
+    const card = asCard();
+    const group = (heading, ...pairs) => {
+      const box = el('div','mcp-group');
+      box.append(el('div','mcp-head', heading));
+      const line = el('div','mcp-line');
+      pairs.forEach(([name, value, copyValue], i) => {
+        if (i) line.append(separator());
+        line.append(el('span','name', name));
+        line.append(copyable(value, 'value', copyValue));
+      });
+      box.append(line);
+      card.append(box);
     };
-    pair('Address', (remote.address || 'no tailnet address') + ':' + portInForce(s) + '/mcp');
-    line.append(separator());
-    pair('Token', remote.token || '');
-    P.append(asCard(line));
+    group('Remote',
+      ['Address', (remote.address || 'no tailnet address') + ':' + portInForce(s) + '/mcp'],
+      ['Token', remote.token || '']);
+    group('Local',
+      ['Address', '127.0.0.1:' + portInForce(s) + '/mcp'],
+      ['Setup', 'copy prompt', setupPrompt(s)]);
+    P.append(card);
   }
 
   // The saved list is only relevant when no session is running: while one is

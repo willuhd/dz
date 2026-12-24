@@ -132,6 +132,8 @@
   .field input[type=number],.field select,.field .value{width:100%;box-sizing:border-box}
   .value{font-size:11px;color:var(--muted);text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
   .field .value{height:25px;line-height:25px;font-size:var(--font-small)}
+  .mcp-group+.mcp-group{margin-top:4px}
+  .mcp-head{font-size:11.5px;line-height:1.5;color:CanvasText}
   .mcp-line{display:flex;flex-wrap:wrap;align-items:baseline;gap:5px;font-size:11.5px;line-height:1.5}
   /* A value that copies on click keeps its width: the confirmation sits over it,
      so nothing on the row moves to say that it worked. */

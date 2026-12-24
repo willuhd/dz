@@ -111,9 +111,9 @@ final class MCPServer: NSObject {
         get { bindAllLock.lock(); defer { bindAllLock.unlock() }; return _bindAll }
         set { bindAllLock.lock(); _bindAll = newValue; bindAllLock.unlock() }
     }
-    /// Required on every /mcp call while the endpoint is shared. Generated once
-    /// and kept, because a token that changes on launch is not a token.
-    /// Whether the endpoint is shared beyond this machine.
+    /// The Computer button's state. On opens /mcp on loopback and, when bindAll
+    /// is set, on the tailnet; off closes /mcp even on loopback while the
+    /// listener stays up for the menubar panel.
     static var expose: Bool {
         get { UserDefaults.standard.bool(forKey: "dz.mcp.expose") }
         set { UserDefaults.standard.set(newValue, forKey: "dz.mcp.expose") }
@@ -152,6 +152,8 @@ final class MCPServer: NSObject {
         set { UserDefaults.standard.set(newValue, forKey: "dz.share.folder") }
     }
 
+    /// Required on every /mcp call while the endpoint is shared. Generated once
+    /// and kept, because a token that changes on launch is not a token.
     static var remoteToken: String = {
         let key = "dz.mcp.token"
         // A token from an older build is longer than this one; replace it
@@ -889,6 +891,10 @@ final class MCPServer: NSObject {
         }
         if pathOnly == "/api/remote" && req.method == "POST" {
             guard isJSON else { send(fd, status: "415 Unsupported Media Type", body: Data("{\"error\":\"application/json required\"}".utf8)); return }
+            guard req.headers["x-dz-ui-token"] == uiToken else {
+                send(fd, status: "403 Forbidden", body: Data("{\"error\":\"computer toggle must come from the dz menubar\"}".utf8))
+                return
+            }
             let obj = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any] ?? [:]
             let expose = (obj["expose"] as? Bool) ?? false
             MCPServer.expose = expose
@@ -982,6 +988,12 @@ final class MCPServer: NSObject {
         // Only /mcp is implemented; 404 otherwise
         guard pathOnly == "/mcp" else {
             send(fd, status: "404 Not Found", body: "{\"error\":\"not found\"}".data(using: .utf8)!, extraHeaders: [:])
+            return
+        }
+        // The Computer button is the one switch for computer use: off closes
+        // /mcp on loopback too, while the listener stays up for the panel.
+        guard MCPServer.expose else {
+            send(fd, status: "403 Forbidden", body: Data("{\"error\":\"computer use is off\"}".utf8))
             return
         }
         if req.method == "GET" || req.method == "DELETE" {
