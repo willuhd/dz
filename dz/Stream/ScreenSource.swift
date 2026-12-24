@@ -116,10 +116,15 @@ final class ScreenSource: NSObject, SCStreamOutput, SCStreamDelegate {
         streamLock.lock()
         showsCursor = show
         let running = stream
-        let config = configuration
-        if let config { config.showsCursor = show }
         let previous = cursorUpdate
-        let update: Task<Void, Never>? = if let running, let config {
+        var nextConfig: SCStreamConfiguration?
+        if let base = configuration {
+            let config = (base.copy() as? SCStreamConfiguration) ?? base
+            config.showsCursor = show
+            configuration = config
+            nextConfig = config
+        }
+        let update: Task<Void, Never>? = if let running, let config = nextConfig {
             Task {
                 _ = await previous?.value
                 try? await running.updateConfiguration(config)
