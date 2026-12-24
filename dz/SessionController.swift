@@ -157,11 +157,13 @@ final class SessionController: NSObject {
 
     func startHosting(settings: StreamSettings, displayID: CGDirectDisplayID = CGMainDisplayID()) {
         guard role == nil else { return }
+        let generation = sessionGeneration
         if teardownGroup.wait(timeout: .now()) == .timedOut {
             DispatchQueue.global(qos: .userInitiated).async { [weak self] in
                 guard let self else { return }
                 self.teardownGroup.wait()
                 DispatchQueue.main.async {
+                    guard self.sessionGeneration == generation else { return }
                     self.startHosting(settings: settings, displayID: displayID)
                 }
             }
@@ -668,10 +670,10 @@ extension SessionController: NSTouchBarDelegate {
             event.timestampMicros = DispatchTime.now().uptimeNanoseconds / 1000
             view.onInput?(event)
         }
-        send(.keyDown, code: 59, flags: control)
+        send(.flagsChanged, code: 59, flags: control)
         send(.keyDown, code: arrow, flags: arrowFlags)
         send(.keyUp, code: arrow, flags: arrowFlags)
-        send(.keyUp, code: 59, flags: 0)
+        send(.flagsChanged, code: 59, flags: 0)
     }
 }
 
