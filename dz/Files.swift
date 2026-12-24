@@ -60,6 +60,11 @@ enum Files {
         return URL(fileURLWithPath: expanded).resolvingSymlinksInPath().standardizedFileURL
     }
 
+    private static func isInside(_ path: String, root: URL) -> Bool {
+        if root.path == "/" { return path.hasPrefix("/") }
+        return path == root.path || path.hasPrefix(root.path + "/")
+    }
+
     /// Resolves a caller's path to a real location inside the shared folder.
     ///
     /// Existing components are resolved through the filesystem, so a symlink
@@ -71,7 +76,7 @@ enum Files {
         // Lexical containment first: `..` may not climb out even before the
         // filesystem is consulted.
         let lexical = root.appendingPathComponent(trimmed).standardizedFileURL
-        guard lexical.path == root.path || lexical.path.hasPrefix(root.path + "/") else {
+        guard isInside(lexical.path, root: root) else {
             throw Failure.escaped(relative)
         }
         // Resolve the deepest part of the path that exists. Foundation's
@@ -95,12 +100,12 @@ enum Files {
             if lstat(probe.path, &info) == 0 { throw Failure.escaped(relative) }
         }
         var real = existing.resolvingSymlinksInPath().standardizedFileURL
-        guard real.path == root.path || real.path.hasPrefix(root.path + "/") else {
+        guard isInside(real.path, root: root) else {
             throw Failure.escaped(relative)
         }
         for part in missing { real.appendPathComponent(part) }
         real = real.standardizedFileURL
-        guard real.path == root.path || real.path.hasPrefix(root.path + "/") else {
+        guard isInside(real.path, root: root) else {
             throw Failure.escaped(relative)
         }
         return real
@@ -110,6 +115,7 @@ enum Files {
     /// where the folder lives on the other machine.
     static func display(_ url: URL) -> String {
         guard let root else { return url.path }
+        if root.path == "/" { return url.path }
         var path = url.path
         if path.hasPrefix(root.path) { path = String(path.dropFirst(root.path.count)) }
         return path.isEmpty ? "/" : path
@@ -244,7 +250,7 @@ enum Files {
         let parentPath = parts.deletingLastPathComponent().path
         let parent = try resolve(parentPath == "." ? "" : parentPath)
         let target = parent.appendingPathComponent(name).standardizedFileURL
-        guard target.path != root.path, target.path.hasPrefix(root.path + "/") else {
+        guard target.path != root.path, isInside(target.path, root: root) else {
             throw Failure.escaped(relative)
         }
         var info = Darwin.stat()
