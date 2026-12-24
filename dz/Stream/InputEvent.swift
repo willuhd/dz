@@ -58,6 +58,34 @@ struct InputEvent: Codable, Equatable {
     var isKey: Bool { kind == .keyDown || kind == .keyUp || kind == .flagsChanged }
 }
 
+extension InputEvent {
+    private enum CodingKeys: String, CodingKey {
+        case kind, code, flags, x, y, dx, dy, phase, momentumPhase, continuous,
+             magnification, pointerConfined, isRepeat, timestampMicros
+    }
+
+    /// Decoded field by field so a peer from before a field existed still
+    /// decodes: synthesized Codable requires every non-optional key even when
+    /// the property has a default.
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        kind = try c.decode(Kind.self, forKey: .kind)
+        code = try c.decodeIfPresent(UInt16.self, forKey: .code) ?? 0
+        flags = try c.decodeIfPresent(UInt64.self, forKey: .flags) ?? 0
+        x = try c.decodeIfPresent(Double.self, forKey: .x) ?? 0
+        y = try c.decodeIfPresent(Double.self, forKey: .y) ?? 0
+        dx = try c.decodeIfPresent(Double.self, forKey: .dx) ?? 0
+        dy = try c.decodeIfPresent(Double.self, forKey: .dy) ?? 0
+        phase = try c.decodeIfPresent(UInt8.self, forKey: .phase) ?? 0
+        momentumPhase = try c.decodeIfPresent(UInt8.self, forKey: .momentumPhase) ?? 0
+        continuous = try c.decodeIfPresent(Bool.self, forKey: .continuous) ?? false
+        magnification = try c.decodeIfPresent(Double.self, forKey: .magnification) ?? 0
+        pointerConfined = try c.decodeIfPresent(Bool.self, forKey: .pointerConfined) ?? false
+        isRepeat = try c.decodeIfPresent(Bool.self, forKey: .isRepeat) ?? false
+        timestampMicros = try c.decodeIfPresent(UInt64.self, forKey: .timestampMicros) ?? 0
+    }
+}
+
 // MARK: – packed wire format
 /// The pointer and key events, packed.
 ///
@@ -85,12 +113,12 @@ extension InputEvent {
         Self.store(UInt32(truncatingIfNeeded: flags) & 0xFF_FF_FF, into: &out, at: 3)
         Self.store(Self.quantise(x), into: &out, at: 6)
         Self.store(Self.quantise(y), into: &out, at: 8)
-        Self.store(Int16(clamping: Int((dx * 4).rounded())), into: &out, at: 10)
-        Self.store(Int16(clamping: Int((dy * 4).rounded())), into: &out, at: 12)
+        Self.store(Self.clampedInt16(dx, scale: 4), into: &out, at: 10)
+        Self.store(Self.clampedInt16(dy, scale: 4), into: &out, at: 12)
         out[14] = phase
         out[15] = min(momentumPhase, 3)
         out[16] = (continuous ? 1 : 0) | (pointerConfined ? 2 : 0) | (isRepeat ? 4 : 0)
-        Self.store(Int16(clamping: Int((magnification * 10_000).rounded())), into: &out, at: 17)
+        Self.store(Self.clampedInt16(magnification, scale: 10_000), into: &out, at: 17)
         Self.store(UInt32(truncatingIfNeeded: timestampMicros / 1000), into: &out, at: 19)
         return out
     }
@@ -116,8 +144,14 @@ extension InputEvent {
     }
 
     private static func quantise(_ value: Double) -> UInt16 {
+        guard value.isFinite else { return 0 }
         let scaled = (value * 65_535).rounded()
-        return UInt16(clamping: Int(scaled.isFinite ? scaled : 0))
+        return UInt16(clamping: Int(max(0, min(Double(UInt16.max), scaled))))
+    }
+    private static func clampedInt16(_ value: Double, scale: Double = 1) -> Int16 {
+        guard value.isFinite else { return 0 }
+        let scaled = max(Double(Int16.min), min(Double(Int16.max), value * scale))
+        return Int16(clamping: Int(scaled.rounded()))
     }
     private static func dequantise(_ value: UInt16) -> Double { Double(value) / 65_535 }
 

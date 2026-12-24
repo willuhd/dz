@@ -2451,6 +2451,31 @@ enum SelfTest {
             say("  FAIL: packed event changed shape")
             return false
         }
+        // A peer from before a field existed sends JSON without it; the
+        // decoder must fill the default rather than drop the event.
+        let oldJSON = Data("{\"kind\":\"keyDown\",\"code\":42}".utf8)
+        guard let old = try? JSONDecoder().decode(InputEvent.self, from: oldJSON),
+              old.kind == .keyDown, old.code == 42, !old.pointerConfined,
+              old.timestampMicros == 0 else {
+            say("  FAIL: old JSON InputEvent did not decode with defaults")
+            return false
+        }
+        // Non-finite and huge values must clamp instead of trapping in the
+        // packed Int conversions.
+        var huge = InputEvent(kind: .mouseMove)
+        huge.x = .infinity
+        huge.y = -1e300
+        huge.dx = 1e300
+        huge.dy = -.infinity
+        huge.magnification = 1e300
+        let hugePacked = huge.packed
+        guard let hugeBack = InputEvent.unpack(hugePacked[...]),
+              hugeBack.x == 0, hugeBack.y == 0,
+              hugeBack.dx == Double(Int16.max) / 4, hugeBack.dy == 0,
+              hugeBack.magnification == Double(Int16.max) / 10_000 else {
+            say("  FAIL: huge packed InputEvent did not clamp")
+            return false
+        }
         // Relative motion is summed while it waits for the main thread; an
         // absolute move is still replaced by the newest position.
         let coalescer = InputCoalescer()
