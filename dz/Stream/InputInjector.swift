@@ -33,6 +33,7 @@ final class InputInjector {
     /// Buttons currently down, so a drag posts the right dragged event type.
     private var heldButtons: Set<UInt32> = []
     private var heldKeys: Set<UInt16> = []
+    private var modifiersHeld = false
     /// Fractional relative motion carried between events; macOS delta fields
     /// are integers, so dropping the remainder loses slow movement.
     private var fractionalDX: Double = 0
@@ -160,6 +161,22 @@ final class InputInjector {
         }
         heldButtons.removeAll()
         heldKeys.removeAll()
+        if openZoomPhase != .none {
+            if let event = GestureInjection.magnify(phase: .cancelled, magnification: 0,
+                                                     source: source, tag: tag) {
+                event.post(tap: .cghidEventTap)
+            }
+        }
+        openZoomPhase = .none
+        if modifiersHeld {
+            if let cg = CGEvent(source: source) {
+                cg.type = .flagsChanged
+                cg.flags = []
+                tag(cg)
+                cg.post(tap: .cghidEventTap)
+            }
+            modifiersHeld = false
+        }
         clickCount = 1
         lastClickTime = .distantPast
         lastClickPoint = .zero
@@ -266,6 +283,7 @@ final class InputInjector {
     /// Posting it as a key press of the modifier's keycode tells the host
     /// nothing, and Fn exists only as a flag bit.
     private func postFlagsChanged(_ event: InputEvent, flags: CGEventFlags) {
+        modifiersHeld = flags.rawValue != 0
         guard let cg = CGEvent(source: source) else { return }
         cg.type = .flagsChanged
         cg.setIntegerValueField(.keyboardEventKeycode, value: Int64(event.code))
