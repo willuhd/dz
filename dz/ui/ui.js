@@ -36,9 +36,9 @@ function clearApplyError(){
 }
 const setDraft = (key, value) => { draft.settings[key] = value; clearApplyError(); };
 
+const uiHeaders = () => window.__DZ_UI_TOKEN ? {'X-Dz-UI-Token': window.__DZ_UI_TOKEN} : {};
 async function postJSON(path, body, signal){
-  const headers = {'Content-Type':'application/json'};
-  if (window.__DZ_UI_TOKEN) headers['X-Dz-UI-Token'] = window.__DZ_UI_TOKEN;
+  const headers = {'Content-Type':'application/json', ...uiHeaders()};
   return fetch(path, {method:'POST', headers, body:JSON.stringify(body || {}), signal});
 }
 function el(tag, cls, text){
@@ -573,7 +573,7 @@ function renderMain(s){
       card.append(box);
     };
     group('Remote',
-      ['Address', (remote.address || 'no tailnet address') + ':' + portInForce(s) + '/mcp'],
+      ['Address', remote.address ? remote.address + ':' + portInForce(s) + '/mcp' : 'no tailnet address'],
       ['Token', remote.token || '']);
     group('Local',
       ['Address', '127.0.0.1:' + portInForce(s) + '/mcp'],
@@ -851,7 +851,10 @@ function renderSettings(s, P){
                        format:n => n === 0 ? 'off' : n + ' kbps'}));
     const loss = lossPercent(sess);
     const fec = el('div','field');
-    const fvalue = el('div','value', 'auto · ' + Math.round((sess.effectiveFec || stream.fecOverhead || 0.05)*100) + '%');
+    const fecValue = sess.effectiveFec !== undefined && sess.effectiveFec !== null
+      ? sess.effectiveFec
+      : (stream.fecOverhead !== undefined && stream.fecOverhead !== null ? stream.fecOverhead : 0.05);
+    const fvalue = el('div','value', 'auto · ' + Math.round(fecValue*100) + '%');
     const link = 'lost ' + loss
       + ' · dropped ' + (sess.dropped || 0)
       + ' · repaired ' + (sess.repaired || 0)
@@ -945,7 +948,7 @@ function renderSettings(s, P){
           let confirmed = false;
           for (let i = 0; i < 12; i++) {
             await new Promise(r => setTimeout(r, 200));
-            const res = await fetch('/api/state', {cache:'no-store', signal:stop.signal});
+            const res = await fetch('/api/state', {cache:'no-store', headers:uiHeaders(), signal:stop.signal});
             if (!res.ok) continue;
             const fresh = await res.json();
             state = fresh;
@@ -1091,7 +1094,7 @@ async function refresh(force){
   const deadline = setTimeout(() => stop.abort(), 4000);
   let s;
   try {
-    const res = await fetch('/api/state', {cache:'no-store', signal:stop.signal});
+    const res = await fetch('/api/state', {cache:'no-store', headers:uiHeaders(), signal:stop.signal});
     if (res.ok) s = await res.json();
   } catch (err) {
     // A poll that failed or ran out of time is not news: the page keeps showing
