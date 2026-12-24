@@ -206,9 +206,9 @@ final class StreamView: NSView {
     }
 
     private func setupIfNeeded() {
-        guard !setupAttempted else { return }
+        guard !setupAttempted, pipeline == nil else { return }
+        guard let device, let metalLayer = layer as? CAMetalLayer else { return }
         setupAttempted = true
-        guard pipeline == nil, let device, let metalLayer = layer as? CAMetalLayer else { return }
         self.metalLayer = metalLayer
         metalLayer.device = device
         metalLayer.pixelFormat = .bgra8Unorm
@@ -388,6 +388,7 @@ final class StreamView: NSView {
         if window.occlusionState.contains(.visible) {
             applySDRPolicy()
             applyPointerCapture()
+            notifyPointerCaptureIfNeeded()
             renderNow()
         }
     }
@@ -714,9 +715,10 @@ final class StreamView: NSView {
     var pointerCapture: PointerCapture = .free {
         didSet {
             applyPointerCapture()
-            onPointerCaptureChange?(pointerCapture)
+            notifyPointerCaptureIfNeeded()
         }
     }
+    private var lastNotifiedCapture: PointerCapture = .free
     private var pointerLockActive = false
     private var savedCursorPosition: CGPoint?
     private var cgCursorHidden = false
@@ -743,6 +745,7 @@ final class StreamView: NSView {
                                            owner: self, userInfo: nil))
         }
         applyPointerCapture()
+        notifyPointerCaptureIfNeeded()
         installInputTap()
         installKeyFallback()
         NotificationCenter.default.removeObserver(self)
@@ -899,6 +902,13 @@ final class StreamView: NSView {
             suppressMotionUntil = Date().addingTimeInterval(0.15)
             releaseHeldButtons()
         }
+    }
+
+    private func notifyPointerCaptureIfNeeded() {
+        let effective: PointerCapture = pointerLockActive ? .locked : .free
+        guard effective != lastNotifiedCapture else { return }
+        lastNotifiedCapture = effective
+        onPointerCaptureChange?(effective)
     }
 
     @objc private func windowResignedKey(_ notification: Notification) {
