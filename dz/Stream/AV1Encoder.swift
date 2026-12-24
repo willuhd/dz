@@ -25,6 +25,7 @@ final class AV1Encoder {
     }
 
     private var component: UnsafeMutablePointer<EbComponentType>?
+    private var initialized = false
     private var pts: Int64 = 0
     /// One picture the encoder has been given and may not have finished with.
     ///
@@ -270,6 +271,7 @@ final class AV1Encoder {
         guard set == EB_ErrorNone else { throw EncodeError.setup("set_parameter(\(set.rawValue))") }
         let started = svt_av1_enc_init(handle)
         guard started == EB_ErrorNone else { throw EncodeError.setup("init(\(started.rawValue))") }
+        initialized = true
     }
 
     /// Hands one frame to the encoder as three planar buffers.
@@ -331,15 +333,23 @@ final class AV1Encoder {
         hdr.pointee.p_buffer = UnsafeMutableRawPointer(planes).assumingMemoryBound(to: UInt8.self)
         hdr.pointee.n_filled_len = UInt32(total)
         hdr.pointee.n_alloc_len = UInt32(total)
-        hdr.pointee.pic_type = keyframeRequested ? EB_AV1_KEY_PICTURE : EB_AV1_INVALID_PICTURE
-        keyframeRequested = false
+        let wantedKeyframe = keyframeRequested
+        hdr.pointee.pic_type = wantedKeyframe ? EB_AV1_KEY_PICTURE : EB_AV1_INVALID_PICTURE
         hdr.pointee.pts = pts
-        pts += 1
 
         let sendStart = DispatchTime.now().uptimeNanoseconds
         let sent = svt_av1_enc_send_picture(component, hdr)
         sendNanos &+= DispatchTime.now().uptimeNanoseconds - sendStart
-        guard sent == EB_ErrorNone else { throw EncodeError.send(sent.rawValue) }
+        guard sent == EB_ErrorNone else {
+            if let last = pendingInputs.popLast() {
+                last.header.deallocate()
+                last.planes.deallocate()
+                last.pixels?.deallocate()
+            }
+            throw EncodeError.send(sent.rawValue)
+        }
+        if wantedKeyframe { keyframeRequested = false }
+        pts += 1
         // In low delay the encoder takes one picture and gives one packet back
         // inside this call, so the input is finished with by the time we return.
         // Holding it any longer is what turns a 4 MB frame at 75 fps into
@@ -445,12 +455,12 @@ final class AV1Encoder {
     }
 
     deinit {
+        if let component {
+            if initialized { svt_av1_enc_deinit(component) }
+            svt_av1_enc_deinit_handle(component)
+        }
         releaseAllInputs()
         inputBuffer?.deallocate()
         inputBuffer = nil
-        if let component {
-            svt_av1_enc_deinit(component)
-            svt_av1_enc_deinit_handle(component)
-        }
     }
 }

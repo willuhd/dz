@@ -128,8 +128,8 @@ final class AV1Decoder {
         var picture = Dav1dPicture()
         let got = dav1d_get_picture(context, &picture)
         if got == 0 {
+            defer { dav1d_picture_unref(&picture) }
             let frame = try copyOut(picture)
-            dav1d_picture_unref(&picture)
             if carry != nil {
                 var held = carry!
                 let retried = dav1d_send_data(context, &held)
