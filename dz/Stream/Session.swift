@@ -570,6 +570,8 @@ final class HostSession {
         // path's verdict starts again with it.
         clientAudioPort = 0
         clientClipboardPort = 0
+        clientBinaryAudio = false
+        clientBinaryClipboard = false
         clientDisplayRefreshRate = nil
         clientAudioTotal = 0
         audioSentAtLastLook = 0
@@ -1022,7 +1024,9 @@ final class HostSession {
                 self.stateLock.lock()
                 self.settings = accepted
                 self.displayID = display
-                self.configurationError = nil
+                if self.configurationError == nil || !self.configurationError!.hasPrefix("audio capture") {
+                    self.configurationError = nil
+                }
                 self.profileBitrate = accepted.bitrate
                 // The encoder starts inside the profile's wire budget, with
                 // the profile's parity and the minimum-one-block floor already
@@ -1146,6 +1150,7 @@ final class HostSession {
         pacer?.cancel()
         source?.stop()
         source = nil
+        if let current = encoder { for packet in (try? current.finish()) ?? [] { _ = packet } }
         encoder = nil
 
         audioSource?.stop()
@@ -1250,7 +1255,9 @@ final class HostSession {
             if stillCurrent {
                 self.captureFailures = 0
                 self.configured = true
-                self.configurationError = nil
+                if self.configurationError == nil || !self.configurationError!.hasPrefix("audio capture") {
+                    self.configurationError = nil
+                }
             }
             self.stateLock.unlock()
             guard stillCurrent else { nextSource.stop(); return }
@@ -1304,7 +1311,10 @@ final class HostSession {
         guard retrying else { return }
 
         let work = DispatchWorkItem { [weak self] in self?.restartCapture(generation) }
-        stateLock.lock(); captureRetry = work; stateLock.unlock()
+        stateLock.lock()
+        captureRetry?.cancel()
+        captureRetry = work
+        stateLock.unlock()
         encodeQueue.asyncAfter(deadline: .now() + delay, execute: work)
     }
 
@@ -1541,6 +1551,10 @@ final class HostSession {
             if let encoder { for packet in (try? encoder.finish()) ?? [] { _ = packet } }
             encoder = nil
         }
+        audioQueue.sync {
+            self.stateLock.lock(); self.audioPipe = nil; self.stateLock.unlock()
+            self.audioBlock.reset()
+        }
         senderLock.lock()
         sender = nil
         peerAddress = nil
@@ -1664,7 +1678,6 @@ final class ClientSession {
     private var loopRunning = false
     private let audioLoopFinished = DispatchSemaphore(value: 0)
     private var audioLoopRunning = false
-    private var lastKeyframeRequest = Date.distantPast
     /// When a whole frame last came out, used to notice a stall.
     private var lastFrameAt = Date()
     private var linkReportTimer: DispatchSourceTimer?
@@ -2251,7 +2264,7 @@ final class ClientSession {
             applyPendingAssemblerWork()
             guard let packet = receiver.receive(timeout: 0.2) else {
                 assembler.expireStale()
-                decodeInOrder(assembler.pull())
+                while let ready = assembler.pull() { decodeInOrder(ready) }
                 captureLinkSnapshot()
                 // Nothing on the video socket at all: this is the case the
                 // heartbeat exists to make meaningful.
