@@ -61,6 +61,9 @@ enum KeyNames {
 }
 
 // MARK: – event input
+/// A HID system source, so synthetic events are treated like the keyboard's
+/// own by the system hotkey machinery. A null source is not.
+func hidEventSource() -> CGEventSource? { CGEventSource(stateID: .hidSystemState) }
 /// ASCII "DZ01". Written into every synthetic event so dz's own human input
 /// monitor can tell agent input from the user's.
 let dzSyntheticEventTag: Int64 = 0x445A3031
@@ -116,7 +119,7 @@ func warpCursor(to p: CGPoint) {
     CGAssociateMouseAndMouseCursorPosition(1)
 }
 func postMouseMoved(pid: Int32, wid: UInt32, local: CGPoint, screen: CGPoint, bg: Bool, group: Int64) {
-    guard let e = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved,
+    guard let e = CGEvent(mouseEventSource: hidEventSource(), mouseType: .mouseMoved,
                           mouseCursorPosition: screen, mouseButton: .left) else { return }
     tagSynthetic(e)
     if bg {
@@ -141,14 +144,15 @@ func sleepUnlessCancelled(_ microseconds: UInt32) -> Bool {
 
 func postKey(_ code: UInt16, pid: Int32, bg: Bool, holdMs: Int, flags: CGEventFlags = [], char: String? = nil) {
     if InputGate.shared.isCancelled() { return }
-    if let dn = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: true) {
+    let source = hidEventSource()
+    if let dn = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: true) {
         tagSynthetic(dn)
         dn.flags = flags
         if let c = char { keyboardSetUnicode(dn, c) }
         if bg { postToPid(dn, pid: pid) } else { dn.post(tap: .cghidEventTap) }
     }
     _ = sleepUnlessCancelled(UInt32(max(holdMs, 0) * 1000))
-    if let up = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: false) {
+    if let up = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: false) {
         tagSynthetic(up)
         up.flags = flags
         if let c = char { keyboardSetUnicode(up, c) }
@@ -188,10 +192,11 @@ func typeText(_ text: String, pid: Int32, bg: Bool) {
             continue
         }
         // Off the ANSI layout, so characters are all a posted event can carry.
+        let source = hidEventSource()
         for chunk in utf16Chunks(String(ch)) {
             var u = chunk
-            guard let dn = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: true),
-                  let up = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: false) else { continue }
+            guard let dn = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: true),
+                  let up = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: false) else { continue }
             tagSynthetic(dn); tagSynthetic(up)
             dn.keyboardSetUnicodeString(stringLength: u.count, unicodeString: &u)
             up.keyboardSetUnicodeString(stringLength: u.count, unicodeString: &u)
@@ -205,8 +210,9 @@ func typeText(_ text: String, pid: Int32, bg: Bool) {
 /// One character, as the key that types it, carrying its text as well.
 private func postCharacter(_ key: KeyNames.TypingKey, text: String, pid: Int32, bg: Bool) {
     let flags: CGEventFlags = key.shift ? .maskShift : []
-    guard let down = CGEvent(keyboardEventSource: nil, virtualKey: key.code, keyDown: true),
-          let up = CGEvent(keyboardEventSource: nil, virtualKey: key.code, keyDown: false) else { return }
+    let source = hidEventSource()
+    guard let down = CGEvent(keyboardEventSource: source, virtualKey: key.code, keyDown: true),
+          let up = CGEvent(keyboardEventSource: source, virtualKey: key.code, keyDown: false) else { return }
     tagSynthetic(down); tagSynthetic(up)
     down.flags = flags
     up.flags = flags

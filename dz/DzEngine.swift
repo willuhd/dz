@@ -782,7 +782,7 @@ final class DzEngine {
         func primer() {
             guard bg else { return }
             if InputGate.shared.isCancelled() { return }
-            if let move = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved,
+            if let move = CGEvent(mouseEventSource: hidEventSource(), mouseType: .mouseMoved,
                                   mouseCursorPosition: mapped.screen, mouseButton: .left) {
                 routeMouse(move, wid: target.wid, pid: s.pid, local: local, clickState: 0, phase: 2, group: group)
                 postToPid(move, pid: s.pid)
@@ -790,7 +790,7 @@ final class DzEngine {
             _ = sleepUnlessCancelled(10_000)
             let away = CGPoint(x: -1, y: -1)
             for (type, phase) in [(CGEventType.leftMouseDown, Int64(1)), (CGEventType.leftMouseUp, Int64(2))] {
-                guard let event = CGEvent(mouseEventSource: nil, mouseType: type,
+                guard let event = CGEvent(mouseEventSource: hidEventSource(), mouseType: type,
                                           mouseCursorPosition: away, mouseButton: .left) else { continue }
                 routeMouse(event, wid: target.wid, pid: s.pid, local: away, clickState: 1, phase: phase, group: group)
                 postToPid(event, pid: s.pid)
@@ -814,9 +814,9 @@ final class DzEngine {
             let clicks = dbl ? 2 : 1
             for i in 0..<clicks {
                 guard !InputGate.shared.isCancelled() else { break }
-                guard let down = CGEvent(mouseEventSource: nil, mouseType: downType,
+                guard let down = CGEvent(mouseEventSource: hidEventSource(), mouseType: downType,
                                          mouseCursorPosition: mapped.screen, mouseButton: button),
-                      let up = CGEvent(mouseEventSource: nil, mouseType: upType,
+                      let up = CGEvent(mouseEventSource: hidEventSource(), mouseType: upType,
                                        mouseCursorPosition: mapped.screen, mouseButton: button) else { continue }
                 tagSynthetic(down); tagSynthetic(up)
                 if bg {
@@ -944,7 +944,7 @@ final class DzEngine {
         let local = CGPoint(x: mapped.screen.x - target.bounds.minX, y: mapped.screen.y - target.bounds.minY)
         let work = {
             guard !InputGate.shared.isCancelled() else { return }
-            guard let e = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2,
+            guard let e = CGEvent(scrollWheelEvent2Source: hidEventSource(), units: .pixel, wheelCount: 2,
                                   wheel1: dy, wheel2: dx, wheel3: 0) else { return }
             tagSynthetic(e)
             e.location = mapped.screen
@@ -1012,7 +1012,7 @@ final class DzEngine {
         let group = Int64(Date().timeIntervalSince1970 * 1000) % 100000
 
         func event(_ type: CGEventType, _ p: CGPoint) -> CGEvent? {
-            guard let e = CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: p, mouseButton: .left) else { return nil }
+            guard let e = CGEvent(mouseEventSource: hidEventSource(), mouseType: type, mouseCursorPosition: p, mouseButton: .left) else { return nil }
             tagSynthetic(e)
             if bg {
                 let local = CGPoint(x: p.x - target.bounds.minX, y: p.y - target.bounds.minY)
