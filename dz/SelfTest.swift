@@ -849,8 +849,8 @@ enum SelfTest {
             let port = try Ports.free()
             let host = try ControlChannel.listen(port: port)
             // The host's side, the same three lines HostSession runs.
-            host.onMessage = { message in
-                if case .ping(let probe) = message { _ = host.send(pong: probe) }
+            host.onMessage = { [weak host] message in
+                if case .ping(let probe) = message { _ = host?.send(pong: probe) }
             }
             DispatchQueue.global().async { _ = try? host.acceptAndRead() }
             Thread.sleep(forTimeInterval: 0.2)
@@ -2395,7 +2395,7 @@ enum SelfTest {
                 }
             }
             let expected = Array(stride(from: 0, to: frames, by: gap))
-            let atTenSeconds = Array(stride(from: 0, to: frames, by: frameRate * 10 + 1))
+            let withoutEncoderPlusOne = Array(stride(from: 0, to: frames, by: frameRate * 10))
             summary.append(String(frameRate) + " fps: "
                            + keyframes.map(String.init).joined(separator: ", ")
                            + " (every " + String(format: "%.2f", Double(gap) / Double(frameRate)) + " s)")
@@ -2404,9 +2404,9 @@ enum SelfTest {
                     + keyframes.map(String.init).joined(separator: ", ") + "], not ["
                     + expected.map(String.init).joined(separator: ", ") + "] - a "
                     + String(shippedSeconds) + " s period is one every "
-                    + String(gap) + " pictures; a 10 s period would have been one every "
-                    + String(frameRate * 10 + 1) + " ("
-                    + atTenSeconds.map(String.init).joined(separator: ", ") + ")")
+                    + String(gap) + " pictures; without the encoder's +1 it would be one every "
+                    + String(frameRate * 10) + " ("
+                    + withoutEncoderPlusOne.map(String.init).joined(separator: ", ") + ")")
                 ok = false
             }
             if empty > 0 {
@@ -5130,7 +5130,10 @@ enum SelfTest {
             // caller's own thread: measured before anything is retrying, so the
             // answer is the rejection and never a later capture failure.
             let seeded = host.state
-            host.switchDisplay(to: 3)
+            let absentID = (UInt32(1)...UInt32(16)).first {
+                !online.contains($0) && $0 != (panelID ?? 0)
+            } ?? UInt32.max
+            host.switchDisplay(to: absentID)
             let refused = host.state
             say("  a display that is not connected: display " + String(refused.displayID)
                 + ", error " + (refused.error ?? "none"))
