@@ -208,10 +208,11 @@ final class MCPServer: NSObject {
     /// Terminal I/O can block on a child that stops reading, so it gets its own
     /// queue instead of wedging every control-plane call behind it.
     let terminalQueue = DispatchQueue(label: "dz.terminal", qos: .userInitiated)
+    let filesQueue = DispatchQueue(label: "dz.files", qos: .userInitiated)
     private let leaseQueueLock = NSLock()
     private var leaseQueues: [String: DispatchQueue] = [:]
     private let controlTools: Set<String> = ["list_apps", "windows", "acquire", "release",
-                                             "foreground_status", "files"]
+                                             "foreground_status"]
     // "press" performs an accessibility action, so it shares the gate that
     // serializes foreground preemption against desktop-mutating work. "move"
     // only draws a marker and saves the cursor position.
@@ -265,6 +266,8 @@ final class MCPServer: NSObject {
             }
         } else if name == "terminal" {
             terminalQueue.sync { result = DzEngine.shared.dispatch(tool: name, params: args) }
+        } else if name == "files" {
+            filesQueue.sync { result = DzEngine.shared.dispatch(tool: name, params: args) }
         } else if controlTools.contains(name) {
             controlQueue.sync { result = DzEngine.shared.dispatch(tool: name, params: args) }
         } else if let id = args["acquisitionId"] as? String, !id.isEmpty {
