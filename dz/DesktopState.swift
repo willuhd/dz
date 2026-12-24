@@ -105,11 +105,14 @@ final class InputGate {
 
     private func acquire() -> UInt64 {
         condition.lock()
+        let before = cancelled
         while busy { condition.wait() }
         busy = true
         let token = cancelled
         condition.unlock()
-        return token
+        // A preemption while this caller was queued cancels the queued action
+        // too: hand it the old token so isCancelled() is true inside the body.
+        return before == token ? token : before
     }
 
     private func release() {

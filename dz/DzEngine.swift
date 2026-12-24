@@ -66,6 +66,9 @@ final class DzEngine {
                          extra: [String: Any] = [:]) -> ToolFailure {
         ToolFailure(result: errorResult(code, message, hint: hint, extra: extra))
     }
+    private func preemptedResult() -> [String: Any] {
+        errorResult("PREEMPTED", "input was revoked")
+    }
     private func globalActiveFailure() -> ToolFailure {
         let status = ForegroundCoordinator.shared.status()
         return failure("GLOBAL_FOREGROUND_ACTIVE",
@@ -458,9 +461,15 @@ final class DzEngine {
         // Serialize lease creation with foreground approval: approve commits
         // the revoke-and-grant under InputGate, so an acquire cannot slip in
         // between its check and its commit.
+        var preempted = false
         let acquired: Result<Session, SessionStore.LeaseError> = InputGate.shared.withLock {
-            SessionStore.shared.acquire(pid: pid, scope: scope, wid: wid, coordSpace: space, agent: agent)
+            if InputGate.shared.isCancelled() {
+                preempted = true
+                return .failure(.badRequest("input was revoked"))
+            }
+            return SessionStore.shared.acquire(pid: pid, scope: scope, wid: wid, coordSpace: space, agent: agent)
         }
+        if preempted { return preemptedResult() }
         switch acquired {
         case .success(let s):
             var payload: [String: Any] = ["acquisitionId": s.id, "token": s.token, "pid": Int(s.pid),
@@ -703,6 +712,7 @@ final class DzEngine {
         } else {
             return errorResult("BAD_ARGS", "pass x,y or at, or move the cursor first")
         }
+        if InputGate.shared.isCancelled() { return preemptedResult() }
         let foreground = s.scope == .foreground
         let bg = !foreground
         let local = CGPoint(x: mapped.screen.x - target.bounds.minX, y: mapped.screen.y - target.bounds.minY)
@@ -740,6 +750,7 @@ final class DzEngine {
         case .failure(let f): return f.result
         }
         if let f = foregroundObservationFailure(s) { return f }
+        if InputGate.shared.isCancelled() { return preemptedResult() }
         let space: CoordSpace
         switch coordSpace(s, params) {
         case .some(let v): space = v
@@ -787,6 +798,7 @@ final class DzEngine {
         }
 
         func send() {
+            guard !InputGate.shared.isCancelled() else { return }
             if foreground { warpCursor(to: mapped.screen) }
             if bg {
                 // Mark the window as the one receiving input, without raising
@@ -795,11 +807,13 @@ final class DzEngine {
                 // activation click it never got and drops it.
                 Sky.shared.beginBackgroundInput(pid: s.pid, wid: target.wid)
                 primer()
+                guard !InputGate.shared.isCancelled() else { return }
             }
             let (downType, upType, button): (CGEventType, CGEventType, CGMouseButton) =
                 right ? (.rightMouseDown, .rightMouseUp, .right) : (.leftMouseDown, .leftMouseUp, .left)
             let clicks = dbl ? 2 : 1
             for i in 0..<clicks {
+                guard !InputGate.shared.isCancelled() else { break }
                 guard let down = CGEvent(mouseEventSource: nil, mouseType: downType,
                                          mouseCursorPosition: mapped.screen, mouseButton: button),
                       let up = CGEvent(mouseEventSource: nil, mouseType: upType,
@@ -822,6 +836,7 @@ final class DzEngine {
         // menu and returns nothing.
         let hit = axElementAt(screen: mapped.screen)
         send()
+        if InputGate.shared.isCancelled() { return preemptedResult() }
         SessionStore.shared.saveCursor(sessionID: s.id, wid: target.wid, x: Double(mapped.screen.x), y: Double(mapped.screen.y))
         var payload: [String: Any] = ["ok": true, "scope": s.scope.rawValue,
                                        "at": [Int(mapped.screen.x), Int(mapped.screen.y)],
@@ -848,10 +863,12 @@ final class DzEngine {
         guard text.count <= maxTypedCharacters else {
             return errorResult("BAD_ARGS", "text is limited to \(maxTypedCharacters) characters per call; split it")
         }
+        if InputGate.shared.isCancelled() { return preemptedResult() }
         let foreground = s.scope == .foreground
         let bg = !foreground
         let work = { typeText(text, pid: s.pid, bg: bg) }
         work()
+        if InputGate.shared.isCancelled() { return preemptedResult() }
         var payload: [String: Any] = ["ok": true, "typed": text.count, "scope": s.scope.rawValue]
         if foreground { payload["foreground"] = true }
         return toolResultText(jsonText(payload), structured: payload)
@@ -877,6 +894,7 @@ final class DzEngine {
             return errorResult("BAD_ARGS", "pass key or code",
                                hint: "key takes a name such as return or down; code takes a virtual key code.")
         }
+        if InputGate.shared.isCancelled() { return preemptedResult() }
         let foreground = s.scope == .foreground
         let bg = !foreground
         let hold = clampInt(pInt(params, "holdMs"), 0, 10_000, bg ? 300 : 50)
@@ -889,6 +907,7 @@ final class DzEngine {
         let chr = params["char"] as? String
         let work = { postKey(code, pid: s.pid, bg: bg, holdMs: hold, flags: flags, char: chr) }
         work()
+        if InputGate.shared.isCancelled() { return preemptedResult() }
         var payload: [String: Any] = ["ok": true, "code": Int(code), "hold_ms": hold]
         if let chr = chr { payload["char"] = chr }
         if foreground { payload["foreground"] = true }
@@ -917,12 +936,14 @@ final class DzEngine {
         case .success(let p): mapped = p
         case .failure(let f): return f.result
         }
+        if InputGate.shared.isCancelled() { return preemptedResult() }
         let dx = pInt32(params, "dx") ?? 0
         let dy = pInt32(params, "dy") ?? 0
         let foreground = s.scope == .foreground
         let bg = !foreground
         let local = CGPoint(x: mapped.screen.x - target.bounds.minX, y: mapped.screen.y - target.bounds.minY)
         let work = {
+            guard !InputGate.shared.isCancelled() else { return }
             guard let e = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2,
                                   wheel1: dy, wheel2: dx, wheel3: 0) else { return }
             tagSynthetic(e)
@@ -936,6 +957,7 @@ final class DzEngine {
         }
         if foreground { warpCursor(to: mapped.screen) }
         work()
+        if InputGate.shared.isCancelled() { return preemptedResult() }
         var payload: [String: Any] = ["ok": true, "dx": Int(dx), "dy": Int(dy),
                                        "at": [Int(mapped.screen.x), Int(mapped.screen.y)], "coordSpace": space.rawValue]
         if foreground { payload["foreground"] = true }
@@ -980,6 +1002,7 @@ final class DzEngine {
         case .success(let p): to = p
         case .failure(let f): return f.result
         }
+        if InputGate.shared.isCancelled() { return preemptedResult() }
         let foreground = s.scope == .foreground
         let bg = !foreground
         let steps = clampInt(pInt(params, "steps"), 1, 120, 12)
@@ -1001,6 +1024,7 @@ final class DzEngine {
             if bg { postToPid(e, pid: s.pid) } else { e.post(tap: .cghidEventTap) }
         }
         let work = {
+            guard !InputGate.shared.isCancelled() else { return }
             if foreground { warpCursor(to: from.screen) }
             if bg { Sky.shared.beginBackgroundInput(pid: s.pid, wid: target.wid) }
             if let d = event(.leftMouseDown, from.screen) { send(d) }
@@ -1025,6 +1049,7 @@ final class DzEngine {
             if let u = event(.leftMouseUp, lastPoint) { send(u) }
         }
         work()
+        if InputGate.shared.isCancelled() { return preemptedResult() }
         SessionStore.shared.saveCursor(sessionID: s.id, wid: target.wid, x: Double(to.screen.x), y: Double(to.screen.y))
         var payload: [String: Any] = ["ok": true, "steps": steps,
                                        "from": [Int(from.screen.x), Int(from.screen.y)],
@@ -1156,6 +1181,7 @@ final class DzEngine {
             return errorResult("GUARD_TITLE", "index \(idx) is \(described), not a title containing \"\(wantTitle)\"",
                                hint: "Call ax again and press the index it prints now.")
         }
+        if InputGate.shared.isCancelled() { return preemptedResult() }
         let r = AXUIElementPerformAction(n.ref, kAXPressAction as CFString)
         let payload: [String: Any] = ["ok": r == .success, "index": idx, "role": n.role,
                                        "title": String(n.title.prefix(60)), "ax_error": r.rawValue]
