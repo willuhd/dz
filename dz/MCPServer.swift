@@ -190,7 +190,10 @@ final class MCPServer: NSObject {
         _acceptGeneration += 1
         return _acceptGeneration
     }
-    private var _port: UInt16 = { let v = UserDefaults.standard.integer(forKey: "mcpPort"); return v == 0 ? 3060 : UInt16(v) }()
+    private var _port: UInt16 = {
+        let v = UserDefaults.standard.integer(forKey: "mcpPort")
+        return (1024...65535).contains(v) ? UInt16(v) : 3060
+    }()
     var port: UInt16 {
         get { stateLock.lock(); defer { stateLock.unlock() }; return _port }
         set { stateLock.lock(); _port = newValue; stateLock.unlock() }
@@ -576,7 +579,8 @@ final class MCPServer: NSObject {
         return r.representation(using: .png, properties: [:])?.base64EncodedString() ?? ""
     }
     func process(req: HTTPReq, body: Data, fd: Int32) {
-        let pathOnly = String(req.path.split(separator: "?")[0])
+        let pathOnly = req.path.split(separator: "?", maxSplits: 1, omittingEmptySubsequences: false)
+            .first.map(String.init) ?? "/"
         let host = req.headers["host"]
         let origin = req.headers["origin"]
         // Anything from another machine must present the bearer token, on every
