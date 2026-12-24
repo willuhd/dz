@@ -51,6 +51,9 @@ final class TerminalSession {
         let loginC = strdup("-l")
         let cwdC = cwd.flatMap { $0.isEmpty ? nil : strdup($0) }
         defer { free(shellC); free(loginC); free(cwdC) }
+        // Build the argv before fork: allocating a Swift Array in the child
+        // after forkpty is not async-signal-safe in a multithreaded process.
+        var args: [UnsafeMutablePointer<CChar>?] = [shellC, loginC, nil]
         let child = forkpty(&fd, nil, nil, &window)
         if child < 0 {
             // A pty can be refused by the environment the app is launched in.
@@ -65,7 +68,6 @@ final class TerminalSession {
         if child == 0 {
             // Child: only async-signal-safe calls from here.
             if let cwdC { _ = chdir(cwdC) }
-            var args: [UnsafeMutablePointer<CChar>?] = [shellC, loginC, nil]
             execv(shellC, &args)
             _exit(127)
         }
@@ -96,6 +98,7 @@ final class TerminalSession {
         self.process = process
         self.stdinPipe = input
         self.stdoutPipe = output
+        _ = fcntl(input.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
         self.pid = process.processIdentifier
 
         let handle = output.fileHandleForReading
@@ -169,6 +172,8 @@ final class TerminalSession {
     /// reading turns the call into an error instead of parking the caller.
     private func writeAll(_ data: Data, to fd: Int32) -> Bool {
         guard fd >= 0 else { return false }
+        // A dead child must turn the write into EPIPE, not SIGPIPE.
+        _ = fcntl(fd, F_SETNOSIGPIPE, 1)
         let flags = fcntl(fd, F_GETFL, 0)
         if flags >= 0 { _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK) }
         let bytes = [UInt8](data)
