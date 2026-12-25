@@ -32,6 +32,7 @@
      same green at 46% of its channels; dark keeps the system one. */
   @media (prefers-color-scheme: light){ :root{ --ok:#166028 } }
   html,body{min-height:0;height:auto;margin:0;padding:0;background:transparent;overflow-x:hidden}
+  html.about,body.about,html.about-closing,body.about-closing{overflow-y:hidden}
   body{font:13px -apple-system,BlinkMacSystemFont,"SF Pro Text",sans-serif;color:CanvasText;user-select:none;-webkit-user-select:none;cursor:default}
   main.app{width:100%;padding:9px 14px 6px;box-sizing:border-box}
 
@@ -536,6 +537,9 @@ function toggleAbout(){
     aboutOpen = true;
     // A close that was interrupted left the corner faded out.
     aboutClosing = false; mark.style.opacity = ''; mark.style.transition = '';
+    document.documentElement.classList.remove('about-closing');
+    document.body.classList.remove('about-closing');
+    document.documentElement.classList.add('about');
     document.body.classList.add('about');
     // The card is display:none from here on, and a frame nobody revokes would keep
     // drawing a drag view clipped by the panel that is no longer there.
@@ -575,7 +579,13 @@ function toggleAbout(){
   aboutClosing = true;
   mark.style.transition = 'opacity .1s linear';
   mark.style.opacity = '0';
+  document.documentElement.classList.remove('about');
   document.body.classList.remove('about');
+  document.documentElement.classList.add('about-closing');
+  document.body.classList.add('about-closing');
+  // Start the native icon's fade with the rest of the About content instead
+  // of waiting for the wordmark to land.
+  postAboutIcon();
   fadeChrome(true);
   fadeAboutContent(false, 180);
   render(state);
@@ -591,6 +601,8 @@ function toggleAbout(){
     if (gen !== aboutGen) return;
     aboutClosing = false;
     aboutAnimating = false;
+    document.documentElement.classList.remove('about-closing');
+    document.body.classList.remove('about-closing');
     $('about-inline').hidden = true;
     postAboutIcon();
     if (incoming) { incoming.style.transition = ''; incoming.style.opacity = ''; }

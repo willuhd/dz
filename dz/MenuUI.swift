@@ -390,7 +390,7 @@ final class PopoverVC: NSViewController, WKNavigationDelegate, WKScriptMessageHa
             aboutIconVisible = true
             if icon.alphaValue >= 0.999 { return }
             NSAnimationContext.runAnimationGroup({ context in
-                context.duration = 0.2
+                context.duration = 0.22
                 context.timingFunction = CAMediaTimingFunction(name: .easeOut)
                 icon.animator().alphaValue = 1
             })
