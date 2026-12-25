@@ -87,7 +87,7 @@ enum FECError: Error, CustomStringConvertible {
     var description: String {
         switch self {
         case .tooManyErasures(let lost, let available):
-            return "lost blocks with only parity available"
+            return "\(lost) lost blocks with only \(available) parity available"
         case .tooManyDataBlocks(let count):
             return "too many data blocks for one GF(256) block: " + String(count)
         case .singular:

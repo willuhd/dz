@@ -32,7 +32,7 @@
      same green at 46% of its channels; dark keeps the system one. */
   @media (prefers-color-scheme: light){ :root{ --ok:#166028 } }
   html,body{min-height:0;height:auto;margin:0;padding:0;background:transparent;overflow-x:hidden}
-  html.about,body.about,html.about-closing,body.about-closing{overflow-y:hidden}
+  html.resizing,body.resizing{overflow-y:hidden}
   body{font:13px -apple-system,BlinkMacSystemFont,"SF Pro Text",sans-serif;color:CanvasText;user-select:none;-webkit-user-select:none;cursor:default}
   main.app{width:100%;padding:9px 14px 6px;box-sizing:border-box}
 
@@ -99,7 +99,6 @@
   .panel > :last-child:not(.editor):not(.card){padding-bottom:0}
   .hint{font-size:11px;color:var(--muted);line-height:1.35;margin:2px 0 0}
   .hint.error{color:var(--danger)}
-  .mcp-line .value:hover{color:CanvasText}
 
 
   .row{display:flex;align-items:center;gap:var(--gutter);padding:var(--gap) 0;min-width:0}
@@ -138,16 +137,18 @@
   .field input[type=number],.field select,.field .value{width:100%;box-sizing:border-box}
   .value{font-size:11px;color:var(--muted);text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
   .field .value{height:25px;line-height:25px;font-size:var(--font-small)}
-  .mcp-group+.mcp-group{margin-top:4px}
-  .mcp-head{font-size:11.5px;line-height:1.5;color:CanvasText}
   .mcp-line{display:flex;flex-wrap:wrap;align-items:baseline;gap:5px;font-size:11.5px;line-height:1.5}
+  .mcp-line+.mcp-line{margin-top:4px}
+  .mcp-line .mcp-title{color:CanvasText}
+  .mcp-line .mcp-address{color:var(--muted)}
+  .mcp-line .mcp-label{color:CanvasText}
+  .mcp-line .mcp-action{color:CanvasText}
   /* A value that copies on click keeps its width: the confirmation sits over it,
      so nothing on the row moves to say that it worked. */
   .copyable{position:relative;border-radius:4px;padding:0 3px;margin:0 -3px;transition:background .12s ease-out}
   .copyable:hover{background:var(--fill)}
   .copyable.copied .text{visibility:hidden}
   .copyable .overlay{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;border-radius:4px;background:var(--fill);color:CanvasText;pointer-events:none}
-  .mcp-line .name{color:var(--muted)}
 
 
 
@@ -537,9 +538,6 @@ function toggleAbout(){
     aboutOpen = true;
     // A close that was interrupted left the corner faded out.
     aboutClosing = false; mark.style.opacity = ''; mark.style.transition = '';
-    document.documentElement.classList.remove('about-closing');
-    document.body.classList.remove('about-closing');
-    document.documentElement.classList.add('about');
     document.body.classList.add('about');
     // The card is display:none from here on, and a frame nobody revokes would keep
     // drawing a drag view clipped by the panel that is no longer there.
@@ -579,10 +577,7 @@ function toggleAbout(){
   aboutClosing = true;
   mark.style.transition = 'opacity .1s linear';
   mark.style.opacity = '0';
-  document.documentElement.classList.remove('about');
   document.body.classList.remove('about');
-  document.documentElement.classList.add('about-closing');
-  document.body.classList.add('about-closing');
   // Start the native icon's fade with the rest of the About content instead
   // of waiting for the wordmark to land.
   postAboutIcon();
@@ -601,8 +596,6 @@ function toggleAbout(){
     if (gen !== aboutGen) return;
     aboutClosing = false;
     aboutAnimating = false;
-    document.documentElement.classList.remove('about-closing');
-    document.body.classList.remove('about-closing');
     $('about-inline').hidden = true;
     postAboutIcon();
     if (incoming) { incoming.style.transition = ''; incoming.style.opacity = ''; }
@@ -748,24 +741,19 @@ function renderMain(s){
 
   if (sharing) {
     const card = asCard();
-    const group = (heading, ...pairs) => {
-      const box = el('div','mcp-group');
-      box.append(el('div','mcp-head', heading));
-      const line = el('div','mcp-line');
-      pairs.forEach(([name, value, copyValue], i) => {
-        if (i) line.append(separator());
-        line.append(el('span','name', name));
-        line.append(copyable(value, 'value', copyValue));
-      });
-      box.append(line);
-      card.append(box);
+    const line = (title, address, addressCopyable, ...tail) => {
+      const row = el('div','mcp-line');
+      row.append(el('span','mcp-title', title));
+      row.append(addressCopyable ? copyable(address, 'mcp-address') : el('span','mcp-address', address));
+      row.append(separator());
+      row.append(...tail);
+      card.append(row);
     };
-    group('Remote',
-      ['Address', remote.address ? remote.address + ':' + portInForce(s) + '/mcp' : 'no tailnet address'],
-      ['Token', remote.token || '']);
-    group('Local',
-      ['Address', '127.0.0.1:' + portInForce(s) + '/mcp'],
-      ['Setup', 'copy prompt', setupPrompt(s)]);
+    const remoteAddress = remote.address ? remote.address + ':' + portInForce(s) + '/mcp' : 'no tailnet address';
+    line('Remote', remoteAddress, !!remote.address,
+      el('span','mcp-label','Token'), copyable(remote.token || '', 'mcp-token'));
+    line('Local', '127.0.0.1:' + portInForce(s) + '/mcp', true,
+      copyable('Copy setup prompt', 'mcp-action', setupPrompt(s)));
     P.append(card);
   }
 

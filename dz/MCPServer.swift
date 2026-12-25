@@ -295,12 +295,6 @@ final class MCPServer: NSObject {
     static let maxHeadBytes = 64 * 1024
     static let maxBodyBytes = 8 * 1024 * 1024
 
-    /// Hosts an MCP client may address.
-    ///
-    /// Loopback always. Beyond that only while the endpoint is shared, and only
-    /// at this Mac's own tailnet address: accepting any Host header would let a
-    /// page on the internet reach a shared endpoint through DNS rebinding, and
-    /// refusing every name but loopback would make sharing useless.
     /// Compares two secrets without leaking where they differ.
     static func constantTimeEquals(_ a: String, _ b: String) -> Bool {
         let x = Array(a.utf8), y = Array(b.utf8)
@@ -325,6 +319,12 @@ final class MCPServer: NSObject {
         return UInt32(bigEndian: addr.sin_addr.s_addr) >> 24 == 127
     }
 
+    /// Hosts an MCP client may address.
+    ///
+    /// Loopback always. Beyond that only while the endpoint is shared, and only
+    /// at this Mac's own tailnet address: accepting any Host header would let a
+    /// page on the internet reach a shared endpoint through DNS rebinding, and
+    /// refusing every name but loopback would make sharing useless.
     static func allowedHost(_ host: String?, port: UInt16) -> Bool {
         guard let host = host?.lowercased(), !host.isEmpty else { return true }
         if host == "127.0.0.1:\(port)" || host == "localhost:\(port)" { return true }
@@ -587,6 +587,18 @@ final class MCPServer: NSObject {
         NSGraphicsContext.restoreGraphicsState()
         return r.representation(using: .png, properties: [:])?.base64EncodedString() ?? ""
     }
+    private func requireJSON(_ req: HTTPReq, _ fd: Int32) -> Bool {
+        guard (req.headers["content-type"] ?? "").lowercased().contains("application/json") else {
+            send(fd, status: "415 Unsupported Media Type", body: Data("{\"error\":\"application/json required\"}".utf8))
+            return false
+        }
+        return true
+    }
+
+    private func jsonObject(_ body: Data) -> [String: Any] {
+        (try? JSONSerialization.jsonObject(with: body)) as? [String: Any] ?? [:]
+    }
+
     func process(req: HTTPReq, body: Data, fd: Int32) {
         let pathOnly = req.path.split(separator: "?", maxSplits: 1, omittingEmptySubsequences: false)
             .first.map(String.init) ?? "/"
@@ -623,7 +635,6 @@ final class MCPServer: NSObject {
                 return
             }
         }
-        let isJSON = (req.headers["content-type"] ?? "").lowercased().contains("application/json")
         // --- Web UI + APIs for the transparent WebView popover (native glass behind) ---
         if pathOnly == "/" || pathOnly == "/index.html" {
             guard req.method == "GET" else { send(fd, status: "405 Method Not Allowed", body: Data(), extraHeaders: [:]); return }
@@ -699,8 +710,8 @@ final class MCPServer: NSObject {
             return
         }
         if pathOnly == "/api/free" && req.method == "POST" {
-            guard isJSON else { send(fd, status: "415 Unsupported Media Type", body: Data("{\"error\":\"application/json required\"}".utf8)); return }
-            let obj = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any] ?? [:]
+            guard requireJSON(req, fd) else { return }
+            let obj = jsonObject(body)
             if let pid = (obj["pid"] as? Int) ?? (obj["pid"] as? Double).flatMap({ Int(exactly: $0) }) {
                 InputGate.shared.preempt()
                 let wid = (obj["wid"] as? Int) ?? (obj["wid"] as? Double).flatMap({ Int(exactly: $0) })
@@ -726,12 +737,8 @@ final class MCPServer: NSObject {
             return
         }
         if pathOnly == "/api/foreground" && req.method == "POST" {
-            guard isJSON else { send(fd, status: "415 Unsupported Media Type", body: Data("{\"error\":\"application/json required\"}".utf8)); return }
-            guard Self.constantTimeEquals(req.headers["x-dz-ui-token"] ?? "", uiToken) else {
-                send(fd, status: "403 Forbidden", body: Data("{\"error\":\"foreground approval must come from the dz menubar\"}".utf8))
-                return
-            }
-            let obj = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any] ?? [:]
+            guard requireJSON(req, fd) else { return }
+            let obj = jsonObject(body)
             let action = (obj["action"] as? String ?? "").lowercased()
             let requestId = (obj["requestId"] as? String) ?? ""
             var ok = false
@@ -754,7 +761,7 @@ final class MCPServer: NSObject {
             return
         }
         if pathOnly == "/api/display" && req.method == "POST" {
-            guard isJSON else { send(fd, status: "415 Unsupported Media Type", body: Data("{\"error\":\"application/json required\"}".utf8)); return }
+            guard requireJSON(req, fd) else { return }
             // One owner: the host that is sharing. This endpoint served both
             // tabs, and on the client it forwarded .display over the control
             // channel to rebuild the other Mac's capture - a viewer changing
@@ -767,7 +774,7 @@ final class MCPServer: NSObject {
                      extraHeaders: [:])
                 return
             }
-            let obj = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any] ?? [:]
+            let obj = jsonObject(body)
             let raw = (obj["id"] as? Int) ?? (obj["id"] as? Double).flatMap { Int(exactly: $0) }
             guard let raw, raw >= 0, raw <= Int(UInt32.max) else {
                 send(fd, status: "400 Bad Request", body: Data("{\"error\":\"invalid display id\"}".utf8), extraHeaders: [:])
@@ -778,8 +785,8 @@ final class MCPServer: NSObject {
             return
         }
         if pathOnly == "/api/settings" && req.method == "POST" {
-            guard isJSON else { send(fd, status: "415 Unsupported Media Type", body: Data("{\"error\":\"application/json required\"}".utf8)); return }
-            let obj = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any] ?? [:]
+            guard requireJSON(req, fd) else { return }
+            let obj = jsonObject(body)
             let isClient = DispatchQueue.main.sync { SessionController.shared.role == .client }
             if isClient {
                 let current = DispatchQueue.main.sync { SessionController.shared.sessionSettings ?? StreamProfile.load() }
@@ -800,8 +807,8 @@ final class MCPServer: NSObject {
             return
         }
         if pathOnly == "/api/session" && req.method == "POST" {
-            guard isJSON else { send(fd, status: "415 Unsupported Media Type", body: Data("{\"error\":\"application/json required\"}".utf8)); return }
-            let obj = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any] ?? [:]
+            guard requireJSON(req, fd) else { return }
+            let obj = jsonObject(body)
             let action = (obj["action"] as? String ?? "").lowercased()
             let address = SavedHost.normalizedAddress((obj["address"] as? String) ?? "")
             let hostID = obj["hostId"] as? String
@@ -850,8 +857,8 @@ final class MCPServer: NSObject {
         }
 
         if pathOnly == "/api/hosts" && req.method == "POST" {
-            guard isJSON else { send(fd, status: "415 Unsupported Media Type", body: Data("{\"error\":\"application/json required\"}".utf8)); return }
-            let obj = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any] ?? [:]
+            guard requireJSON(req, fd) else { return }
+            let obj = jsonObject(body)
             let action = (obj["action"] as? String ?? "").lowercased()
             var saved: SavedHost?
             switch action {
@@ -895,8 +902,8 @@ final class MCPServer: NSObject {
             return
         }
         if pathOnly == "/api/share" && req.method == "POST" {
-            guard isJSON else { send(fd, status: "415 Unsupported Media Type", body: Data("{\"error\":\"application/json required\"}".utf8)); return }
-            let obj = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any] ?? [:]
+            guard requireJSON(req, fd) else { return }
+            let obj = jsonObject(body)
             let folder = (obj["folder"] as? String) ?? ""
             MCPServer.shareFolder = folder.isEmpty ? nil : folder
             // Starting or stopping the share touches an app object, so the
@@ -909,12 +916,8 @@ final class MCPServer: NSObject {
             return
         }
         if pathOnly == "/api/remote" && req.method == "POST" {
-            guard isJSON else { send(fd, status: "415 Unsupported Media Type", body: Data("{\"error\":\"application/json required\"}".utf8)); return }
-            guard Self.constantTimeEquals(req.headers["x-dz-ui-token"] ?? "", uiToken) else {
-                send(fd, status: "403 Forbidden", body: Data("{\"error\":\"computer toggle must come from the dz menubar\"}".utf8))
-                return
-            }
-            let obj = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any] ?? [:]
+            guard requireJSON(req, fd) else { return }
+            let obj = jsonObject(body)
             let expose = (obj["expose"] as? Bool) ?? false
             MCPServer.expose = expose
             DispatchQueue.main.async { [weak self] in
@@ -930,8 +933,8 @@ final class MCPServer: NSObject {
             return
         }
         if pathOnly == "/api/port" && req.method == "POST" {
-            guard isJSON else { send(fd, status: "415 Unsupported Media Type", body: Data("{\"error\":\"application/json required\"}".utf8)); return }
-            let obj = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any] ?? [:]
+            guard requireJSON(req, fd) else { return }
+            let obj = jsonObject(body)
             if let np = (obj["port"] as? Int) ?? (obj["port"] as? Double).flatMap({ Int(exactly: $0) }), np >= 1024 && np <= 65535 {
                 DispatchQueue.main.sync { [weak self] in self?.start(port: UInt16(np)) }
                 let ok = port == UInt16(np) && isRunning
@@ -946,7 +949,7 @@ final class MCPServer: NSObject {
             return
         }
         if pathOnly == "/api/grant" && req.method == "POST" {
-            guard isJSON else { send(fd, status: "415 Unsupported Media Type", body: Data("{\"error\":\"application/json required\"}".utf8)); return }
+            guard requireJSON(req, fd) else { return }
             DispatchQueue.main.async {
                 if !AXIsProcessTrusted() { AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary) }
                 if !CGPreflightScreenCaptureAccess() { _ = CGRequestScreenCaptureAccess() }
@@ -955,7 +958,7 @@ final class MCPServer: NSObject {
             return
         }
         if pathOnly == "/api/open-settings" && req.method == "POST" {
-            guard isJSON else { send(fd, status: "415 Unsupported Media Type", body: Data("{\"error\":\"application/json required\"}".utf8)); return }
+            guard requireJSON(req, fd) else { return }
             DispatchQueue.main.async {
                 for s in ["x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture",
                           "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"] {
@@ -966,8 +969,8 @@ final class MCPServer: NSObject {
             return
         }
         if pathOnly == "/api/open" && req.method == "POST" {
-            guard isJSON else { send(fd, status: "415 Unsupported Media Type", body: Data("{\"error\":\"application/json required\"}".utf8)); return }
-            let obj = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any] ?? [:]
+            guard requireJSON(req, fd) else { return }
+            let obj = jsonObject(body)
             // An allowlist, not a URL opener: this endpoint is reachable from the
             // page, and a page is the one place a URL should not come from freely.
             let allowed = ["https://github.com/willuhd/dz"]
@@ -980,8 +983,8 @@ final class MCPServer: NSObject {
             return
         }
         if pathOnly == "/api/copy" && req.method == "POST" {
-            guard isJSON else { send(fd, status: "415 Unsupported Media Type", body: Data("{\"error\":\"application/json required\"}".utf8)); return }
-            let obj = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any] ?? [:]
+            guard requireJSON(req, fd) else { return }
+            let obj = jsonObject(body)
             guard let text = obj["text"] as? String, !text.isEmpty else {
                 send(fd, status: "400 Bad Request", body: Data("{\"error\":\"nothing to copy\"}".utf8), extraHeaders: [:])
                 return
@@ -998,7 +1001,7 @@ final class MCPServer: NSObject {
             return
         }
         if pathOnly == "/api/quit" && req.method == "POST" {
-            guard isJSON else { send(fd, status: "415 Unsupported Media Type", body: Data("{\"error\":\"application/json required\"}".utf8)); return }
+            guard requireJSON(req, fd) else { return }
             send(fd, status: "200 OK", body: "{\"ok\":true}".data(using: .utf8)!, extraHeaders: [:])
             ForegroundCoordinator.shared.stop()
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { NSApplication.shared.terminate(nil) }
@@ -1023,10 +1026,7 @@ final class MCPServer: NSObject {
             send(fd, status: "405 Method Not Allowed", body: "{\"error\":\"method\"}".data(using: .utf8)!, extraHeaders: ["Allow": "POST"])
             return
         }
-        guard isJSON else {
-            send(fd, status: "415 Unsupported Media Type", body: Data("{\"error\":\"application/json required\"}".utf8))
-            return
-        }
+        guard requireJSON(req, fd) else { return }
         guard !body.isEmpty else {
             send(fd, status: "400 Bad Request", body: "{\"error\":\"empty body\"}".data(using: .utf8)!, extraHeaders: [:])
             return

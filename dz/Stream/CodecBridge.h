@@ -9,8 +9,6 @@
 //  reproducible from a clean checkout, and both are pinned there.
 //
 
-#pragma once
-
 // forkpty lives here; Swift cannot reach it without a C surface.
 #include <util.h>
 

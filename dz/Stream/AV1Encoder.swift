@@ -117,8 +117,8 @@ final class AV1Encoder {
     /// unpatched.
     ///
     /// The defect above was in the pinned SVT-AV1 library, and dz now carries
-    /// the measured fix as scripts/patches/svt-av1-3.1.2-on-demand-keyframe-
-    /// quality.patch; scripts/build-codecs.sh applies it and rebuilds a stale
+    /// the measured fix as scripts/svt-av1-3.1.2-on-demand-keyframe-quality.patch;
+    /// scripts/build-codecs.sh applies it and rebuilds a stale
     /// library. The one line makes an off-schedule intra take the scheduled
     /// intra's rate-control branch. Measured at this profile, the requested
     /// keyframe is 993,106 bytes and 48.39 dB instead of 95,408 bytes and
@@ -284,7 +284,7 @@ final class AV1Encoder {
     func encode(luma: UnsafeRawPointer, cb: UnsafeRawPointer, cr: UnsafeRawPointer,
                 yStride: Int, cbStride: Int, crStride: Int) throws -> [Data] {
         guard let component else { throw EncodeError.setup("encoder closed") }
-        let w = settings.width, h = settings.height
+        let h = settings.height
         let chromaRows = h / 2
         let total = yStride * h + (cbStride + crStride) * chromaRows
 
@@ -413,7 +413,7 @@ final class AV1Encoder {
         if let buffer = packet!.pointee.p_buffer, packet!.pointee.n_filled_len > 0 {
             data = Data(bytes: buffer, count: Int(packet!.pointee.n_filled_len))
         }
-        _ = svt_av1_enc_release_out_buffer(&packet)
+        svt_av1_enc_release_out_buffer(&packet)
         return eos && data == nil ? nil : data
     }
 

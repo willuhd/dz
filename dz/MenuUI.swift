@@ -83,6 +83,8 @@ final class PopoverVC: NSViewController, WKNavigationDelegate, WKScriptMessageHa
     /// The height the slide in flight is heading for, unclamped: what it lands on
     /// when something interrupts it, so an interruption settles rather than stalls.
     private var slideTarget: CGFloat?
+    /// Whether the page is currently hiding its scrollbar for a height change.
+    private var resizing = false
     /// The screen the panel was last sized for. A window posts a screen change
     /// while it is only being placed, so a real move is told apart by comparing
     /// the screens rather than by trusting the notification.
@@ -178,11 +180,12 @@ final class PopoverVC: NSViewController, WKNavigationDelegate, WKScriptMessageHa
     /// whatever height the last frame had reached instead of the height the page
     /// asked for.
     private func settleSlide() {
-        guard slideTimer != nil else { return }
+        guard slideTimer != nil else { setResizing(false); return }
         slideTimer?.invalidate()
         slideTimer = nil
         if let target = slideTarget { applyHeight(target, persist: true) }
         slideTarget = nil
+        setResizing(false)
     }
 
     /// NSViewController tells this side when its view leaves the popover's window,
@@ -231,7 +234,9 @@ final class PopoverVC: NSViewController, WKNavigationDelegate, WKScriptMessageHa
         slideTimer?.invalidate()
         slideTimer = nil
         slideTarget = nil
+        setResizing(true)
         applyHeight(pending ?? Self.rememberedHeight(), persist: pending != nil)
+        setResizing(false)
     }
 
     /// Shows the page the first time it is ready to be seen.
@@ -258,6 +263,18 @@ final class PopoverVC: NSViewController, WKNavigationDelegate, WKScriptMessageHa
     private func applyHeight(_ height: CGFloat, persist: Bool) {
         if persist { UserDefaults.standard.set(Double(height), forKey: Self.rememberedHeightKey) }
         preferredContentSize = NSSize(width: Self.panelWidth, height: boundedHeight(height))
+    }
+
+    /// The page hides its scrollbar while the panel is between heights. The
+    /// class goes on both html and body because WebKit's root scroller is the
+    /// viewport and the page's own overflow is on body.
+    private func setResizing(_ resizing: Bool) {
+        guard self.resizing != resizing else { return }
+        self.resizing = resizing
+        guard let webView else { return }
+        let js = "document.documentElement.classList.toggle('resizing', \(resizing));"
+            + "document.body.classList.toggle('resizing', \(resizing))"
+        webView.evaluateJavaScript(js)
     }
 
     /// Slides the panel to `height` in ten steps at 1/60s, on the ease-out the
@@ -289,9 +306,11 @@ final class PopoverVC: NSViewController, WKNavigationDelegate, WKScriptMessageHa
         guard abs(target - from) > Self.animateThreshold else {
             slideTarget = nil
             applyHeight(height, persist: true)
+            setResizing(false)
             return
         }
         slideTarget = height
+        setResizing(true)
         let steps = 10
         var step = 0
         let timer = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] timer in
@@ -302,6 +321,7 @@ final class PopoverVC: NSViewController, WKNavigationDelegate, WKScriptMessageHa
                 self.slideTimer = nil
                 self.slideTarget = nil
                 self.applyHeight(height, persist: true)
+                self.setResizing(false)
                 return
             }
             let t = Double(step) / Double(steps)

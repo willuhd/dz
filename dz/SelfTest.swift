@@ -4419,7 +4419,7 @@ enum SelfTest {
             // answer is the rejection and never a later capture failure.
             let seeded = host.state
             let absentID = (UInt32(1)...UInt32(16)).first {
-                !online.contains($0) && $0 != (panelID ?? 0)
+                !online.contains($0) && $0 != panelID
             } ?? UInt32.max
             host.switchDisplay(to: absentID)
             let refused = host.state

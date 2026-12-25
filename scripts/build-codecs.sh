@@ -6,7 +6,7 @@
 # patch and shasum on PATH and says so plainly when one is missing, because which
 # package manager provides it is a property of the machine, not of this repository.
 #
-# SVT-AV1 is built with dz's tracked patch in scripts/patches. The patch makes
+# SVT-AV1 is built with dz's tracked patch in scripts/. The patch makes
 # an on-demand keyframe take the scheduled intra's rate-control branch instead
 # of being coded at the coarsest QP. Applying it is part of the build, not a
 # manual step: a source tree that lacks the patch is patched and rebuilt.

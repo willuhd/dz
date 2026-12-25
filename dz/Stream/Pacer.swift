@@ -337,24 +337,6 @@ final class Pacer {
         lock.unlock()
     }
 
-    /// Blocks until the wire has nothing left to hand over. For the probe and
-    /// for teardown; nothing on the encode queue may call it. This is not isBusy
-    /// inverted: a frame may be on the wire and still be on time.
-    @discardableResult
-    func waitUntilIdle(_ timeout: TimeInterval = 5) -> Bool {
-        let deadline = Date().addingTimeInterval(timeout)
-        while isDraining {
-            if Date() > deadline { return false }
-            usleep(500)
-        }
-        return true
-    }
-
-    private var isDraining: Bool {
-        lock.lock(); defer { lock.unlock() }
-        return pendingFrames > 0
-    }
-
     private func refillLocked() {
         let now = DispatchTime.now().uptimeNanoseconds
         let elapsed = Double(now &- lastNanos) / 1_000_000_000

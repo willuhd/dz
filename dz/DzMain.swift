@@ -18,13 +18,11 @@
 // last screenshot until the agent re-observes. Only one grant can exist.
 //
 // Build: Xcode project (dz.xcodeproj, target dz, macOS 14.0, com.willuhd.dz).
-//   xcodebuild -project dz.xcodeproj -target dz -configuration Release build CODE_SIGNING_ALLOWED=NO
-//   XB=$(xcodebuild -project dz.xcodeproj -showBuildSettings | grep BUILT_PRODUCTS_DIR | awk '{print $3}')
-//   cp -R "$XB/Release/dz.app" dz.app
-//   find dz.app/Contents/Frameworks -name '*.dylib' -exec codesign --force --sign - {} \;
-//   codesign --force --sign - dz.app   (inside out, no --deep, no hardened runtime)
-// No ObjC: pure Swift. SkyLight arrives via dlopen, no bridging header.
-// Codesign adhoc; same bundle id com.willuhd.dz so the one TCC checkbox survives.
+//   ./scripts/build-codecs.sh
+//   xcodebuild -project dz.xcodeproj -target dz -configuration Release build
+// No ObjC: pure Swift. SkyLight arrives via dlopen; CodecBridge.h is the one
+// C surface, for the codec libraries and forkpty.
+// Same bundle id com.willuhd.dz so the one TCC checkbox survives.
 
 // MARK: – entry
 import Cocoa
