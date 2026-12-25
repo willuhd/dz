@@ -36,7 +36,7 @@ esac
 
 DAV1D_VER="1.5.1"
 SVT_VER="3.1.2"
-SVT_PATCH="$ROOT/scripts/patches/svt-av1-$SVT_VER-on-demand-keyframe-quality.patch"
+SVT_PATCH="$ROOT/scripts/svt-av1-$SVT_VER-on-demand-keyframe-quality.patch"
 # Written only after a complete build succeeds. The source being patched is
 # not proof that the cached dylib was built from it: an interrupted rebuild
 # leaves patched source next to the previous binary.
