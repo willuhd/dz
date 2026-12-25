@@ -1471,6 +1471,7 @@ final class HostSession {
             let keyframe = currentEncoder.lastPacketWasKeyframe
             let stamp = DispatchTime.now().uptimeNanoseconds / 1000
             let sender = currentSender()
+            guard !packets.isEmpty else { return }
             for packet in packets {
                 // What the link measured, per frame. The keyframe's extra is
                 // carried by the controller rather than by a doubling here,

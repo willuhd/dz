@@ -283,6 +283,7 @@ final class FrameAssembler {
             let ahead = packet.frameIndex &- nextExpected
             if ahead > 30, ahead < 0x8000_0000, !needsKeyframe {
                 nextExpected = packet.frameIndex
+                needsKeyframe = true
                 gapSince = nil
             }
         }
