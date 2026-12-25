@@ -353,13 +353,16 @@ final class SessionController: NSObject {
     /// settings through hostState; the selected saved host is updated here so
     /// the next connection starts with the same profile.
     func updateSettings(_ settings: StreamSettings) {
-        guard role == .client, let client else { return }
         let clean = (try? settings.validated()) ?? settings
-        client.requestSettings(clean)
-        if let id = activeHostID, var saved = HostStore.shared.find(id) {
-            saved.settings = clean
-            if let name = activeProfileName { saved.profileName = name }
-            _ = HostStore.shared.update(saved)
+        if role == .client, let client {
+            client.requestSettings(clean)
+            if let id = activeHostID, var saved = HostStore.shared.find(id) {
+                saved.settings = clean
+                if let name = activeProfileName { saved.profileName = name }
+                _ = HostStore.shared.update(saved)
+            }
+        } else if role == .host, let host {
+            host.applySettings(clean)
         }
         onChange?()
     }

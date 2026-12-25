@@ -314,13 +314,16 @@ final class HostSession {
                             skipped: framesSkipped, fps: measuredFps, mbps: measuredMbps)
     }
 
-    var state: HostSessionState {
+    var state: HostSessionState { stateSnapshot() }
+
+    private func stateSnapshot(settings overrideSettings: StreamSettings? = nil,
+                               displayID overrideDisplay: CGDirectDisplayID? = nil) -> HostSessionState {
         let displayList = displays
         stateLock.lock(); defer { stateLock.unlock() }
         var state = HostSessionState(hostName: HostName.current(),
                                      displays: displayList,
-                                     displayID: displayID,
-                                     settings: settings,
+                                     displayID: overrideDisplay ?? displayID,
+                                     settings: overrideSettings ?? settings,
                                      configured: configured,
                                      error: configurationError)
         state.binaryInput = true
@@ -978,6 +981,11 @@ final class HostSession {
     /// This is the host's own decision and the only way into it: the client has
     /// no counterpart. It is called from the host's picker, which lives on this
     /// Mac, and never from a message that arrives on the wire.
+    /// Applies a profile change from the host's own panel while hosting.
+    func applySettings(_ settings: StreamSettings) {
+        acceptConfiguration(settings)
+    }
+
     func switchDisplay(to id: CGDirectDisplayID) {
         guard displays.contains(where: { $0.id == id }) else {
             // A display can disappear between the picker's last refresh and
@@ -1263,7 +1271,7 @@ final class HostSession {
             guard stillCurrent else { nextSource.stop(); return }
             NSLog("dz: capture running on display %u at %dx%d",
                   display, accepted.width, accepted.height)
-            _ = self.control?.send(hostState: self.state)
+            _ = self.control?.send(hostState: self.stateSnapshot(settings: accepted, displayID: display))
             self.onStateChange?()
         }
     }

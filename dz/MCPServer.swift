@@ -801,6 +801,7 @@ final class MCPServer: NSObject {
                 send(fd, status: "200 OK", body: jsonData(payload), extraHeaders: [:])
             } else {
                 let updated = StreamProfile.save(StreamProfile.apply(obj, to: StreamProfile.load()))
+                DispatchQueue.main.async { SessionController.shared.updateSettings(updated) }
                 let payload: [String: Any] = ["ok": true, "stream": StreamProfile.json(updated)]
                 send(fd, status: "200 OK", body: jsonData(payload), extraHeaders: [:])
             }
