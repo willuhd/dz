@@ -211,6 +211,11 @@ final class ControlChannel {
 
         var one: Int32 = 1
         setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+        // accept() on a non-blocking listener inherits O_NONBLOCK on macOS.
+        // readLoop expects a blocking socket with SO_RCVTIMEO; leaving it
+        // non-blocking makes recv return EAGAIN immediately and spins a core.
+        let clientFlags = fcntl(client, F_GETFL, 0)
+        if clientFlags >= 0 { _ = fcntl(client, F_SETFL, clientFlags & ~O_NONBLOCK) }
         setNoDelay(client)
 
         lock.lock()
