@@ -426,7 +426,20 @@ final class ControlChannel {
             let recvError = errno
             Darwin.close(probe)
             if n < 0, recvError == EINTR { continue }
-            if n < 0, recvError == EAGAIN || recvError == EWOULDBLOCK { continue }
+            if n < 0, recvError == EAGAIN || recvError == EWOULDBLOCK {
+                // A new client may be waiting in the backlog while this one is
+                // half-open. Return so acceptAndRead can retire this connection
+                // and accept the replacement instead of waiting for a FIN that
+                // may never arrive.
+                lock.lock()
+                let listener = listenFd
+                lock.unlock()
+                if listener >= 0 {
+                    var pfd = pollfd(fd: listener, events: Int16(POLLIN), revents: 0)
+                    if poll(&pfd, 1, 0) > 0 { return }
+                }
+                continue
+            }
             if n > 0 {
                 lock.lock()
                 // A superseded reader may wake with bytes already in flight.

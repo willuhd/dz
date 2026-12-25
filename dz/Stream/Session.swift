@@ -524,7 +524,7 @@ final class HostSession {
             onStateChange?()
             return
         }
-        acceptConfiguration(current, on: id)
+        acceptConfiguration(nil, on: id)
     }
 
     /// Stops capture and audio because there is no one to send to.
@@ -999,26 +999,24 @@ final class HostSession {
             self.onStateChange?()
             return
         }
-        stateLock.lock()
-        let current = settings
-        stateLock.unlock()
-        acceptConfiguration(current, on: id)
+        acceptConfiguration(nil, on: id)
     }
 
-    private func acceptConfiguration(_ requested: StreamSettings, on target: CGDirectDisplayID? = nil) {
-        stateLock.lock()
-        let display = target ?? displayID
-        stateLock.unlock()
+    private func acceptConfiguration(_ requested: StreamSettings?, on target: CGDirectDisplayID? = nil) {
         encodeQueue.async { [weak self] in
             guard let self else { return }
-            self.stateLock.lock(); let live = self.running; self.stateLock.unlock()
+            self.stateLock.lock()
+            let display = target ?? self.displayID
+            let requestedSettings = requested ?? self.settings
+            let live = self.running
+            self.stateLock.unlock()
             guard live else { return }
             do {
                 // Validation first, and it is the whole transaction: nothing is
                 // torn down until the display and the encoder are known to be
                 // good, so a switch that cannot happen leaves the session that
                 // was working exactly as it was.
-                let accepted = try self.settingsForDisplay(requested, display: display)
+                let accepted = try self.settingsForDisplay(requestedSettings, display: display)
                 let initialBitrate = self.initialEncoderBitrate(for: accepted)
                 // With nobody connected there is nothing to send. Starting
                 // capture here lit the screen-recording indicator for a
@@ -2106,9 +2104,9 @@ final class ClientSession {
         var state = incoming
         // A peer can send any numbers in hostState. Clamp them before they
         // reach the assembler's age arithmetic or the geometry gate.
+        stateLock.lock()
         let previous = effectiveSettings
         state.settings = (try? state.settings.validated()) ?? previous ?? StreamSettings()
-        stateLock.lock()
         let target = (width: state.settings.width, height: state.settings.height)
         let changedSize = effectiveSettings?.width != target.width
             || effectiveSettings?.height != target.height

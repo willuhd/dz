@@ -593,7 +593,6 @@ final class AudioBlockEncoder {
     func reset() {
         lock.lock(); defer { lock.unlock() }
         shards.removeAll()
-        sequence = 0
         lastFrameTime = 0
     }
 

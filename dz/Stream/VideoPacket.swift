@@ -603,6 +603,7 @@ final class FrameAssembler {
             expired.append(nextExpected)
             dropped += 1
             gaps += 1
+            needsKeyframe = true
             nextExpected &+= 1
             gapSince = nil
         }
