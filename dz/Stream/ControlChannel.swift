@@ -36,6 +36,9 @@ final class ControlChannel {
     /// Host side: called with the address a freshly connected client should
     /// receive video at.
     var onConnected: ((String) -> Void)?
+    /// Client side: called when the connection ends or a write fails, so the
+    /// session can rebuild instead of staying alive on a dead channel.
+    var onDisconnect: (() -> Void)?
     /// The numeric IPv4 this outgoing channel was opened to; nil on listeners.
     private(set) var remoteIPv4: String?
 
@@ -279,9 +282,19 @@ final class ControlChannel {
             // Only close if this reader still owns the installed fd; a
             // reconnect may have replaced it while readLoop was returning.
             self.lock.lock()
-            if self.connFd == fd && self.connectionGeneration == generation { self.closeLocked() }
+            let owned = self.connFd == fd && self.connectionGeneration == generation
+            if owned { self.closeLocked() }
             self.lock.unlock()
+            if owned { self.onDisconnect?() }
         }
+    }
+
+    /// Closes only the connected peer, leaving a host listener open. Used by
+    /// the host's client-liveness watchdog.
+    func closeConnection() {
+        lock.lock()
+        closeLocked()
+        lock.unlock()
     }
 
     /// Whether a peer is on the other end right now.
@@ -300,6 +313,7 @@ final class ControlChannel {
     /// Sends one event in the packed form, which is where the bytes went.
     @discardableResult
     func sendPacked(_ event: InputEvent) -> Bool {
+        guard isConnected else { return false }
         let framed = ControlFraming.encode(input: event)
         writeQueue.async { [weak self] in self?.write(framed) }
         return true
@@ -308,6 +322,7 @@ final class ControlChannel {
     /// the per-frame JSON went.
     @discardableResult
     func sendPacked(audio packet: Data) -> Bool {
+        guard isConnected else { return false }
         let framed = ControlFraming.encode(audio: packet)
         writeQueue.async { [weak self] in self?.write(framed) }
         return true
@@ -320,7 +335,7 @@ final class ControlChannel {
     /// form. The default is the JSON form, which is what every version decodes.
     @discardableResult
     func send(clipboard: ClipboardPayload, packed: Bool = false) -> Bool {
-        guard let framed = ControlFraming.encode(clipboard: clipboard, packed: packed) else { return false }
+        guard isConnected, let framed = ControlFraming.encode(clipboard: clipboard, packed: packed) else { return false }
         writeQueue.async { [weak self] in self?.write(framed) }
         return true
     }
@@ -335,7 +350,7 @@ final class ControlChannel {
     @discardableResult
     func send(clipboard: ClipboardPayload, packed: Bool = false,
               then: @escaping (Bool) -> Void) -> Bool {
-        guard let framed = ControlFraming.encode(clipboard: clipboard, packed: packed) else {
+        guard isConnected, let framed = ControlFraming.encode(clipboard: clipboard, packed: packed) else {
             then(false)
             return false
         }
@@ -364,7 +379,7 @@ final class ControlChannel {
     func send(hostAction action: HostAction) -> Bool { enqueue(.hostAction(action)) }
 
     private func enqueue(_ message: ControlMessage) -> Bool {
-        guard let framed = ControlFraming.encode(message) else { return false }
+        guard isConnected, let framed = ControlFraming.encode(message) else { return false }
         writeQueue.async { [weak self] in self?.write(framed) }
         return true
     }
@@ -396,8 +411,10 @@ final class ControlChannel {
             // connection ends here instead.
             NSLog("dz: control write stopped after %d of %d bytes", sent, bytes.count)
             lock.lock()
-            if connFd == original, connectionGeneration == generation { closeLocked() }
+            let closed = connFd == original && connectionGeneration == generation
+            if closed { closeLocked() }
             lock.unlock()
+            if closed { onDisconnect?() }
             then?(false)
             return
         }

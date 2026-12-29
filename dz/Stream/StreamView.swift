@@ -289,6 +289,7 @@ final class StreamView: NSView {
         }
         tornDown = true
         NotificationCenter.default.removeObserver(self)
+        NSWorkspace.shared.notificationCenter.removeObserver(self)
         removeInputTap()
         removeKeyFallback()
         // Never leave a button down or the pointer hidden behind us.
@@ -769,6 +770,25 @@ final class StreamView: NSView {
                                name: NSWindow.didResignKeyNotification, object: window)
             center.addObserver(self, selector: #selector(applicationResignedActive(_:)),
                                name: NSApplication.didResignActiveNotification, object: nil)
+            center.addObserver(self, selector: #selector(applicationDidBecomeActive(_:)),
+                               name: NSApplication.didBecomeActiveNotification, object: nil)
+        }
+        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(applicationDidWake(_:)),
+                                                          name: NSWorkspace.didWakeNotification, object: nil)
+    }
+
+    /// A sleep/wake can invalidate the event tap even though the window and
+    /// session survived. Recreate it so keyboard input does not silently stop.
+    @objc private func applicationDidWake(_ notification: Notification) {
+        removeInputTap()
+        installInputTap()
+        if inputTap == nil { installKeyFallback() }
+    }
+
+    @objc private func applicationDidBecomeActive(_ notification: Notification) {
+        if inputTap == nil {
+            installInputTap()
+            if inputTap == nil { installKeyFallback() }
         }
     }
 

@@ -685,9 +685,11 @@ final class MCPServer: NSObject {
                                           "session": sessionSnapshot,
                                           "stream": StreamProfile.json(profileSnapshot),
                                           "hosts": HostStore.shared.json,
-                                          "displays": displaySnapshot.map {
-                                              ["id": Int($0.id), "name": $0.name, "width": $0.width,
-                                               "height": $0.height, "scale": $0.scale, "main": $0.main] as [String: Any]
+                                          "displays": displaySnapshot.map { d -> [String: Any] in
+                                              var out: [String: Any] = ["id": Int(d.id), "name": d.name, "width": d.width,
+                                                                        "height": d.height, "scale": d.scale, "main": d.main]
+                                              if let refresh = d.refreshRate { out["refreshRate"] = refresh }
+                                              return out
                                           },
                                           "port": Int(port), "url": "http://127.0.0.1:\(port)/mcp", "perms": perms,
                                           "ax": ax, "scr": scr, "sessions": sessions, "apps": apps,

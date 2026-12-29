@@ -45,7 +45,7 @@ final class AV1Decoder {
     /// Packets waiting for room in dav1d. Bounded so a stalled decoder
     /// surfaces as an error and a keyframe request instead of silent loss.
     private var pending: [Data] = []
-    private static let maxPending = 8
+    private static let maxPending = 16
 
     private var pool: CVPixelBufferPool?
     private var pooledWidth = 0

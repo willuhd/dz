@@ -43,9 +43,7 @@ final class AV1Encoder {
     /// Any other allocation that lives until teardown.
     private var allocations: [UnsafeMutableRawPointer] = []
     /// Bounds how far ahead a lookahead encoder is allowed to run.
-    private let maxPendingInputs = 8
-    private var inputBuffer: UnsafeMutableRawPointer?
-    private var inputBufferSize = 0
+    private let maxPendingInputs = 32
     /// Constant bitrate is low delay, and low delay consumes each picture before
     /// returning, which is what makes the shared buffer safe.
     private var isLowDelay: Bool { settings.rateControl == .cbr }
@@ -177,6 +175,11 @@ final class AV1Encoder {
         appliedPreset = self.settings.preset
         cfg.tune = UInt8(max(0, min(2, tune)))
         cfg.screen_content_mode = screenContentMode ? 1 : 0
+        // Two tiles let dav1d decode the picture on two tasks instead of one;
+        // fast_decode is SVT's companion setting for tiled decoding.
+        cfg.tile_columns = self.settings.width >= 1280 ? 2 : 1
+        cfg.tile_rows = 1
+        cfg.fast_decode = 1
         cfg.rate_control_mode = UInt8(self.settings.rateControl == .cbr
                                       ? SVT_AV1_RC_MODE_CBR.rawValue
                                       : SVT_AV1_RC_MODE_VBR.rawValue)
@@ -292,16 +295,10 @@ final class AV1Encoder {
         hdr.initialize(to: EbBufferHeaderType())
         let planes = UnsafeMutablePointer<EbSvtIOFormat>.allocate(capacity: 1)
         planes.initialize(to: EbSvtIOFormat())
-        // Low delay finishes with a picture before returning, so one buffer is
-        // reused and nothing is allocated per frame. Anything else may still be
-        // holding previous pictures, so each frame gets its own.
+        // Low delay finishes with a picture before returning, so SVT reads
+        // the source planes synchronously and no copy is needed. VBR may still
+        // hold previous pictures, so each frame gets its own buffer.
         let reusesBuffer = isLowDelay
-        if reusesBuffer, inputBuffer == nil || inputBufferSize < total {
-            inputBuffer?.deallocate()
-            inputBuffer = UnsafeMutableRawPointer.allocate(byteCount: total, alignment: 64)
-            inputBufferSize = total
-        }
-        guard !reusesBuffer || inputBuffer != nil else { throw EncodeError.setup("no input buffer") }
         if !reusesBuffer, pendingInputs.count >= maxPendingInputs {
             // The encoder is a full lookahead behind, so the frame is dropped
             // rather than queued into unbounded memory.
@@ -309,21 +306,26 @@ final class AV1Encoder {
             planes.deallocate()
             return []
         }
-        let packed = reusesBuffer ? inputBuffer! : UnsafeMutableRawPointer.allocate(byteCount: total, alignment: 64)
-        pendingInputs.append(PendingInput(header: hdr, planes: planes,
-                                          pixels: reusesBuffer ? nil : packed))
+        let packed: UnsafeMutableRawPointer? = reusesBuffer
+            ? nil : UnsafeMutableRawPointer.allocate(byteCount: total, alignment: 64)
+        pendingInputs.append(PendingInput(header: hdr, planes: planes, pixels: packed))
 
         let copyStart = DispatchTime.now().uptimeNanoseconds
-        let base = packed.assumingMemoryBound(to: UInt8.self)
-        base.update(from: luma.assumingMemoryBound(to: UInt8.self), count: yStride * h)
-        let cbBase = base + yStride * h
-        cbBase.update(from: cb.assumingMemoryBound(to: UInt8.self), count: cbStride * chromaRows)
-        let crBase = cbBase + cbStride * chromaRows
-        crBase.update(from: cr.assumingMemoryBound(to: UInt8.self), count: crStride * chromaRows)
-
-        planes.pointee.luma = base
-        planes.pointee.cb = cbBase
-        planes.pointee.cr = crBase
+        if let packed {
+            let base = packed.assumingMemoryBound(to: UInt8.self)
+            base.update(from: luma.assumingMemoryBound(to: UInt8.self), count: yStride * h)
+            let cbBase = base + yStride * h
+            cbBase.update(from: cb.assumingMemoryBound(to: UInt8.self), count: cbStride * chromaRows)
+            let crBase = cbBase + cbStride * chromaRows
+            crBase.update(from: cr.assumingMemoryBound(to: UInt8.self), count: crStride * chromaRows)
+            planes.pointee.luma = base
+            planes.pointee.cb = cbBase
+            planes.pointee.cr = crBase
+        } else {
+            planes.pointee.luma = UnsafeMutablePointer(mutating: luma.assumingMemoryBound(to: UInt8.self))
+            planes.pointee.cb = UnsafeMutablePointer(mutating: cb.assumingMemoryBound(to: UInt8.self))
+            planes.pointee.cr = UnsafeMutablePointer(mutating: cr.assumingMemoryBound(to: UInt8.self))
+        }
         planes.pointee.y_stride = UInt32(yStride)
         planes.pointee.cb_stride = UInt32(cbStride)
         planes.pointee.cr_stride = UInt32(crStride)
@@ -421,6 +423,10 @@ final class AV1Encoder {
     /// a frame is lost, because every frame after a gap references something
     /// that never arrived and fails until a fresh reference point exists.
     private var keyframeRequested = false
+    /// Whether a keyframe request is waiting for the next picture. The host
+    /// uses this to bypass cadence/identical-frame skips so a recovery request
+    /// is not delayed until the screen happens to change.
+    var keyframePending: Bool { keyframeRequested }
     /// Whether the packet last handed out was a keyframe, so it can be proved
     /// that a requested one was actually produced.
     private(set) var lastPacketWasKeyframe = false
@@ -460,7 +466,5 @@ final class AV1Encoder {
             svt_av1_enc_deinit_handle(component)
         }
         releaseAllInputs()
-        inputBuffer?.deallocate()
-        inputBuffer = nil
     }
 }

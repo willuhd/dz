@@ -17,6 +17,7 @@
 
 import Foundation
 import AppKit
+import Darwin
 
 // MARK: - Host
 
@@ -195,7 +196,11 @@ final class HostSession {
     private var clientBinaryAudio = false
     private var windowFrames = 0
     private var lastBytesSent = 0
-    private var lastFrameSignature: UInt64 = 0
+    /// Last luma plane seen by the encoder, for a full-frame change check.
+    /// The old 97-byte sample missed a caret or a single typed glyph, so those
+    /// frames were skipped until something larger changed.
+    private var lastLuma: [UInt8] = []
+    private var lastLumaSize = 0
     /// The newest captured frame waiting for the encoder, and whether the
     /// worker is already running.
     private var pendingFrame: CVPixelBuffer?
@@ -205,6 +210,13 @@ final class HostSession {
     private let heartbeatInterval: TimeInterval = 1.0
     private var lastEncodeAt = Date.distantPast
     private var statsTimer: DispatchSourceTimer?
+    private var heartbeatTimer: DispatchSourceTimer?
+    /// When capture last delivered a sample (including an idle one), so a
+    /// static screen is not mistaken for a dead capture stream.
+    private var lastCaptureAt = Date()
+    private var lastCaptureRestartAt = Date.distantPast
+    /// When the connected client last sent anything on the control channel.
+    private var lastClientActivity = Date()
 
     /// Display geometry from CoreGraphics, which is safe off the main thread.
     /// AppKit's NSScreen is main-thread-only and can be stale while a display
@@ -226,7 +238,8 @@ final class HostSession {
             let scale = bounds.width > 0 ? Double(width) / Double(bounds.width) : 1
             let name = names[id] ?? "Display \(id)"
             return HostDisplay(id: id, name: name, width: width, height: height,
-                               scale: scale, main: CGDisplayIsMain(id) != 0)
+                               scale: scale, main: CGDisplayIsMain(id) != 0,
+                               refreshRate: ScreenSource.refreshRate(for: id))
         }
     }
 
@@ -361,9 +374,13 @@ final class HostSession {
             ) { [weak self] _ in self?.scheduleDisplayReconfigure() }
         }
         let channel = try ControlChannel.listen(port: controlPort)
+        channel.keepalive = true
         control = channel
         channel.onMessage = { [weak self] message in
             guard let self else { return }
+            self.stateLock.lock()
+            self.lastClientActivity = Date()
+            self.stateLock.unlock()
             switch message {
             case .input(let event):
                 // The mapping's rectangle is read here, on the thread that
@@ -429,6 +446,20 @@ final class HostSession {
                 self.sender = created
                 self.peerAddress = peer
                 self.senderLock.unlock()
+                // Counters are per client connection: a new client starts its
+                // own received count at zero, so leaving the host's cumulative
+                // total in place made a healthy reconnect read as ~98% loss.
+                self.stateLock.lock()
+                self.packetsSent = 0
+                self.bytesSent = 0
+                self.framesSent = 0
+                self.windowFrames = 0
+                self.lastBytesSent = 0
+                self.measuredFps = 0
+                self.measuredMbps = 0
+                self.lastClientActivity = Date()
+                self.lastCaptureAt = Date()
+                self.stateLock.unlock()
                 _ = self.control?.send(hostState: self.state)
                 NSLog("dz: client connected from %@", peer)
             } catch {
@@ -497,9 +528,31 @@ final class HostSession {
             // The same tick, the same second: whether the audio path the panel
             // was told about is real. Nothing else looks, and nothing else can.
             self.judgeAudioPath()
+            // A client that slept or vanished without a FIN keeps the host
+            // capturing and encoding for nobody. Link reports and pings arrive
+            // every second while it is alive; silence for this long is a dead
+            // connection, not a quiet one.
+            self.stateLock.lock()
+            let clientAge = Date().timeIntervalSince(self.lastClientActivity)
+            self.stateLock.unlock()
+            if self.currentSender() != nil, clientAge > 8 {
+                NSLog("dz: client silent for %.1fs; closing control connection", clientAge)
+                channel.closeConnection()
+            }
+            // Host stats are read from the panel; without this tick the host's
+            // own rows froze after the first render.
+            self.onStateChange?()
         }
         timer.resume()
         statsTimer = timer
+        let heartbeat = DispatchSource.makeTimerSource(queue: DispatchQueue(label: "dz.host.heartbeat"))
+        heartbeat.schedule(deadline: .now() + 0.5, repeating: 0.5)
+        heartbeat.setEventHandler { [weak self] in
+            guard let self else { return }
+            self.encodeQueue.async { self.heartbeatTick() }
+        }
+        heartbeat.resume()
+        heartbeatTimer = heartbeat
         onStateChange?()
     }
 
@@ -548,6 +601,8 @@ final class HostSession {
             // deinits with a picture outstanding and complains.
             if let encoder { for packet in (try? encoder.finish()) ?? [] { _ = packet } }
             encoder = nil
+            lastLuma.removeAll()
+            lastLumaSize = 0
         }
         // The reset goes on the audio queue: an audio callback may be inside
         // push() right now, and the encoder's own lock would serialise the two
@@ -674,7 +729,8 @@ final class HostSession {
             // pictures still go out and it does not deinit with one outstanding.
             _ = try? self.encoder?.finish()
             self.encoder = replacement
-            self.lastFrameSignature = 0
+            self.lastLuma.removeAll()
+            self.lastLumaSize = 0
             self.lastEncodeAt = .distantPast
             self.lastEncodeMicros = 0
             self.applyPacing(next)
@@ -1084,9 +1140,9 @@ final class HostSession {
         stateLock.lock()
         let refresh = clientDisplayRefreshRate
         stateLock.unlock()
-        if let refresh, refresh > 0 {
-            accepted.frameRate = min(accepted.frameRate, max(30, min(refresh, 240)))
-        }
+        let hostRefresh = display.refreshRate ?? 240
+        let cap = max(30, min(240, min(refresh ?? 240, hostRefresh)))
+        accepted.frameRate = min(accepted.frameRate, cap)
         return accepted
     }
 
@@ -1099,7 +1155,8 @@ final class HostSession {
         let payload = max(1, settings.packetSize - VideoPacket.headerSize)
         let averageBytes = Double(bitrate) / 8 / Double(settings.frameRate)
         let fragments = max(1, Int((averageBytes / Double(payload)).rounded(.up)))
-        return 1.0 / Double(fragments)
+        let blocks = (fragments + FEC.videoBlockSize - 1) / FEC.videoBlockSize
+        return Double(blocks) / Double(fragments)
     }
 
     /// The encoder's starting bitrate, with the profile's parity and the
@@ -1230,8 +1287,10 @@ final class HostSession {
         encoder = nextEncoder
         source = nextSource
         lastEncodeMicros = 0
-        lastFrameSignature = 0
+        lastLuma.removeAll()
+        lastLumaSize = 0
         lastEncodeAt = .distantPast
+        stateLock.lock(); lastCaptureAt = Date(); stateLock.unlock()
         applyPacing(encoderSettings)
         nextSource.onFrame = { [weak self] buffer in
             guard let self else { return }
@@ -1360,21 +1419,24 @@ final class HostSession {
         }
     }
 
-    /// A cheap fingerprint of a frame: every 97th byte of the luma plane, which
-    /// is enough to notice a changing picture and far cheaper than encoding one.
-    static func signature(of buffer: CVPixelBuffer) -> UInt64 {
-        guard CVPixelBufferLockBaseAddress(buffer, .readOnly) == kCVReturnSuccess else { return 0 }
+    /// Whether the luma plane differs from the last one encoded. A full
+    /// comparison catches a caret or a single typed glyph; the old 97-byte
+    /// sample missed them and skipped the frame until something larger moved.
+    private func frameChanged(_ buffer: CVPixelBuffer) -> Bool {
+        guard CVPixelBufferLockBaseAddress(buffer, .readOnly) == kCVReturnSuccess else { return true }
         defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
-        guard let base = CVPixelBufferGetBaseAddressOfPlane(buffer, 0) else { return 0 }
+        guard let base = CVPixelBufferGetBaseAddressOfPlane(buffer, 0) else { return true }
         let bytes = CVPixelBufferGetBytesPerRowOfPlane(buffer, 0) * CVPixelBufferGetHeightOfPlane(buffer, 0)
+        guard bytes > 0 else { return true }
         let pointer = base.assumingMemoryBound(to: UInt8.self)
-        var hash: UInt64 = 0xcbf29ce484222325
-        var index = 0
-        while index < bytes {
-            hash = (hash ^ UInt64(pointer[index])) &* 0x100000001b3
-            index += 97
+        if bytes == lastLumaSize, !lastLuma.isEmpty,
+           lastLuma.withUnsafeBytes({ memcmp($0.baseAddress!, pointer, bytes) == 0 }) {
+            return false
         }
-        return hash
+        if lastLuma.count != bytes { lastLuma = [UInt8](repeating: 0, count: bytes) }
+        lastLuma.withUnsafeMutableBytes { memcpy($0.baseAddress!, pointer, bytes) }
+        lastLumaSize = bytes
+        return true
     }
 
     /// Hands the newest captured frame to the encoder worker.
@@ -1389,6 +1451,7 @@ final class HostSession {
         stateLock.lock()
         pendingFrame = buffer
         pendingGeneration = generation
+        lastCaptureAt = Date()
         let start = !draining
         if start { draining = true }
         stateLock.unlock()
@@ -1411,6 +1474,35 @@ final class HostSession {
         }
     }
 
+    /// Keeps the stream alive on a still screen and notices a capture stream
+    /// that stopped delivering without calling its delegate.
+    private func heartbeatTick() {
+        stateLock.lock()
+        let active = configured && running
+        let generation = captureGeneration
+        let sinceEncode = Date().timeIntervalSince(lastEncodeAt)
+        let fallbackAge = Date().timeIntervalSince(lastCaptureAt)
+        let restartDue = Date().timeIntervalSince(lastCaptureRestartAt) > 5
+        stateLock.unlock()
+        guard active, currentSender() != nil else { return }
+        let captureAge = source?.activityAge() ?? fallbackAge
+        if captureAge > 3, restartDue {
+            stateLock.lock(); lastCaptureRestartAt = Date(); stateLock.unlock()
+            NSLog("dz: capture silent for %.1fs; restarting", captureAge)
+            restartCapture(generation)
+            return
+        }
+        if sinceEncode >= heartbeatInterval, let buffer = source?.latestFrame() {
+            pipeline(buffer, generation: generation)
+        }
+    }
+
+    /// A display wake can leave ScreenCaptureKit and the encoder stale even
+    /// when the sockets survived; rebuild the pipeline if a client is waiting.
+    func handleWake() {
+        acceptConfiguration(nil)
+    }
+
     private func pipeline(_ buffer: CVPixelBuffer, generation: UInt64) {
         stateLock.lock()
         let active = configured && captureGeneration == generation
@@ -1420,6 +1512,7 @@ final class HostSession {
                                                    adaptive: currentSettings.adaptive)
         stateLock.unlock()
         guard active, currentSender() != nil, let currentEncoder else { return }
+        let keyframePending = currentEncoder.keyframePending
         pacer?.retune(frameRate: Double(targetFps))
 
         // A wire more than a frame interval behind cannot take another picture:
@@ -1432,7 +1525,7 @@ final class HostSession {
         // a round trip, the exact cost the pacer exists to remove. Skipping the
         // capture instead leaves the chain intact and the next picture is the
         // freshest one.
-        if pacer?.isBusy == true {
+        if !keyframePending, pacer?.isBusy == true {
             stateLock.lock(); framesSkipped += 1; skippedBusy += 1; stateLock.unlock()
             return
         }
@@ -1443,7 +1536,7 @@ final class HostSession {
         // was dropped and the next one arrived a hair late, which removes
         // frames from otherwise steady motion and reads as judder.
         let slack = interval > 2000 ? interval - 2000 : interval / 2
-        if lastEncodeMicros != 0, nowMicros &- lastEncodeMicros < slack {
+        if !keyframePending, lastEncodeMicros != 0, nowMicros &- lastEncodeMicros < slack {
             stateLock.lock(); framesSkipped += 1; skippedCadence += 1; stateLock.unlock()
             return
         }
@@ -1455,13 +1548,12 @@ final class HostSession {
         // able to tell "nothing has changed" from "the video path is dead", and
         // the only way it can is if the host keeps sending at a known floor. One
         // frame a second is the floor.
-        let signature = Self.signature(of: buffer)
+        let changed = frameChanged(buffer)
         let sinceLast = Date().timeIntervalSince(lastEncodeAt)
-        if signature == lastFrameSignature, sinceLast < heartbeatInterval {
+        if !keyframePending, !changed, sinceLast < heartbeatInterval {
             stateLock.lock(); framesSkipped += 1; skippedIdentical += 1; stateLock.unlock()
             return
         }
-        lastFrameSignature = signature
         lastEncodeAt = Date()
 
         lastEncodeMicros = nowMicros
@@ -1491,6 +1583,14 @@ final class HostSession {
                                                           keyframe: keyframe,
                                                           mtu: currentSettings.packetSize,
                                                           parityOverhead: parity)
+                // Price the parity this frame actually carries, not the
+                // nominal ratio: ceil/min-1 rounding and the block split make
+                // the two differ, and the pacer was budgeting for the wrong
+                // wire rate on every frame.
+                let parityPackets = fragments.filter { $0.isParity }.count
+                let dataPackets = fragments.count - parityPackets
+                let actualOverhead = dataPackets > 0 ? Double(parityPackets) / Double(dataPackets) : 0
+                pacer?.retune(parity: actualOverhead)
                 // Every frame goes through the pacer, keyframes included.
                 // A keyframe is exempt nowhere: being "already a burst" is the
                 // reason it needs shaping rather than the reason it does not.
@@ -1504,11 +1604,10 @@ final class HostSession {
                     // No profile to pace against: the frame goes as it is, and
                     // the readout is counted here because there is no pacer to
                     // count it.
-                    sender.send(fragments)
-                    let wireBytes = fragments.reduce(0) { $0 + VideoPacket.headerSize + $1.payload.count }
+                    let sent = sender.send(fragments)
                     stateLock.lock()
-                    packetsSent += fragments.count
-                    bytesSent += wireBytes
+                    packetsSent += sent.packets
+                    bytesSent += sent.bytes
                     stateLock.unlock()
                 }
                 // Otherwise packetsSent and bytesSent are counted by the pacer
@@ -1545,6 +1644,8 @@ final class HostSession {
         clipboard.stop()
         statsTimer?.cancel()
         statsTimer = nil
+        heartbeatTimer?.cancel()
+        heartbeatTimer = nil
         injector.reset()
         encodeQueue.sync {
             audioSource?.stop()
@@ -1667,6 +1768,14 @@ final class ClientSession {
     private let clipboardStream: ClipboardStream?
     private var assembler: FrameAssembler
     private let control: ControlChannel
+    /// Called once when the control channel dies, so SessionController can
+    /// rebuild the session instead of leaving a dead client on screen.
+    var onDisconnect: (() -> Void)?
+    private var disconnectNotified = false
+    /// When the host last sent anything on the control channel. RTT pings and
+    /// host stats arrive at least once a second while the link is alive.
+    private var lastHostActivity = Date()
+    private var lastReconfigureAt = Date.distantPast
     private let receiveQueue = DispatchQueue(label: "dz.receive", qos: .userInteractive)
     private let display = try? DisplayConverter()
     private let clipboard: ClipboardSync
@@ -1690,7 +1799,7 @@ final class ClientSession {
     private var linkReportTimer: DispatchSourceTimer?
     /// Last counters sent to the host.
     private var reportedCounters: (received: Int, dataReceived: Int, recovered: Int, dropped: Int,
-                                    malformed: Int, resets: Int, erased: Int, released: Int)?
+                                    malformed: Int, resets: Int, erased: Int, released: Int, gated: Int)?
     /// Last presentation counters sent to the host: frames the client
     /// coalesced and frames the display actually presented.
     private var reportedFrames: (coalesced: Int, presented: Int)?
@@ -1858,6 +1967,7 @@ final class ClientSession {
         self.control = channel
         self.view = StreamView(frame: NSRect(x: 0, y: 0, width: self.requestedSettings.width,
                                              height: self.requestedSettings.height))
+        channel.onDisconnect = { [weak self] in self?.handleControlDisconnect() }
 
         view.onInput = { [weak self] event in
             self?.coalescer.submit(event)
@@ -1870,6 +1980,9 @@ final class ClientSession {
         coalescer.send = { [weak self] event in self?.sendInput(event) }
         control.onMessage = { [weak self] message in
             guard let self else { return }
+            self.stateLock.lock()
+            self.lastHostActivity = Date()
+            self.stateLock.unlock()
             switch message {
             case .stats(let stats):
                 self.stateLock.lock(); self.hostStats = stats; self.stateLock.unlock()
@@ -1913,10 +2026,16 @@ final class ClientSession {
             guard let self else { return }
             self.stateLock.lock()
             let answers = self.hostState?.rtt == true
+            let alive = self.running
+            let silent = Date().timeIntervalSince(self.lastHostActivity)
             self.pingSeq &+= 1
             let probe = RttProbe(seq: self.pingSeq,
                                  clientMicros: DispatchTime.now().uptimeNanoseconds / 1000)
             self.stateLock.unlock()
+            if alive, silent > 5 {
+                self.handleControlDisconnect()
+                return
+            }
             guard answers else { return }
             _ = self.control.send(ping: probe)
         }
@@ -1981,11 +2100,12 @@ final class ClientSession {
         // socket, and its liveness window - which is one second long - read
         // that second as a stall and closed a socket that had dropped
         // nothing.
+        let gated = snapshot.gated
         let last = reportedCounters ?? (received: 0, dataReceived: 0, recovered: 0, dropped: 0,
-                                        malformed: 0, resets: 0, erased: 0, released: 0)
+                                        malformed: 0, resets: 0, erased: 0, released: 0, gated: 0)
         let lastAudio = reportedAudio ?? (received: 0, recovered: 0, underruns: 0, late: 0)
         reportedAudio = (audio.received, audio.recovered, audio.underruns, audio.late)
-        reportedCounters = (received, dataReceived, recovered, dropped, malformed, resets, erased, released)
+        reportedCounters = (received, dataReceived, recovered, dropped, malformed, resets, erased, released, gated)
         let lastFrames = reportedFrames ?? (coalesced: 0, presented: 0)
         reportedFrames = (coalesced, presented)
         // A rebuild replaces the assembler, so its counters restart at
@@ -2008,6 +2128,7 @@ final class ClientSession {
         report.audioLate = delta(audio.late, lastAudio.late)
         report.coalesced = delta(coalesced, lastFrames.coalesced)
         report.presented = delta(presented, lastFrames.presented)
+        report.gated = delta(gated, last.gated)
         // A report is only meaningful once the host has told us what it is
         // sending; before that there is nothing to compare it against.
         if hostStats != nil { _ = control.send(link: report) }
@@ -2083,7 +2204,7 @@ final class ClientSession {
     }
 
     private static func age(for settings: StreamSettings) -> Double {
-        max(0.25, Double(settings.jitterFrames) / Double(max(1, settings.frameRate)) * 2)
+        max(0.05, Double(settings.jitterFrames) / Double(max(1, settings.frameRate)) * 2)
     }
 
     /// The session's one clock for the frame path: this Mac's uptime in
@@ -2098,6 +2219,19 @@ final class ClientSession {
 
     private func notifyChanged() {
         DispatchQueue.main.async { [weak self] in self?.onStateChange?() }
+    }
+
+    /// The control channel died or went silent. Notify once; SessionController
+    /// tears the session down and reconnects with the saved address/settings.
+    private func handleControlDisconnect() {
+        stateLock.lock()
+        guard running, !disconnectNotified else { stateLock.unlock(); return }
+        disconnectNotified = true
+        stateLock.unlock()
+        DispatchQueue.main.async { [weak self] in
+            self?.view.setStatus("Connection lost — reconnecting…")
+            self?.onDisconnect?()
+        }
     }
 
     private func acceptHostState(_ incoming: HostSessionState) {
@@ -2136,6 +2270,14 @@ final class ClientSession {
             hostStateReady.signal()
         }
         stateLock.unlock()
+        // A host that lost capture or was rebuilt reports configured=false.
+        // Re-send the profile so it can rebuild without waiting for the user
+        // to stop and reconnect; throttle so a permanently failing capture
+        // does not turn into a configure storm.
+        if !state.configured, Date().timeIntervalSince(lastReconfigureAt) > 2 {
+            lastReconfigureAt = Date()
+            _ = control.send(configure: requestedSettings)
+        }
         if let error = state.error {
             DispatchQueue.main.async { [weak view] in view?.setStatus(error) }
         }
@@ -2207,7 +2349,13 @@ final class ClientSession {
 
     func start() {
         view.setStatus("Connecting...")
-        stateLock.lock(); running = true; loopRunning = true; stateLock.unlock()
+        stateLock.lock()
+        running = true
+        loopRunning = true
+        disconnectNotified = false
+        lastHostActivity = Date()
+        stateLock.unlock()
+        control.enableKeepalive()
         // What this client can read, before anything is asked of the host. The
         // audio socket and the clipboard port are offered only when they
         // actually bound, so a host that takes up either offer is sending to
@@ -2229,7 +2377,10 @@ final class ClientSession {
                 while true {
                     self.stateLock.lock(); let alive = self.running; self.stateLock.unlock()
                     guard alive else { return }
-                    do { try clipboardStream.acceptAndRead() } catch { return }
+                    do { try clipboardStream.acceptAndRead() } catch {
+                        if !alive { return }
+                        usleep(100_000)
+                    }
                 }
             }
         }
@@ -2272,6 +2423,7 @@ final class ClientSession {
             guard let packet = receiver.receive(timeout: 0.2) else {
                 assembler.expireStale()
                 while let ready = assembler.pull() { decodeInOrder(ready) }
+                syncAssemblerGap()
                 captureLinkSnapshot()
                 // Nothing on the video socket at all: this is the case the
                 // heartbeat exists to make meaningful.
@@ -2293,6 +2445,7 @@ final class ClientSession {
             stateLock.unlock()
             decodeInOrder(assembler.ingest(packet))
             while let ready = assembler.pull() { decodeInOrder(ready) }
+            syncAssemblerGap()
             captureLinkSnapshot()
             // Expiry used to happen only when no packet arrived, so on a lossy
             // link with a steady flow a frame that never completed blocked
@@ -2476,6 +2629,22 @@ final class ClientSession {
         }
     }
 
+    /// The assembler can enter the keyframe gate while dropping gated deltas
+    /// and return no frame, so decodeInOrder never sees it. Arm the client's
+    /// gate and ask for a keyframe here instead of waiting 1.6 s for the
+    /// stall watchdog.
+    private func syncAssemblerGap() {
+        guard assembler.waitingForKeyframe else { return }
+        stateLock.lock()
+        let already = awaitingKeyframe
+        if !already {
+            awaitingKeyframe = true
+            awaitingSince = Date()
+        }
+        stateLock.unlock()
+        if !already { requestFreshFrame() }
+    }
+
     /// One frame, in the order the assembler released it.
     private func decodeInOrder(_ whole: Data?) {
         guard let whole else { return }
@@ -2631,6 +2800,7 @@ final class ClientSession {
         rttTimer = nil
         stateLock.lock()
         running = false
+        disconnectNotified = true
         let wasRunning = loopRunning
         loopRunning = false
         let wasAudio = audioLoopRunning

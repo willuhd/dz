@@ -73,6 +73,12 @@ final class ScreenSource: NSObject, SCStreamOutput, SCStreamDelegate {
     /// The configuration the running stream was built with, so a cursor
     /// visibility change can be applied without rebuilding capture.
     private var configuration: SCStreamConfiguration?
+    /// The last complete picture, so the host can encode a heartbeat on a
+    /// still screen even when ScreenCaptureKit sends only idle frames.
+    private var lastFrame: CVPixelBuffer?
+    /// When any sample (including an idle one) last arrived. A static screen
+    /// is not a stalled capture stream.
+    private var lastActivityAt = Date()
     private var cursorUpdate: Task<Void, Never>?
     private var generation: UInt64 = 0
     private var stopped = false
@@ -99,6 +105,18 @@ final class ScreenSource: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     var capturingDisplay: CGDirectDisplayID { displayID }
+
+    /// The newest complete picture, for the host's heartbeat.
+    func latestFrame() -> CVPixelBuffer? {
+        streamLock.lock(); defer { streamLock.unlock() }
+        return lastFrame
+    }
+
+    /// How long since any sample arrived, idle included.
+    func activityAge() -> TimeInterval {
+        streamLock.lock(); defer { streamLock.unlock() }
+        return Date().timeIntervalSince(lastActivityAt)
+    }
 
     /// Takes the stream out of the way and returns it, so exactly one caller
     /// can stop a given stream however many of them ask.
@@ -202,6 +220,10 @@ final class ScreenSource: NSObject, SCStreamOutput, SCStreamDelegate {
         // The delegate is this object: with nil, ScreenCaptureKit has nobody to
         // tell when it stops, so a revoked permission or a sleeping display
         // looked exactly like a static screen.
+        // SCStream copies its configuration at init; setting showsCursor
+        // afterwards left the default (true) in force, so the host cursor was
+        // captured in free mode while the client drew its own.
+        config.showsCursor = showsCursor
         let stream = SCStream(filter: filter, configuration: config, delegate: self)
         do {
             try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
@@ -213,9 +235,9 @@ final class ScreenSource: NSObject, SCStreamOutput, SCStreamDelegate {
         streamLock.lock()
         let stillWantedAtPublish = !stopped && generation == mine
         if stillWantedAtPublish {
-            config.showsCursor = showsCursor
             configuration = config
             self.stream = stream
+            lastActivityAt = Date()
         }
         streamLock.unlock()
         guard stillWantedAtPublish else {
@@ -255,6 +277,7 @@ final class ScreenSource: NSObject, SCStreamOutput, SCStreamDelegate {
         let running = stream
         stream = nil
         configuration = nil
+        lastFrame = nil
         streamLock.unlock()
         guard let running else { return }
         Task { try? await running.stopCapture() }
@@ -267,10 +290,12 @@ final class ScreenSource: NSObject, SCStreamOutput, SCStreamDelegate {
         guard type == .screen, sampleBuffer.isValid else { return }
         streamLock.lock()
         let current = self.stream
+        if current === stream { lastActivityAt = Date() }
         streamLock.unlock()
         guard current === stream else { return }
         // .idle means the screen did not change; sending it again would spend
-        // bits on a picture the client already has.
+        // bits on a picture the client already has. The host's heartbeat timer
+        // still needs the last complete picture, so keep it here.
         if let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false)
             as? [[SCStreamFrameInfo: Any]],
            let raw = attachments.first?[.status] as? Int,
@@ -279,6 +304,9 @@ final class ScreenSource: NSObject, SCStreamOutput, SCStreamDelegate {
             return
         }
         guard let buffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+        streamLock.lock()
+        if self.stream === stream { lastFrame = buffer }
+        streamLock.unlock()
         onFrame?(buffer)
     }
 

@@ -109,6 +109,13 @@ struct FEC {
     /// stride between blocks' parity fragment indices on the wire.
     static let blockSize = 255
 
+    /// Data fragments per video FEC block. A 255-data block leaves room for
+    /// only one parity shard, so a large keyframe split into 255-fragment
+    /// blocks was protected at ~1% even when the controller asked for 10% or
+    /// 50%. 128 leaves 128 parity shards of room, so every requested ratio up
+    /// to 100% is expressible while the GF(256) block limit is still met.
+    static let videoBlockSize = 128
+
     /// Parity blocks for a frame.
     ///
     /// The ratio is not a setting any more, it is a measurement: the session

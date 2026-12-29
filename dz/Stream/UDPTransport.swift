@@ -53,22 +53,36 @@ final class VideoSender {
         }
     }
 
-    func send(_ packet: VideoPacket) {
+    @discardableResult
+    func send(_ packet: VideoPacket) -> Bool {
         lock.lock(); defer { lock.unlock() }
-        guard fd >= 0 else { return }
+        guard fd >= 0 else { return false }
         let datagram = packet.encoded()
+        var written = -1
         datagram.withUnsafeBytes { raw in
             guard let base = raw.baseAddress else { return }
             var addr = to
             withUnsafePointer(to: &addr) { addrPtr in
                 addrPtr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
-                    _ = sendto(fd, base, datagram.count, 0, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
+                    written = sendto(fd, base, datagram.count, 0, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
                 }
             }
         }
+        return written == datagram.count
     }
 
-    func send(_ packets: [VideoPacket]) { for packet in packets { send(packet) } }
+    /// Sends a batch and reports what the kernel actually took, so the host's
+    /// counters do not claim datagrams that failed in sendto.
+    @discardableResult
+    func send(_ packets: [VideoPacket]) -> (packets: Int, bytes: Int) {
+        var sentPackets = 0
+        var sentBytes = 0
+        for packet in packets where send(packet) {
+            sentPackets += 1
+            sentBytes += VideoPacket.headerSize + packet.payload.count
+        }
+        return (sentPackets, sentBytes)
+    }
 
     func close() {
         lock.lock(); defer { lock.unlock() }

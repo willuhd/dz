@@ -39,10 +39,12 @@ enum StreamProfile {
         s.width = 1920
         s.height = 1080
         s.frameRate = 60
-        s.bitrate = 8_000_000
+        s.bitrate = 12_000_000
         // Pinned: the number is the user's until they say otherwise.
         s.adaptive = false
-        s.resolutionScale = 1.0
+        // Half the panel, not native: 1.0 on a 5K display at 8 Mbps was
+        // ~0.009 bits/pixel/frame and made software AV1 blur moving text.
+        s.resolutionScale = 0.5
         s.preset = 10
         s.rateControl = .cbr
         s.fecOverhead = 0.1

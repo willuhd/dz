@@ -46,6 +46,9 @@ struct HostDisplay: Codable, Equatable {
     var height: Int
     var scale: Double
     var main: Bool
+    /// The display's refresh rate, when CoreGraphics reports one. The client
+    /// uses it with its own panel's rate to cap the frame-rate control.
+    var refreshRate: Int? = nil
 }
 
 /// Everything the client needs to know about the host before it chooses a
@@ -167,8 +170,10 @@ extension HostSessionState {
             "configured": configured,
             "settings": StreamProfile.json(settings),
             "displays": displays.map {
-                ["id": Int($0.id), "name": $0.name, "width": $0.width,
-                 "height": $0.height, "scale": $0.scale, "main": $0.main] as [String: Any]
+                var d: [String: Any] = ["id": Int($0.id), "name": $0.name, "width": $0.width,
+                                        "height": $0.height, "scale": $0.scale, "main": $0.main]
+                if let refresh = $0.refreshRate { d["refreshRate"] = refresh }
+                return d
             },
         ]
         if let error { out["error"] = error }
@@ -223,6 +228,10 @@ struct LinkReport: Codable, Equatable {
     /// tell a client-side presentation bottleneck from a link problem.
     var coalesced: UInt32? = nil
     var presented: UInt32? = nil
+    /// Frames the client gated because their reference chain was already
+    /// broken. They are client-side recovery, not link loss, and must not be
+    /// charged to the congestion controller as lost frames.
+    var gated: UInt32? = nil
 }
 
 /// What the client can read, said once so the host does not have to guess.

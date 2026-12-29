@@ -294,9 +294,10 @@ final class Pacer {
                 guard waitUntil(due, generation: generation) else { break }
             }
             guard isCurrent(generation) else { break }
-            sender.send(fragment)
-            sentPackets += 1
-            sentBytes += size
+            if sender.send(fragment) {
+                sentPackets += 1
+                sentBytes += size
+            }
         }
         if sentPackets > 0 { onSent?(sentPackets, sentBytes) }
     }

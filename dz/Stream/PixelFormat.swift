@@ -97,7 +97,7 @@ final class I420Converter {
 final class DisplayConverter {
     private let inner: PixelTransferConverter
     init() throws {
-        inner = try PixelTransferConverter(pixelFormat: kCVPixelFormatType_32BGRA, realTime: false)
+        inner = try PixelTransferConverter(pixelFormat: kCVPixelFormatType_32BGRA, realTime: true)
     }
     func convert(_ source: CVPixelBuffer) throws -> CVPixelBuffer { try inner.convert(source) }
 }

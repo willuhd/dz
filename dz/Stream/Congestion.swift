@@ -114,30 +114,41 @@ final class Congestion {
             hasMeasurement = false
             return
         }
+        // A window with no data fragments, no dropped frames and nothing
+        // released is a dead link or a completely idle one, not a clean link.
+        // Treating it as clean relaxed parity and rate while nothing arrived.
+        let received = Double(report.dataReceived ?? report.received)
+        let dropped = Double(report.dropped)
+        let shown = Double(released)
+        guard received > 0 || dropped > 0 || shown > 0 else { return }
         hasMeasurement = true
 
         // `received` counts every parsed datagram, including parity. Dividing
         // lost data by that under-reads loss as redundancy rises. New peers
         // send the unique data-fragment count; old peers keep the old field.
-        let received = Double(report.dataReceived ?? report.received)
         let lost = Double(erased)
         let observedFragmentLoss = (received + lost) > 0 ? lost / (received + lost) : 0
         // About a two window half life: long enough that one burst does not
         // define the link, short enough to follow a link that changes.
         fragmentLoss = fragmentLoss * (1 - Self.alpha) + observedFragmentLoss * Self.alpha
 
-        let dropped = Double(report.dropped)
-        let shown = Double(released)
-        let observedFrameLoss = (dropped + shown) > 0 ? dropped / (dropped + shown) : 0
+        // Frames gated because their reference chain was already broken are
+        // client-side recovery, not link loss. Charging them to the link made
+        // one lost frame look like a 100% frame-loss window and crushed the
+        // rate for the next several seconds.
+        let gated = Double(report.gated ?? 0)
+        let linkDropped = max(0, dropped - gated)
+        let observedFrameLoss = (linkDropped + shown) > 0 ? linkDropped / (linkDropped + shown) : 0
         frameLoss = frameLoss * (1 - Self.alpha) + observedFrameLoss * Self.alpha
 
         // The search. The comparison is against a rate, not against a single
         // event: one frame lost out of a thousand in a window is exactly the
-        // target, and must not push the multiple up.
-        if dropped > 0, observedFrameLoss > Self.targetFrameLoss {
+        // target, and must not push the multiple up. A window at or below the
+        // target is clean enough to relax, even if it carried a rare drop.
+        if linkDropped > 0, observedFrameLoss > Self.targetFrameLoss {
             safety = min(Self.safetyCeiling, safety * 1.25)
             cleanWindows = 0
-        } else if dropped == 0 {
+        } else if observedFrameLoss <= Self.targetFrameLoss {
             cleanWindows += 1
             if cleanWindows >= 3 {
                 safety = max(Self.safetyFloor, safety * 0.85)
@@ -182,7 +193,7 @@ final class Congestion {
                 bitrateScale = max(Self.minimumBitrateScale, bitrateScale * 0.95)
             }
             raiseWindows = 0
-        } else if dropped == 0 {
+        } else {
             if presentationPressure {
                 raiseWindows = 0
             } else {
@@ -196,8 +207,6 @@ final class Congestion {
                     raiseWindows = 0
                 }
             }
-        } else {
-            raiseWindows = 0
         }
     }
 

@@ -44,6 +44,29 @@ final class SessionController: NSObject {
     private(set) var activeHostID: String?
     private(set) var activeProfileName: String?
     private(set) var hostState: HostSessionState?
+    /// The address and profile of the current client session, kept so a
+    /// dropped control channel can be rebuilt without asking the user.
+    private var activeAddress: String?
+    private var activeSettings: StreamSettings?
+    private var reconnectWorkItem: DispatchWorkItem?
+    private var reconnectAttempt = 0
+    private var reconnecting = false
+    private var isStopping = false
+    private var wakeObservers: [NSObjectProtocol] = []
+
+    override init() {
+        super.init()
+        let center = NSWorkspace.shared.notificationCenter
+        for name in [NSWorkspace.didWakeNotification, NSWorkspace.screensDidWakeNotification] {
+            wakeObservers.append(center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                self?.handleWake()
+            })
+        }
+    }
+
+    deinit {
+        for observer in wakeObservers { NSWorkspace.shared.notificationCenter.removeObserver(observer) }
+    }
 
     /// Called when a session starts or stops so the menubar can update.
     var onChange: (() -> Void)?
@@ -62,6 +85,10 @@ final class SessionController: NSObject {
     var snapshot: [String: Any] {
         var out: [String: Any] = ["role": role?.rawValue ?? "idle", "status": status]
         if let lastError { out["error"] = lastError }
+        out["reconnecting"] = reconnecting
+        if let screen = window?.screen ?? NSScreen.main {
+            out["clientRefreshRate"] = screen.maximumFramesPerSecond
+        }
         if let sessionSettings { out["settings"] = StreamProfile.json(sessionSettings) }
         if let activeHostID { out["hostId"] = activeHostID }
         if let activeProfileName { out["profileName"] = activeProfileName }
@@ -203,10 +230,23 @@ final class SessionController: NSObject {
 
     func connect(to address: String, settings: StreamSettings,
                  hostID: String? = nil, profileName: String? = nil) {
+        connectInternal(to: address, settings: settings, hostID: hostID,
+                        profileName: profileName, reconnecting: false)
+    }
+
+    private func connectInternal(to address: String, settings: StreamSettings,
+                                 hostID: String?, profileName: String?,
+                                 reconnecting: Bool) {
         guard role == nil else { return }
+        reconnectWorkItem?.cancel()
+        reconnectWorkItem = nil
+        self.reconnecting = reconnecting
+        isStopping = false
         lastError = nil
         activeHostID = hostID
         activeProfileName = profileName
+        activeAddress = address
+        activeSettings = settings
         hostState = nil
         if let hostID { HostStore.shared.touch(hostID) }
         guard !address.trimmingCharacters(in: .whitespaces).isEmpty else {
@@ -241,7 +281,11 @@ final class SessionController: NSObject {
                     guard let self, self.sessionGeneration == generation else { return }
                     self.activeHostID = nil
                     self.activeProfileName = nil
-                    self.present(error, title: "Could not connect")
+                    if self.reconnecting {
+                        self.scheduleReconnect()
+                    } else {
+                        self.present(error, title: "Could not connect")
+                    }
                 }
             }
         }
@@ -304,6 +348,12 @@ final class SessionController: NSObject {
             }
             client = session
             role = .client
+            reconnecting = false
+            reconnectAttempt = 0
+            session.onDisconnect = { [weak self, weak session] in
+                guard let self, let session, self.client === session else { return }
+                self.clientLostConnection()
+            }
             startStatsWatch(client: session)
             session.beginReading()
             let generation = sessionGeneration
@@ -561,7 +611,49 @@ final class SessionController: NSObject {
         statsTimer = timer
     }
 
+    /// The client's control channel died or went silent. Rebuild the session
+    /// with the address and profile it was using, backing off on repeated
+    /// failures so a host that is still asleep is not hammered.
+    private func clientLostConnection() {
+        guard role == .client, !isStopping else { return }
+        scheduleReconnect()
+    }
+
+    private func scheduleReconnect() {
+        guard activeAddress != nil, activeSettings != nil else { return }
+        reconnectWorkItem?.cancel()
+        reconnecting = true
+        let delay = min(5.0, 0.5 * pow(2.0, Double(reconnectAttempt)))
+        reconnectAttempt += 1
+        let work = DispatchWorkItem { [weak self] in self?.reconnectClient() }
+        reconnectWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+        onChange?()
+    }
+
+    private func reconnectClient() {
+        guard let address = activeAddress, let settings = activeSettings else { return }
+        let hostID = activeHostID
+        let profileName = activeProfileName
+        stop()
+        connectInternal(to: address, settings: settings, hostID: hostID,
+                        profileName: profileName, reconnecting: true)
+    }
+
+    private func handleWake() {
+        if role == .client {
+            clientLostConnection()
+        } else if role == .host {
+            host?.handleWake()
+        }
+    }
+
     func stop(wait: Bool = false) {
+        isStopping = true
+        reconnecting = false
+        reconnectAttempt = 0
+        reconnectWorkItem?.cancel()
+        reconnectWorkItem = nil
         sessionGeneration &+= 1
         statsTimer?.cancel()
         statsTimer = nil
@@ -572,6 +664,8 @@ final class SessionController: NSObject {
         role = nil
         activeHostID = nil
         activeProfileName = nil
+        activeAddress = nil
+        activeSettings = nil
         hostState = nil
         currentStreamSize = NSSize(width: 16, height: 16)
         if !windowIsClosing {

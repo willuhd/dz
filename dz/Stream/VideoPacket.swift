@@ -132,12 +132,13 @@ enum VideoFragmenter {
 
         // GF(256) columns repeat every 255 data fragments, so a single block
         // with more than 255 data fragments is singular. Split the frame into
-        // independent blocks of at most FEC.blockSize data fragments, each
-        // with its own parity. Parity fragment indices are strided by
-        // FEC.blockSize per block: count + blockIndex * FEC.blockSize + j.
-        // For frames of 255 data fragments or fewer this is the old
-        // count + j layout, so the wire format is unchanged for small frames.
-        let blockSize = FEC.blockSize
+        // independent blocks of at most FEC.videoBlockSize data fragments,
+        // each with its own parity. 128 rather than 255 leaves room for the
+        // requested parity ratio: a 255-data block can carry only one parity
+        // shard, which left large keyframes almost unprotected. Parity
+        // fragment indices are strided by FEC.videoBlockSize per block:
+        // count + blockIndex * FEC.videoBlockSize + j.
+        let blockSize = FEC.videoBlockSize
         let blockCount = (count + blockSize - 1) / blockSize
         for blockIndex in 0..<blockCount {
             let start = blockIndex * blockSize
@@ -175,6 +176,7 @@ final class FrameAssembler {
         var count: UInt16
         var totalBytes: UInt32
         var first: UInt64
+        var last: UInt64
         var keyframe: Bool
         var byteCount: Int {
             data.values.reduce(0) { $0 + $1.payload.count } + parity.values.reduce(0) { $0 + $1.count }
@@ -303,22 +305,24 @@ final class FrameAssembler {
                 return nil
             }
             entry = existing
+            entry.last = now
         } else {
             entry = Entry(data: [:], parity: [:], count: packet.fragmentCount,
-                          totalBytes: packet.totalBytes, first: now, keyframe: packet.isKeyframe)
+                          totalBytes: packet.totalBytes, first: now, last: now,
+                          keyframe: packet.isKeyframe)
         }
 
         if packet.isParity {
             // A parity index below the data count is not a parity index at all.
-            // Parity is grouped into independent blocks of FEC.blockSize data
-            // fragments: offset blockIndex * FEC.blockSize + j is shard j of
-            // block blockIndex. Each block has at most 255 parity shards, and
-            // offsets past the last block the declared data count can have are
-            // malformed rather than a reason to keep an unbounded dictionary.
+            // Parity is grouped into independent blocks of FEC.videoBlockSize
+            // data fragments: offset blockIndex * FEC.videoBlockSize + j is
+            // shard j of block blockIndex. Offsets past the last block the
+            // declared data count can have are malformed rather than a reason
+            // to keep an unbounded dictionary.
             guard packet.fragmentIndex >= entry.count else { malformed += 1; return nil }
             let offset = Int(packet.fragmentIndex) - Int(entry.count)
-            let blockCount = (Int(entry.count) + FEC.blockSize - 1) / FEC.blockSize
-            guard offset < blockCount * FEC.blockSize else { malformed += 1; return nil }
+            let blockCount = (Int(entry.count) + FEC.videoBlockSize - 1) / FEC.videoBlockSize
+            guard offset < blockCount * FEC.videoBlockSize else { malformed += 1; return nil }
             let added = packet.payload.count - (entry.parity[offset]?.count ?? 0)
             guard added <= 0 || bufferedBytes + added <= maxBufferedBytes else {
                 malformed += 1
@@ -406,6 +410,7 @@ final class FrameAssembler {
         for stale in pending.keys.filter({ $0 < index }) {
             if let gone = pending.removeValue(forKey: stale) {
                 bufferedBytes -= gone.byteCount
+                erased += Int(gone.count) - gone.data.count
                 dropped += 1
             }
         }
@@ -478,23 +483,23 @@ final class FrameAssembler {
 
     private func recover(_ index: UInt32, _ entry: Entry, missing: Int) -> Data? {
         let count = Int(entry.count)
-        let blockCount = (count + FEC.blockSize - 1) / FEC.blockSize
+        let blockCount = (count + FEC.videoBlockSize - 1) / FEC.videoBlockSize
         // Plan each independent FEC block first: a block can only be rebuilt
         // if it has at least as many parity shards as missing data fragments.
         // Total parity from another block cannot help it.
         var plans: [Int: [Int: Data]] = [:]
         var work = 0
         for blockIndex in 0..<blockCount {
-            let start = blockIndex * FEC.blockSize
-            let end = min(count, start + FEC.blockSize)
+            let start = blockIndex * FEC.videoBlockSize
+            let end = min(count, start + FEC.videoBlockSize)
             var missingInBlock = 0
             for position in start..<end where entry.data[UInt16(position)] == nil {
                 missingInBlock += 1
             }
             guard missingInBlock > 0 else { continue }
             var parity: [Int: Data] = [:]
-            let offsetBase = blockIndex * FEC.blockSize
-            for shard in 0..<FEC.blockSize {
+            let offsetBase = blockIndex * FEC.videoBlockSize
+            for shard in 0..<FEC.videoBlockSize {
                 if let block = entry.parity[offsetBase + shard] { parity[shard] = block }
             }
             guard missingInBlock <= parity.count else { return nil }
@@ -508,8 +513,8 @@ final class FrameAssembler {
 
         var frame = Data()
         for blockIndex in 0..<blockCount {
-            let start = blockIndex * FEC.blockSize
-            let end = min(count, start + FEC.blockSize)
+            let start = blockIndex * FEC.videoBlockSize
+            let end = min(count, start + FEC.videoBlockSize)
             let dataCount = end - start
             if let plan = plans[blockIndex] {
                 var known: [Int: Data] = [:]
@@ -554,6 +559,9 @@ final class FrameAssembler {
     /// This is the video equivalent of reconnecting: used when the picture has
     /// gone quiet in a way that cannot be explained by a still screen.
     func reset() {
+        for entry in pending.values {
+            erased += Int(entry.count) - entry.data.count
+        }
         pending.removeAll()
         ready.removeAll()
         readySince.removeAll()
@@ -576,8 +584,12 @@ final class FrameAssembler {
         var expired: [UInt32] = []
         // Materialised before mutating: removing entries while iterating the
         // dictionary is not safe.
+        // Expire on inactivity, not on the age of the first fragment. A
+        // paced keyframe takes about a second to cross an 8 Mbps link while
+        // its fragments keep arriving; measuring from `first` dropped the
+        // frame at 0.25 s and rejected the rest as stale.
         let stalePending = pending
-            .filter { now &- $0.value.first > maxAgeNanos }
+            .filter { now &- $0.value.last > maxAgeNanos }
             .map { $0.key }
             .sorted()
         for index in stalePending {
