@@ -32,11 +32,6 @@ final class InputInjector {
     private var lastClickPoint = CGPoint.zero
     /// Buttons currently down, so a drag posts the right dragged event type.
     private var heldButtons: Set<UInt32> = []
-    /// Where the left button went down, and whether the pointer has moved far
-    /// enough to be a drag. A click with a pixel of jitter must stay a click:
-    /// WebKit only clears a selection on mouse-up when the pointer did not move.
-    private var mouseDownLocation: CGPoint?
-    private var dragExceeded = false
     private var heldKeys: Set<UInt16> = []
     private var modifiersHeld = false
     /// Fractional relative motion carried between events; macOS delta fields
@@ -109,7 +104,7 @@ final class InputInjector {
             let button = button(for: event.code)
             let down = event.kind == .mouseDown
             if down { heldButtons.insert(button.rawValue) } else { heldButtons.remove(button.rawValue) }
-            var location = event.pointerConfined ? currentCursorLocation() : point(event.x, event.y)
+            let location = event.pointerConfined ? currentCursorLocation() : point(event.x, event.y)
             if down {
                 let now = Date()
                 let close = now.timeIntervalSince(lastClickTime) < NSEvent.doubleClickInterval
@@ -117,14 +112,6 @@ final class InputInjector {
                 clickCount = (close && still) ? min(clickCount + 1, 3) : 1
                 lastClickTime = now
                 lastClickPoint = location
-                if button == .left {
-                    mouseDownLocation = location
-                    dragExceeded = event.pointerConfined
-                }
-            } else if button == .left {
-                if !dragExceeded, let downLocation = mouseDownLocation { location = downLocation }
-                mouseDownLocation = nil
-                dragExceeded = false
             }
             let type: CGEventType
             switch button {
@@ -193,8 +180,6 @@ final class InputInjector {
         clickCount = 1
         lastClickTime = .distantPast
         lastClickPoint = .zero
-        mouseDownLocation = nil
-        dragExceeded = false
         fractionalDX = 0
         fractionalDY = 0
         fractionalScrollX = 0
@@ -211,10 +196,6 @@ final class InputInjector {
             fractionalDX = 0
             fractionalDY = 0
             let location = point(event.x, event.y)
-            if event.kind == .mouseDrag, heldButtons.contains(CGMouseButton.left.rawValue), !dragExceeded {
-                if let down = mouseDownLocation, hypot(location.x - down.x, location.y - down.y) < 2 { return }
-                dragExceeded = true
-            }
             let current = currentCursorLocation()
             let dx = Int64((location.x - current.x).rounded())
             let dy = Int64((location.y - current.y).rounded())
