@@ -2561,6 +2561,10 @@ final class ClientSession {
     /// encoding before a request is made.
     private func considerRecovery() {
         let now = Date()
+        // A keyframe at 4K/5K can take several seconds to cross a paced link.
+        // Resetting while its fragments are still arriving throws it away and
+        // asks for another one, which is the "Reconnecting video…" loop.
+        let assembling = assembler.pendingFrames > 0
         stateLock.lock()
         let idle = now.timeIntervalSince(lastFrameAt)
         let due = now >= nextRecoveryAt
@@ -2572,7 +2576,7 @@ final class ClientSession {
         // A gate that never opens is a dead stream with a polite mask: it is
         // still worth one real reset if the keyframe never comes.
         let gatedFor = awaitingSince.map { now.timeIntervalSince($0) } ?? 0
-        let silent = idle > patience || gatedFor > 2
+        let silent = (idle > patience || gatedFor > 2) && !assembling
         let hostFps = hostStats?.fps ?? 0
         let producing = hostFps > 0.5
         if silent, due, producing {
