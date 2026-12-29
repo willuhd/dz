@@ -44,6 +44,8 @@ final class AV1Encoder {
     private var allocations: [UnsafeMutableRawPointer] = []
     /// Bounds how far ahead a lookahead encoder is allowed to run.
     private let maxPendingInputs = 32
+    private var inputBuffer: UnsafeMutableRawPointer?
+    private var inputBufferSize = 0
     /// Constant bitrate is low delay, and low delay consumes each picture before
     /// returning, which is what makes the shared buffer safe.
     private var isLowDelay: Bool { settings.rateControl == .cbr }
@@ -295,37 +297,37 @@ final class AV1Encoder {
         hdr.initialize(to: EbBufferHeaderType())
         let planes = UnsafeMutablePointer<EbSvtIOFormat>.allocate(capacity: 1)
         planes.initialize(to: EbSvtIOFormat())
-        // Low delay finishes with a picture before returning, so SVT reads
-        // the source planes synchronously and no copy is needed. VBR may still
-        // hold previous pictures, so each frame gets its own buffer.
-        let reusesBuffer = isLowDelay
-        if !reusesBuffer, pendingInputs.count >= maxPendingInputs {
-            // The encoder is a full lookahead behind, so the frame is dropped
-            // rather than queued into unbounded memory.
+        // Low delay finishes with a picture before returning, so one buffer is
+        // reused and nothing is allocated per frame. If a previous picture is
+        // still outstanding (nextPacket returned nil), reuse would overwrite a
+        // buffer SVT may still read, so this frame gets its own allocation.
+        if pendingInputs.count >= maxPendingInputs {
             hdr.deallocate()
             planes.deallocate()
             return []
         }
-        let packed: UnsafeMutableRawPointer? = reusesBuffer
-            ? nil : UnsafeMutableRawPointer.allocate(byteCount: total, alignment: 64)
-        pendingInputs.append(PendingInput(header: hdr, planes: planes, pixels: packed))
+        let reusesBuffer = isLowDelay && pendingInputs.isEmpty
+        if reusesBuffer, inputBuffer == nil || inputBufferSize < total {
+            inputBuffer?.deallocate()
+            inputBuffer = UnsafeMutableRawPointer.allocate(byteCount: total, alignment: 64)
+            inputBufferSize = total
+        }
+        guard !reusesBuffer || inputBuffer != nil else { throw EncodeError.setup("no input buffer") }
+        let packed = reusesBuffer ? inputBuffer! : UnsafeMutableRawPointer.allocate(byteCount: total, alignment: 64)
+        pendingInputs.append(PendingInput(header: hdr, planes: planes,
+                                          pixels: reusesBuffer ? nil : packed))
 
         let copyStart = DispatchTime.now().uptimeNanoseconds
-        if let packed {
-            let base = packed.assumingMemoryBound(to: UInt8.self)
-            base.update(from: luma.assumingMemoryBound(to: UInt8.self), count: yStride * h)
-            let cbBase = base + yStride * h
-            cbBase.update(from: cb.assumingMemoryBound(to: UInt8.self), count: cbStride * chromaRows)
-            let crBase = cbBase + cbStride * chromaRows
-            crBase.update(from: cr.assumingMemoryBound(to: UInt8.self), count: crStride * chromaRows)
-            planes.pointee.luma = base
-            planes.pointee.cb = cbBase
-            planes.pointee.cr = crBase
-        } else {
-            planes.pointee.luma = UnsafeMutablePointer(mutating: luma.assumingMemoryBound(to: UInt8.self))
-            planes.pointee.cb = UnsafeMutablePointer(mutating: cb.assumingMemoryBound(to: UInt8.self))
-            planes.pointee.cr = UnsafeMutablePointer(mutating: cr.assumingMemoryBound(to: UInt8.self))
-        }
+        let base = packed.assumingMemoryBound(to: UInt8.self)
+        base.update(from: luma.assumingMemoryBound(to: UInt8.self), count: yStride * h)
+        let cbBase = base + yStride * h
+        cbBase.update(from: cb.assumingMemoryBound(to: UInt8.self), count: cbStride * chromaRows)
+        let crBase = cbBase + cbStride * chromaRows
+        crBase.update(from: cr.assumingMemoryBound(to: UInt8.self), count: crStride * chromaRows)
+
+        planes.pointee.luma = base
+        planes.pointee.cb = cbBase
+        planes.pointee.cr = crBase
         planes.pointee.y_stride = UInt32(yStride)
         planes.pointee.cb_stride = UInt32(cbStride)
         planes.pointee.cr_stride = UInt32(crStride)
@@ -466,5 +468,7 @@ final class AV1Encoder {
             svt_av1_enc_deinit_handle(component)
         }
         releaseAllInputs()
+        inputBuffer?.deallocate()
+        inputBuffer = nil
     }
 }

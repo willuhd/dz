@@ -211,10 +211,6 @@ final class HostSession {
     private var lastEncodeAt = Date.distantPast
     private var statsTimer: DispatchSourceTimer?
     private var heartbeatTimer: DispatchSourceTimer?
-    /// When capture last delivered a sample (including an idle one), so a
-    /// static screen is not mistaken for a dead capture stream.
-    private var lastCaptureAt = Date()
-    private var lastCaptureRestartAt = Date.distantPast
     /// When the connected client last sent anything on the control channel.
     private var lastClientActivity = Date()
     /// Whether this client sends link reports (new peers do once a second).
@@ -462,7 +458,6 @@ final class HostSession {
                 self.measuredFps = 0
                 self.measuredMbps = 0
                 self.lastClientActivity = Date()
-                self.lastCaptureAt = Date()
                 self.clientReportsLink = false
                 self.stateLock.unlock()
                 _ = self.control?.send(hostState: self.state)
@@ -1302,7 +1297,6 @@ final class HostSession {
         lastLuma.removeAll()
         lastLumaSize = 0
         lastEncodeAt = .distantPast
-        stateLock.lock(); lastCaptureAt = Date(); stateLock.unlock()
         applyPacing(encoderSettings)
         nextSource.onFrame = { [weak self] buffer in
             guard let self else { return }
@@ -1466,7 +1460,6 @@ final class HostSession {
         stateLock.lock()
         pendingFrame = buffer
         pendingGeneration = generation
-        lastCaptureAt = Date()
         let start = !draining
         if start { draining = true }
         stateLock.unlock()
@@ -1489,24 +1482,16 @@ final class HostSession {
         }
     }
 
-    /// Keeps the stream alive on a still screen and notices a capture stream
-    /// that stopped delivering without calling its delegate.
+    /// Keeps the stream alive on a still screen. Capture stalls are left to
+    /// ScreenCaptureKit's delegate and to a client reconnect; restarting
+    /// capture on a timer turned a still screen into a restart loop.
     private func heartbeatTick() {
         stateLock.lock()
         let active = configured && running
         let generation = captureGeneration
         let sinceEncode = Date().timeIntervalSince(lastEncodeAt)
-        let fallbackAge = Date().timeIntervalSince(lastCaptureAt)
-        let restartDue = Date().timeIntervalSince(lastCaptureRestartAt) > 5
         stateLock.unlock()
         guard active, currentSender() != nil else { return }
-        let captureAge = source?.activityAge() ?? fallbackAge
-        if captureAge > 3, restartDue {
-            stateLock.lock(); lastCaptureRestartAt = Date(); stateLock.unlock()
-            NSLog("dz: capture silent for %.1fs; restarting", captureAge)
-            restartCapture(generation)
-            return
-        }
         if sinceEncode >= heartbeatInterval, let buffer = source?.latestFrame() {
             pipeline(buffer, generation: generation)
         }
