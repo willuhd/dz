@@ -98,7 +98,10 @@ final class PopoverVC: NSViewController, WKNavigationDelegate, WKScriptMessageHa
 
     private static func rememberedHeight() -> CGFloat {
         let stored = UserDefaults.standard.double(forKey: rememberedHeightKey)
-        return stored > 0 ? CGFloat(stored) : 320
+        // With no hosts the page is just the head, the same height as the
+        // credits/About panel. Start there instead of flashing a tall panel
+        // before the page reports its real height.
+        return stored > 0 ? CGFloat(stored) : minimumPanelHeight
     }
 
     func url() -> URL { URL(string: "http://127.0.0.1:\(MCPServer.shared.port)/")! }

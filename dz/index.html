@@ -82,7 +82,7 @@
      every other slider on the system. */
   input[type=range]{height:18px;padding:0;border:0;background:transparent;accent-color:var(--accent)}
 
-  section[hidden],#about-inline[hidden]{display:none}
+  section[hidden],#about-inline[hidden],#panel-main:empty{display:none}
   /* Height, in three rules and nothing else:
        1. the page measures the app and reports it - no other owner of a measurement
        2. the window keeps a floor and remembers the last height it was given
@@ -157,7 +157,6 @@
   .card.live{display:flex;align-items:center;gap:10px}
   .section{margin-top:10px}
   .section:first-child{margin-top:0}
-  .section-title{font-size:11px;font-weight:600;letter-spacing:.04em;text-transform:uppercase;color:var(--muted);margin:0 0 4px}
   .region-card{padding:10px;border-radius:var(--box-radius);background:var(--field);margin-bottom:var(--gap)}
   .session-head{display:flex;align-items:center;gap:8px;margin-bottom:6px}
   .session-identity{flex:1;min-width:0;display:flex;align-items:baseline;gap:5px;font-size:13px}
@@ -165,17 +164,15 @@
   .session-host{color:var(--muted);font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
   .session-apply{flex:0 0 auto}
   .mcp-lines{margin-bottom:4px}
-  .stats-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:4px 8px;margin:6px 0}
-  .stat{display:flex;align-items:baseline;justify-content:space-between;gap:8px;padding:4px 6px;border-radius:6px;background:var(--fill);min-width:0}
+  .stats-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:2px 14px;margin:4px 0}
+  .stat{display:flex;align-items:baseline;justify-content:space-between;gap:8px;padding:2px 0;min-width:0}
   .stat.wide{grid-column:1/-1}
   .stat .k{color:var(--muted);font-size:11px;white-space:nowrap}
   .stat .v{font-size:11px;text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
   .stat.wide .v{white-space:normal}
-  .parity-row{display:flex;flex-direction:column;gap:2px;padding:4px 6px;border-radius:6px;background:var(--fill);margin-top:4px}
-  .parity-top{display:flex;align-items:baseline;justify-content:space-between;gap:8px}
-  .parity-top .label{font-size:11px;color:var(--muted)}
-  .parity-top .value{font-size:11px;color:var(--muted);font-variant-numeric:tabular-nums}
-  .parity-detail{font-size:11px;color:var(--muted);white-space:normal;line-height:1.35}
+  .parity-row{display:flex;align-items:baseline;gap:5px;padding:2px 0;margin-top:2px;white-space:nowrap;overflow:hidden;font-size:11px;color:var(--muted)}
+  .parity-row .label,.parity-row .value,.parity-row .parity-detail{color:var(--muted);font-size:11px}
+  .parity-row .value{font-variant-numeric:tabular-nums}
 
   .perm{display:flex;align-items:center;justify-content:center;gap:10px;padding:var(--gap) 0}
   .perm img{display:block;width:var(--app-icon);height:var(--app-icon);border-radius:9px}
@@ -725,9 +722,8 @@ function hostEditor(host){
   return box;
 }
 
-function section(title, ...kids){
+function section(...kids){
   const box = el('div','section');
-  if (title) box.append(el('div','section-title', title));
   const card = el('div','region-card');
   card.append(...kids);
   box.append(card);
@@ -797,7 +793,7 @@ function renderMain(s){
     thisMac.push(statsGrid(sess, ['Dropped','Sent']));
     if (sess.error) thisMac.push(el('div','hint error', sess.error));
   }
-  if (thisMac.length) P.append(section('This Mac', ...thisMac));
+  if (thisMac.length) P.append(section(...thisMac));
 
   // Computer: one region card with the MCP lines and the port setting.
   if (sharing) {
@@ -815,7 +811,7 @@ function renderMain(s){
       el('span','mcp-label','Token'), copyable(remote.token || '', 'mcp-token'));
     line('Local', '127.0.0.1:' + portInForce(s) + '/mcp', true,
       copyable('Copy setup prompt', 'mcp-action', setupPrompt(s)));
-    P.append(section('Computer', mcp, ...renderPortSettings(s)));
+    P.append(section(mcp, ...renderPortSettings(s)));
   }
 
   // Remote: one region card for the live session (identity, settings, stats),
@@ -861,7 +857,7 @@ function renderMain(s){
     }
     if (editor && !editor.host) remoteKids.push(hostEditor(null));
   }
-  if (remoteKids.length) P.append(section('Remote', ...remoteKids));
+  if (remoteKids.length) P.append(section(...remoteKids));
 }
 
 function lossPercent(sess){
@@ -1036,9 +1032,9 @@ const bitrateStop = () => draft.settings.bitrate !== undefined
 
 function parityText(sess){
   const parts = [];
-  if (sess.repaired !== undefined) parts.push('repaired ' + (sess.repaired || 0));
-  if (sess.dropped !== undefined) parts.push('dropped ' + (sess.dropped || 0));
-  if (sess.gated !== undefined) parts.push('gated ' + (sess.gated || 0));
+  if (sess.repaired !== undefined) parts.push('Repaired ' + (sess.repaired || 0));
+  if (sess.dropped !== undefined) parts.push('Dropped ' + (sess.dropped || 0));
+  if (sess.gated !== undefined) parts.push('Gated ' + (sess.gated || 0));
   return parts.length ? parts.join(' · ') : '—';
 }
 
@@ -1092,11 +1088,9 @@ function renderStreamSettings(s){
   const fecValue = c.sess.effectiveFec !== undefined && c.sess.effectiveFec !== null
     ? c.sess.effectiveFec
     : (c.stream.fecOverhead !== undefined && c.stream.fecOverhead !== null ? c.stream.fecOverhead : 0.1);
-  const fvalue = el('div','value', 'auto · ' + Math.round(fecValue*100) + '%');
-  const top = el('div','parity-top');
-  top.append(el('div','label','Parity'), fvalue);
-  const link = el('div','parity-detail', parityText(c.sess)); link.id = 'parity-link';
-  fec.append(top, link);
+  const fvalue = el('span','value', Math.round(fecValue*100) + '%');
+  const link = el('span','parity-detail', parityText(c.sess)); link.id = 'parity-link';
+  fec.append(el('span','label','Parity'), fvalue, separator(), link);
   nodes.push(fec);
   if (streamError) { const note = el('div','hint error', streamError); note.id = 'apply-error'; nodes.push(note); }
   return nodes;
