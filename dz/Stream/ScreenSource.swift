@@ -76,9 +76,6 @@ final class ScreenSource: NSObject, SCStreamOutput, SCStreamDelegate {
     /// The last complete picture, so the host can encode a heartbeat on a
     /// still screen even when ScreenCaptureKit sends only idle frames.
     private var lastFrame: CVPixelBuffer?
-    /// When any sample (including an idle one) last arrived. A static screen
-    /// is not a stalled capture stream.
-    private var lastActivityAt = Date()
     private var cursorUpdate: Task<Void, Never>?
     private var generation: UInt64 = 0
     private var stopped = false
@@ -110,12 +107,6 @@ final class ScreenSource: NSObject, SCStreamOutput, SCStreamDelegate {
     func latestFrame() -> CVPixelBuffer? {
         streamLock.lock(); defer { streamLock.unlock() }
         return lastFrame
-    }
-
-    /// How long since any sample arrived, idle included.
-    func activityAge() -> TimeInterval {
-        streamLock.lock(); defer { streamLock.unlock() }
-        return Date().timeIntervalSince(lastActivityAt)
     }
 
     /// Takes the stream out of the way and returns it, so exactly one caller
@@ -237,7 +228,6 @@ final class ScreenSource: NSObject, SCStreamOutput, SCStreamDelegate {
         if stillWantedAtPublish {
             configuration = config
             self.stream = stream
-            lastActivityAt = Date()
         }
         streamLock.unlock()
         guard stillWantedAtPublish else {
@@ -290,7 +280,6 @@ final class ScreenSource: NSObject, SCStreamOutput, SCStreamDelegate {
         guard type == .screen, sampleBuffer.isValid else { return }
         streamLock.lock()
         let current = self.stream
-        if current === stream { lastActivityAt = Date() }
         streamLock.unlock()
         guard current === stream else { return }
         // .idle means the screen did not change; sending it again would spend
