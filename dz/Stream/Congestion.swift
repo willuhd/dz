@@ -281,6 +281,6 @@ final class Congestion {
     /// Whether the difference is worth rebuilding the encoder for.
     static func worthRetuning(from current: Int, to wanted: Int) -> Bool {
         guard current > 0 else { return false }
-        return abs(Double(wanted) - Double(current)) / Double(current) > 0.10
+        return abs(Double(wanted) - Double(current)) / Double(current) > 0.15
     }
 }

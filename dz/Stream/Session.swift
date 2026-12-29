@@ -217,6 +217,9 @@ final class HostSession {
     private var lastCaptureRestartAt = Date.distantPast
     /// When the connected client last sent anything on the control channel.
     private var lastClientActivity = Date()
+    /// Whether this client sends link reports (new peers do once a second).
+    /// Older peers only send input, so they get a much longer idle allowance.
+    private var clientReportsLink = false
 
     /// Display geometry from CoreGraphics, which is safe off the main thread.
     /// AppKit's NSScreen is main-thread-only and can be stale while a display
@@ -397,6 +400,7 @@ final class HostSession {
             case .audio:
                 break
             case .link(let report):
+                self.stateLock.lock(); self.clientReportsLink = true; self.stateLock.unlock()
                 self.acceptLinkReport(report)
             case .display:
                 // A viewer asking to change what this Mac shares. The host is
@@ -459,6 +463,7 @@ final class HostSession {
                 self.measuredMbps = 0
                 self.lastClientActivity = Date()
                 self.lastCaptureAt = Date()
+                self.clientReportsLink = false
                 self.stateLock.unlock()
                 _ = self.control?.send(hostState: self.state)
                 NSLog("dz: client connected from %@", peer)
@@ -534,8 +539,10 @@ final class HostSession {
             // connection, not a quiet one.
             self.stateLock.lock()
             let clientAge = Date().timeIntervalSince(self.lastClientActivity)
+            let linkReports = self.clientReportsLink
             self.stateLock.unlock()
-            if self.currentSender() != nil, clientAge > 8 {
+            let limit: TimeInterval = linkReports ? 8 : 30
+            if self.currentSender() != nil, clientAge > limit {
                 NSLog("dz: client silent for %.1fs; closing control connection", clientAge)
                 channel.closeConnection()
             }
@@ -631,6 +638,7 @@ final class HostSession {
         clientBinaryAudio = false
         clientBinaryClipboard = false
         clientDisplayRefreshRate = nil
+        clientReportsLink = false
         clientAudioTotal = 0
         audioSentAtLastLook = 0
         audioReports = 0
@@ -661,7 +669,7 @@ final class HostSession {
         let overhead = congestion.overhead(keyframe: false)
         let wanted = congestion.bitrate(configured: profileBitrate, adaptive: settings.adaptive)
         let current = appliedBitrate
-        let due = Date().timeIntervalSince(lastRetuneAt) > 3
+        let due = Date().timeIntervalSince(lastRetuneAt) > 5
         let retune = due && Congestion.worthRetuning(from: current, to: wanted)
         if retune { lastRetuneAt = Date() }
         stateLock.unlock()
@@ -1861,10 +1869,12 @@ final class ClientSession {
     /// here under stateLock; readers never touch the assembler.
     private var linkSnapshot = (received: 0, dataReceived: 0, recovered: 0, dropped: 0,
                                 malformed: 0, erased: 0, released: 0, gated: 0, gaps: 0)
-    var linkCounters: (dropped: Int, recovered: Int, gated: Int, gaps: Int) {
+    var linkCounters: (dropped: Int, recovered: Int, gated: Int, gaps: Int,
+                       dataReceived: Int, erased: Int) {
         stateLock.lock(); defer { stateLock.unlock() }
         return (linkSnapshot.dropped, linkSnapshot.recovered,
-                linkSnapshot.gated, linkSnapshot.gaps)
+                linkSnapshot.gated, linkSnapshot.gaps,
+                linkSnapshot.dataReceived, linkSnapshot.erased)
     }
 
     /// Called on the receive loop after it changes the assembler.

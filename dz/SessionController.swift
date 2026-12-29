@@ -135,6 +135,8 @@ final class SessionController: NSObject {
                 out["repaired"] = counters.recovered
                 out["gated"] = counters.gated
                 out["gaps"] = counters.gaps
+                out["dataReceived"] = counters.dataReceived
+                out["erased"] = counters.erased
             }
             // The audio path: the host says which socket it is sending on,
             // and the playout's own counters are the only place a repair, a
@@ -184,6 +186,13 @@ final class SessionController: NSObject {
 
     func startHosting(settings: StreamSettings, displayID: CGDirectDisplayID = CGMainDisplayID()) {
         guard role == nil else { return }
+        reconnectWorkItem?.cancel()
+        reconnectWorkItem = nil
+        reconnecting = false
+        reconnectAttempt = 0
+        isStopping = false
+        activeAddress = nil
+        activeSettings = nil
         let generation = sessionGeneration
         if teardownGroup.wait(timeout: .now()) == .timedOut {
             DispatchQueue.global(qos: .userInitiated).async { [weak self] in
