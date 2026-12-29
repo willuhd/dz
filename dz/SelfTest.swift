@@ -483,6 +483,14 @@ enum SelfTest {
             say("  FAIL: congestion: a dead-link window was accepted as a measurement")
             ok = false
         }
+        let allGated = Congestion(profileOverhead: 0.1)
+        var deadGated = LinkReport(received: 0, recovered: 0, dropped: 10, malformed: 0, resets: 0)
+        deadGated.erased = 0; deadGated.dataReceived = 0; deadGated.released = 0; deadGated.gated = 10
+        allGated.absorb(deadGated)
+        if allGated.hasMeasurement {
+            say("  FAIL: congestion: an all-gated dead window was accepted as a measurement")
+            ok = false
+        }
         var gated = LinkReport(received: 100, recovered: 0, dropped: 10, malformed: 0, resets: 0)
         gated.erased = 0; gated.dataReceived = 100; gated.released = 0; gated.gated = 10
         c.absorb(gated)

@@ -120,7 +120,13 @@ final class Congestion {
         let received = Double(report.dataReceived ?? report.received)
         let dropped = Double(report.dropped)
         let shown = Double(released)
-        guard received > 0 || dropped > 0 || shown > 0 else { return }
+        // Frames gated because their reference chain was already broken are
+        // client-side recovery, not link loss. Charging them to the link made
+        // one lost frame look like a 100% frame-loss window and crushed the
+        // rate for the next several seconds.
+        let gated = Double(report.gated ?? 0)
+        let linkDropped = max(0, dropped - gated)
+        guard received > 0 || linkDropped > 0 || shown > 0 else { return }
         hasMeasurement = true
 
         // `received` counts every parsed datagram, including parity. Dividing
@@ -132,12 +138,6 @@ final class Congestion {
         // define the link, short enough to follow a link that changes.
         fragmentLoss = fragmentLoss * (1 - Self.alpha) + observedFragmentLoss * Self.alpha
 
-        // Frames gated because their reference chain was already broken are
-        // client-side recovery, not link loss. Charging them to the link made
-        // one lost frame look like a 100% frame-loss window and crushed the
-        // rate for the next several seconds.
-        let gated = Double(report.gated ?? 0)
-        let linkDropped = max(0, dropped - gated)
         let observedFrameLoss = (linkDropped + shown) > 0 ? linkDropped / (linkDropped + shown) : 0
         frameLoss = frameLoss * (1 - Self.alpha) + observedFrameLoss * Self.alpha
 
