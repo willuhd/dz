@@ -29,8 +29,12 @@ enum SelfTest {
         if !pipelineTest() { failures += 1 }
         if !fragmentationTest() { failures += 1 }
         if !fecTest() { failures += 1 }
+        if !frameExpiryTest() { failures += 1 }
+        if !videoParityTest() { failures += 1 }
+        if !congestionTest() { failures += 1 }
         if !colourTest() { failures += 1 }
         if !controlTest() { failures += 1 }
+        if !controlDisconnectTest() { failures += 1 }
         if !roundTripTest() { failures += 1 }
         if !configurationTest() { failures += 1 }
         if !presetClampTest() { failures += 1 }
@@ -402,6 +406,94 @@ enum SelfTest {
         return ok
     }
 
+    // MARK: - paced frame expiry and parity sizing
+
+    /// A paced keyframe arrives over about a second while its fragments keep
+    /// coming. Expiry must measure inactivity, not the age of the first
+    /// fragment, or the frame is dropped mid-assembly.
+    private static func frameExpiryTest() -> Bool {
+        var ok = true
+        func packet(_ fragment: UInt16, of count: UInt16) -> VideoPacket {
+            VideoPacket(frameIndex: 0, fragmentIndex: fragment, fragmentCount: count,
+                        flags: [.keyframe], timestampMicros: 0, totalBytes: UInt32(count),
+                        payload: Data([UInt8(fragment)]))
+        }
+        let t0: UInt64 = 1_000_000_000
+        let paced = FrameAssembler(maxAgeSeconds: 0.25)
+        _ = paced.ingest(packet(0, of: 4), now: t0)
+        _ = paced.ingest(packet(1, of: 4), now: t0 + 200_000_000)
+        _ = paced.expireStale(now: t0 + 300_000_000)
+        if paced.pendingFrames != 1 {
+            say("  FAIL: frame expiry: a paced frame was expired while fragments were still arriving")
+            ok = false
+        }
+        _ = paced.ingest(packet(2, of: 4), now: t0 + 400_000_000)
+        let whole = paced.ingest(packet(3, of: 4), now: t0 + 600_000_000)
+        if whole == nil || paced.released != 1 {
+            say("  FAIL: frame expiry: a paced keyframe did not complete")
+            ok = false
+        }
+        let idle = FrameAssembler(maxAgeSeconds: 0.25)
+        _ = idle.ingest(packet(0, of: 4), now: t0)
+        let expired = idle.expireStale(now: t0 + 300_000_000)
+        if expired.isEmpty || idle.pendingFrames != 0 {
+            say("  FAIL: frame expiry: an inactive frame was not expired")
+            ok = false
+        }
+        if ok { say("  frame expiry: paced fragments survive, inactive frames expire") }
+        return ok
+    }
+
+    /// A large keyframe must receive the parity ratio the controller asked
+    /// for, not the one-shard-per-255-data-block cap.
+    private static func videoParityTest() -> Bool {
+        var ok = true
+        func ratio(_ bytes: Int, _ overhead: Double) -> Double {
+            let parts = VideoFragmenter.fragments(for: Data(repeating: 7, count: bytes),
+                                                  frameIndex: 0, timestampMicros: 0,
+                                                  keyframe: true, mtu: VideoPacket.defaultMTU,
+                                                  parityOverhead: overhead)
+            let data = parts.filter { !$0.isParity }.count
+            let parity = parts.count - data
+            return data > 0 ? Double(parity) / Double(data) : 0
+        }
+        let ten = ratio(1_000_000, 0.10)
+        let fifty = ratio(1_000_000, 0.50)
+        say(String(format: "  video parity: 1 MB frame at 10%% -> %.1f%%, at 50%% -> %.1f%%",
+                   ten * 100, fifty * 100))
+        if ten < 0.09 || ten > 0.11 {
+            say("  FAIL: video parity: 10% requested produced " + String(format: "%.1f%%", ten * 100))
+            ok = false
+        }
+        if fifty < 0.45 || fifty > 0.55 {
+            say("  FAIL: video parity: 50% requested produced " + String(format: "%.1f%%", fifty * 100))
+            ok = false
+        }
+        return ok
+    }
+
+    /// A dead link is not a clean link, and gated frames are not link loss.
+    private static func congestionTest() -> Bool {
+        var ok = true
+        let c = Congestion(profileOverhead: 0.1)
+        var dead = LinkReport(received: 0, recovered: 0, dropped: 0, malformed: 0, resets: 0)
+        dead.erased = 0; dead.dataReceived = 0; dead.released = 0
+        c.absorb(dead)
+        if c.hasMeasurement {
+            say("  FAIL: congestion: a dead-link window was accepted as a measurement")
+            ok = false
+        }
+        var gated = LinkReport(received: 100, recovered: 0, dropped: 10, malformed: 0, resets: 0)
+        gated.erased = 0; gated.dataReceived = 100; gated.released = 0; gated.gated = 10
+        c.absorb(gated)
+        if c.frameLoss > 0.0001 || c.safety > 1.0001 {
+            say("  FAIL: congestion: gated frames were charged to link loss")
+            ok = false
+        }
+        if ok { say("  congestion: dead link ignored, gated frames excluded") }
+        return ok
+    }
+
     // MARK: - large frames
 
     /// The small-frame path fits a picture in one fragment, so it never
@@ -633,6 +725,40 @@ enum SelfTest {
             return true
         } catch {
             say("  FAIL: control channel: " + String(describing: error))
+            return false
+        }
+    }
+
+    /// A client must be told when the control connection ends, so the session
+    /// can rebuild instead of staying alive on a dead channel.
+    private static func controlDisconnectTest() -> Bool {
+        do {
+            let port = try Ports.free()
+            let host = try ControlChannel.listen(port: port)
+            let accepted = DispatchSemaphore(value: 0)
+            DispatchQueue.global().async {
+                _ = try? host.acceptAndRead()
+                accepted.signal()
+            }
+            Thread.sleep(forTimeInterval: 0.2)
+            let client = try ControlChannel(host: "127.0.0.1", port: port)
+            let disconnected = DispatchSemaphore(value: 0)
+            client.onDisconnect = { disconnected.signal() }
+            client.startReading()
+            Thread.sleep(forTimeInterval: 0.2)
+            host.closeConnection()
+            let got = disconnected.wait(timeout: .now() + 2) == .success
+            client.close()
+            host.close()
+            _ = accepted.wait(timeout: .now() + 1)
+            say("  control disconnect: " + (got ? "reported" : "MISSING"))
+            if !got {
+                say("  FAIL: control channel did not report a closed connection")
+                return false
+            }
+            return true
+        } catch {
+            say("  FAIL: control disconnect: " + String(describing: error))
             return false
         }
     }
@@ -3259,7 +3385,7 @@ enum SelfTest {
         settings = (try? settings.validated()) ?? settings
 
         let display = HostDisplay(id: 7, name: "Test", width: 1920, height: 1080,
-                                  scale: 2, main: true)
+                                  scale: 2, main: true, refreshRate: 120)
         let state = HostSessionState(hostName: "host", displays: [display],
                                      displayID: 7, settings: settings,
                                      configured: true, error: nil)
