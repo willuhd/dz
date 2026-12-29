@@ -153,21 +153,29 @@
 
 
 
-  .stat{display:grid;grid-template-columns:78px 1fr;align-items:baseline;gap:var(--pad);font-size:var(--font-small);padding:3px 0}
-  .stat .k{color:var(--muted)}
-  .stat .v{text-align:right;font-variant-numeric:tabular-nums}
   .card{padding:var(--pad) 10px;border-radius:var(--box-radius);background:var(--field);margin-bottom:var(--gap)}
   .card.live{display:flex;align-items:center;gap:10px}
   .section{margin-top:10px}
   .section:first-child{margin-top:0}
-  .section-head{display:flex;align-items:center;justify-content:space-between;gap:8px;margin:0 0 4px}
-  .section-title{font-size:11px;font-weight:600;letter-spacing:.04em;text-transform:uppercase;color:var(--muted)}
-  .section-note{font-size:11px;color:var(--muted);padding:2px 0}
-  .session-card{display:flex;align-items:center;gap:8px;padding:8px 10px;border-radius:var(--box-radius);background:var(--field);margin-bottom:var(--gap)}
+  .section-title{font-size:11px;font-weight:600;letter-spacing:.04em;text-transform:uppercase;color:var(--muted);margin:0 0 4px}
+  .region-card{padding:10px;border-radius:var(--box-radius);background:var(--field);margin-bottom:var(--gap)}
+  .session-head{display:flex;align-items:center;gap:8px;margin-bottom:6px}
   .session-identity{flex:1;min-width:0;display:flex;align-items:baseline;gap:5px;font-size:13px}
-  .session-alias{font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .session-alias{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
   .session-host{color:var(--muted);font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
   .session-apply{flex:0 0 auto}
+  .mcp-lines{margin-bottom:4px}
+  .stats-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:4px 8px;margin:6px 0}
+  .stat{display:flex;align-items:baseline;justify-content:space-between;gap:8px;padding:4px 6px;border-radius:6px;background:var(--fill);min-width:0}
+  .stat.wide{grid-column:1/-1}
+  .stat .k{color:var(--muted);font-size:11px;white-space:nowrap}
+  .stat .v{font-size:11px;text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .stat.wide .v{white-space:normal}
+  .parity-row{display:flex;flex-direction:column;gap:2px;padding:4px 6px;border-radius:6px;background:var(--fill);margin-top:4px}
+  .parity-top{display:flex;align-items:baseline;justify-content:space-between;gap:8px}
+  .parity-top .label{font-size:11px;color:var(--muted)}
+  .parity-top .value{font-size:11px;color:var(--muted);font-variant-numeric:tabular-nums}
+  .parity-detail{font-size:11px;color:var(--muted);white-space:normal;line-height:1.35}
 
   .perm{display:flex;align-items:center;justify-content:center;gap:10px;padding:var(--gap) 0}
   .perm img{display:block;width:var(--app-icon);height:var(--app-icon);border-radius:9px}
@@ -719,12 +727,24 @@ function hostEditor(host){
 
 function section(title, ...kids){
   const box = el('div','section');
-  const head = el('div','section-head');
-  head.append(el('div','section-title', title));
-  box.append(head, ...kids);
+  if (title) box.append(el('div','section-title', title));
+  const card = el('div','region-card');
+  card.append(...kids);
+  box.append(card);
   return box;
 }
-function sectionNote(text){ return el('div','section-note', text); }
+
+function statsGrid(sess, wideKeys){
+  const grid = el('div','stats-grid');
+  for (const [k,v] of statRows(sess)) {
+    const cell = el('div','stat' + (wideKeys && wideKeys.includes(k) ? ' wide' : ''));
+    const value = el('div','v', v);
+    value.id = statId(k);
+    cell.append(el('div','k', k), value);
+    grid.append(cell);
+  }
+  return grid;
+}
 
 function renderMain(s){
   const P = $('panel-main'); P.replaceChildren();
@@ -761,7 +781,7 @@ function renderMain(s){
       lease.scope === 'window' ? lease.windowTitle : '', actions));
   }
 
-  // This Mac
+  // This Mac: only when there is something to show. No blank placeholder.
   const thisMac = [];
   const localDisplays = s.displays || [];
   const activeId = (sess.hostState && sess.hostState.displayID) || null;
@@ -774,49 +794,37 @@ function renderMain(s){
     thisMac.push(displaysCard(localDisplays, activeId, (id) => postJSON('/api/display',{id}).then(refresh)));
   }
   if (hosting) {
-    for (const [k,v] of statRows(sess)) {
-      const line = el('div','stat'), value = el('div','v', v);
-      value.id = statId(k);
-      line.append(el('div','k', k), value); thisMac.push(line);
-    }
+    thisMac.push(statsGrid(sess, ['Dropped','Sent']));
     if (sess.error) thisMac.push(el('div','hint error', sess.error));
-  } else if (!remoting) {
-    thisMac.push(sectionNote('Not sharing this Mac.'));
-  } else {
-    thisMac.push(sectionNote('Not sharing this Mac.'));
   }
-  P.append(section('This Mac', ...thisMac));
+  if (thisMac.length) P.append(section('This Mac', ...thisMac));
 
-  // Computer
-  const computer = [];
+  // Computer: one region card with the MCP lines and the port setting.
   if (sharing) {
-    const card = asCard();
+    const mcp = el('div','mcp-lines');
     const line = (title, address, addressCopyable, ...tail) => {
       const row = el('div','mcp-line');
       row.append(el('span','mcp-title', title));
       row.append(addressCopyable ? copyable(address, 'mcp-address') : el('span','mcp-address', address));
       row.append(separator());
       row.append(...tail);
-      card.append(row);
+      mcp.append(row);
     };
     const remoteAddress = remote.address ? remote.address + ':' + portInForce(s) + '/mcp' : 'no tailnet address';
     line('Remote', remoteAddress, !!remote.address,
       el('span','mcp-label','Token'), copyable(remote.token || '', 'mcp-token'));
     line('Local', '127.0.0.1:' + portInForce(s) + '/mcp', true,
       copyable('Copy setup prompt', 'mcp-action', setupPrompt(s)));
-    computer.push(card);
-    computer.push(...renderPortSettings(s));
-  } else {
-    computer.push(sectionNote('Computer use is off.'));
+    P.append(section('Computer', mcp, ...renderPortSettings(s)));
   }
-  P.append(section('Computer', ...computer));
 
-  // Remote
+  // Remote: one region card for the live session (identity, settings, stats),
+  // or the saved hosts list when idle. Nothing is rendered when empty.
   const remoteKids = [];
   const remoteDisplays = (sess.hostState && sess.hostState.displays) || [];
-  if (s.reconnecting) remoteKids.push(sectionNote('Reconnecting to the host…'));
+  if (s.reconnecting) remoteKids.push(el('div','hint', 'Reconnecting to the host…'));
   if (remoting) {
-    const card = el('div','session-card');
+    const head = el('div','session-head');
     const identity = el('div','session-identity');
     identity.append(el('span','session-alias', sess.profileName || 'Connected'));
     const machine = sess.hostState && sess.hostState.hostName ? sess.hostState.hostName : '';
@@ -824,18 +832,14 @@ function renderMain(s){
       identity.append(separator());
       identity.append(el('span','session-host', machine));
     }
-    card.append(identity, streamApplyButton(s));
-    remoteKids.push(card);
+    head.append(identity, streamApplyButton(s));
+    remoteKids.push(head);
     if (remoteDisplays.length > 1) {
       const showing = remoteDisplays.find(d => d.id === activeId) || remoteDisplays[0] || null;
       if (showing) remoteKids.push(viewingRow(showing));
     }
     remoteKids.push(...renderStreamSettings(s));
-    for (const [k,v] of statRows(sess)) {
-      const line = el('div','stat'), value = el('div','v', v);
-      value.id = statId(k);
-      line.append(el('div','k', k), value); remoteKids.push(line);
-    }
+    remoteKids.push(statsGrid(sess));
     if (sess.error) remoteKids.push(el('div','hint error', sess.error));
   } else {
     const list = s.hosts || [];
@@ -856,9 +860,8 @@ function renderMain(s){
       remoteKids.push(listRow(el('div','glyph','⌘'), [el('span','name', h.alias)], h.address, actions, deleting === h.id ? 'row confirming' : 'row'));
     }
     if (editor && !editor.host) remoteKids.push(hostEditor(null));
-    if (!list.length && !(editor && !editor.host)) remoteKids.push(sectionNote('No saved hosts.'));
   }
-  P.append(section('Remote', ...remoteKids));
+  if (remoteKids.length) P.append(section('Remote', ...remoteKids));
 }
 
 function lossPercent(sess){
@@ -1085,13 +1088,15 @@ function renderStreamSettings(s){
                        value:c.fps, typed:c.maxFps}),
              rangeRow({label:'Audio rate', min:0, max:512, step:16, key:'audioKbps', value:c.audio,
                        format:n => n === 0 ? 'off' : n + ' kbps'}));
-  const fec = el('div','field');
+  const fec = el('div','parity-row');
   const fecValue = c.sess.effectiveFec !== undefined && c.sess.effectiveFec !== null
     ? c.sess.effectiveFec
     : (c.stream.fecOverhead !== undefined && c.stream.fecOverhead !== null ? c.stream.fecOverhead : 0.1);
   const fvalue = el('div','value', 'auto · ' + Math.round(fecValue*100) + '%');
-  const link = el('div','sub', parityText(c.sess)); link.id = 'parity-link';
-  fec.append(el('div','label','Parity'), link, fvalue);
+  const top = el('div','parity-top');
+  top.append(el('div','label','Parity'), fvalue);
+  const link = el('div','parity-detail', parityText(c.sess)); link.id = 'parity-link';
+  fec.append(top, link);
   nodes.push(fec);
   if (streamError) { const note = el('div','hint error', streamError); note.id = 'apply-error'; nodes.push(note); }
   return nodes;
