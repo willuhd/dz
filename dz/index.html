@@ -141,8 +141,9 @@
   .mcp-line+.mcp-line{margin-top:4px}
   .mcp-line .mcp-title{color:CanvasText}
   .mcp-line .mcp-address{color:var(--muted)}
-  .mcp-line .mcp-label{color:CanvasText}
-  .mcp-line .mcp-action{color:CanvasText}
+  .mcp-line .mcp-label{color:var(--muted)}
+  .mcp-line .mcp-token{color:var(--muted)}
+  .mcp-line .mcp-action{color:var(--muted)}
   /* A value that copies on click keeps its width: the confirmation sits over it,
      so nothing on the row moves to say that it worked. */
   .copyable{position:relative;border-radius:4px;padding:0 3px;margin:0 -3px;transition:background .12s ease-out}
@@ -157,6 +158,16 @@
   .stat .v{text-align:right;font-variant-numeric:tabular-nums}
   .card{padding:var(--pad) 10px;border-radius:var(--box-radius);background:var(--field);margin-bottom:var(--gap)}
   .card.live{display:flex;align-items:center;gap:10px}
+  .section{margin-top:10px}
+  .section:first-child{margin-top:0}
+  .section-head{display:flex;align-items:center;justify-content:space-between;gap:8px;margin:0 0 4px}
+  .section-title{font-size:11px;font-weight:600;letter-spacing:.04em;text-transform:uppercase;color:var(--muted)}
+  .section-note{font-size:11px;color:var(--muted);padding:2px 0}
+  .session-card{display:flex;align-items:center;gap:8px;padding:8px 10px;border-radius:var(--box-radius);background:var(--field);margin-bottom:var(--gap)}
+  .session-identity{flex:1;min-width:0;display:flex;align-items:baseline;gap:5px;font-size:13px}
+  .session-alias{font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .session-host{color:var(--muted);font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .session-apply{flex:0 0 auto}
 
   .perm{display:flex;align-items:center;justify-content:center;gap:10px;padding:var(--gap) 0}
   .perm img{display:block;width:var(--app-icon);height:var(--app-icon);border-radius:9px}
@@ -196,21 +207,18 @@ let deleting = null;
 // number behind the Bitrate slider's Auto stop and outlives an Apply: it is the
 // page's memory of the user's number, not a copy of the host's report.
 const draft = { settings: {}, cap: 0, adaptive: false, anchor: null };
-// What Apply did outlives the repaint that follows it; so does why it failed.
-let applyNotice = null, applyError = '';
-// And whether one is running. The confirmation loop polls the host for a couple
-// of seconds, and a repaint inside that window rebuilds the row - so the state has
-// to outlive the node. Held only by the button, a re-enabled replacement would take
-// a second click and send the host a second time.
-let applying = false;
+// Per-section Apply state: the remote stream settings and the MCP port are
+// independent, so one section's failure or notice cannot block the other.
+let streamNotice = null, streamError = '';
+let portNotice = null, portError = '';
+let streamApplying = false, portApplying = false;
 const $ = id => document.getElementById(id);
 const DEFAULT_PORT = 3060, portInForce = s => s.port || DEFAULT_PORT;
-// applyError is the last Apply's verdict, so it lives exactly as long as that
-// verdict: a new attempt retires it, and so does an edit to the draft.
+// A new attempt or an edit retires both sections' errors.
 function clearApplyError(){
-  applyError = '';
-  const note = $('apply-error');
-  if (note) note.remove();
+  streamError = '';
+  portError = '';
+  for (const id of ['apply-error','port-error']) { const note = $(id); if (note) note.remove(); }
 }
 const setDraft = (key, value) => { draft.settings[key] = value; clearApplyError(); };
 
@@ -652,13 +660,18 @@ function renderActions(s){
     : hosting
       ? button('Stop Sharing','small destructive', stopSession)
       : button('This Mac','small primary', async (ev) => {
-          ev.target.disabled = true;
-          const r = await postJSON('/api/session',{action:'host'});
-          ev.target.disabled = false;
-          if (!r.ok) return;
-          const body = await r.json();
-          if (body.needsDisplaySelection) { shareDisplays = body.displays || []; render(state); }
-          else await refresh(true);
+          const btn = ev.target;
+          btn.disabled = true;
+          try {
+            const r = await postJSON('/api/session',{action:'host'});
+            if (!r.ok) return;
+            const body = await r.json();
+            if (body.needsDisplaySelection) { shareDisplays = body.displays || []; render(state); }
+            else await refresh(true);
+          } catch (e) {
+          } finally {
+            if (btn.isConnected) btn.disabled = false;
+          }
         });
   const computer = sharing ? button('Stop MCP','small destructive', post('/api/remote',{expose:false}))
                            : button('Computer','small', post('/api/remote',{expose:true}));
@@ -704,6 +717,15 @@ function hostEditor(host){
   return box;
 }
 
+function section(title, ...kids){
+  const box = el('div','section');
+  const head = el('div','section-head');
+  head.append(el('div','section-title', title));
+  box.append(head, ...kids);
+  return box;
+}
+function sectionNote(text){ return el('div','section-note', text); }
+
 function renderMain(s){
   const P = $('panel-main'); P.replaceChildren();
   const sess = s.session || {role:'idle'};
@@ -739,6 +761,34 @@ function renderMain(s){
       lease.scope === 'window' ? lease.windowTitle : '', actions));
   }
 
+  // This Mac
+  const thisMac = [];
+  const localDisplays = s.displays || [];
+  const activeId = (sess.hostState && sess.hostState.displayID) || null;
+  if (shareDisplays.length > 1) {
+    thisMac.push(displaysCard(shareDisplays, null, async (id) => {
+      await postJSON('/api/session',{action:'host',displayId:id});
+      shareDisplays = []; await refresh(true);
+    }));
+  } else if (hosting && localDisplays.length > 1) {
+    thisMac.push(displaysCard(localDisplays, activeId, (id) => postJSON('/api/display',{id}).then(refresh)));
+  }
+  if (hosting) {
+    for (const [k,v] of statRows(sess)) {
+      const line = el('div','stat'), value = el('div','v', v);
+      value.id = statId(k);
+      line.append(el('div','k', k), value); thisMac.push(line);
+    }
+    if (sess.error) thisMac.push(el('div','hint error', sess.error));
+  } else if (!remoting) {
+    thisMac.push(sectionNote('Not sharing this Mac.'));
+  } else {
+    thisMac.push(sectionNote('Not sharing this Mac.'));
+  }
+  P.append(section('This Mac', ...thisMac));
+
+  // Computer
+  const computer = [];
   if (sharing) {
     const card = asCard();
     const line = (title, address, addressCopyable, ...tail) => {
@@ -754,19 +804,45 @@ function renderMain(s){
       el('span','mcp-label','Token'), copyable(remote.token || '', 'mcp-token'));
     line('Local', '127.0.0.1:' + portInForce(s) + '/mcp', true,
       copyable('Copy setup prompt', 'mcp-action', setupPrompt(s)));
-    P.append(card);
+    computer.push(card);
+    computer.push(...renderPortSettings(s));
+  } else {
+    computer.push(sectionNote('Computer use is off.'));
   }
+  P.append(section('Computer', ...computer));
 
-  // The saved list is only relevant when no session is running: while one is
-  // live the panel is about that session. Serving MCP is not a session.
-  if (!hosting && !remoting) {
+  // Remote
+  const remoteKids = [];
+  const remoteDisplays = (sess.hostState && sess.hostState.displays) || [];
+  if (s.reconnecting) remoteKids.push(sectionNote('Reconnecting to the host…'));
+  if (remoting) {
+    const card = el('div','session-card');
+    const identity = el('div','session-identity');
+    identity.append(el('span','session-alias', sess.profileName || 'Connected'));
+    const machine = sess.hostState && sess.hostState.hostName ? sess.hostState.hostName : '';
+    if (machine) {
+      identity.append(separator());
+      identity.append(el('span','session-host', machine));
+    }
+    card.append(identity, streamApplyButton(s));
+    remoteKids.push(card);
+    if (remoteDisplays.length > 1) {
+      const showing = remoteDisplays.find(d => d.id === activeId) || remoteDisplays[0] || null;
+      if (showing) remoteKids.push(viewingRow(showing));
+    }
+    remoteKids.push(...renderStreamSettings(s));
+    for (const [k,v] of statRows(sess)) {
+      const line = el('div','stat'), value = el('div','v', v);
+      value.id = statId(k);
+      line.append(el('div','k', k), value); remoteKids.push(line);
+    }
+    if (sess.error) remoteKids.push(el('div','hint error', sess.error));
+  } else {
     const list = s.hosts || [];
     for (const h of list) {
-      if (editor && editor.host && editor.host.id === h.id) { P.append(hostEditor(h)); continue; }
+      if (editor && editor.host && editor.host.id === h.id) { remoteKids.push(hostEditor(h)); continue; }
       const actions = el('div','row-actions');
       if (deleting === h.id) {
-        // The row asks for the confirmation itself. A destructive action does
-        // not get to look like the others until it is the only one left.
         actions.append(button('Cancel','small',()=>{ deleting = null; render(state); }),
                        button('Delete','small destructive',async()=>{
                          await postJSON('/api/hosts',{action:'delete',id:h.id});
@@ -777,59 +853,23 @@ function renderMain(s){
                        button('×','icon',()=>{ deleting = h.id; render(state); }),
                        button('Connect','small',()=>postJSON('/api/session',{action:'client',hostId:h.id}).then(()=>refresh(true))));
       }
-      P.append(listRow(el('div','glyph','⌘'), [el('span','name', h.alias)], h.address, actions, deleting === h.id ? 'row confirming' : 'row'));
+      remoteKids.push(listRow(el('div','glyph','⌘'), [el('span','name', h.alias)], h.address, actions, deleting === h.id ? 'row confirming' : 'row'));
     }
-    if (editor && !editor.host) P.append(hostEditor(null));
+    if (editor && !editor.host) remoteKids.push(hostEditor(null));
+    if (!list.length && !(editor && !editor.host)) remoteKids.push(sectionNote('No saved hosts.'));
   }
-
-  // Which display is being shared, and which one could be. The picker belongs
-  // to the host that is doing the sharing; a viewer is told what it is looking
-  // at and offered no choice, because the host owns that decision - both ends
-  // able to switch was one owner too many.
-  const localDisplays = s.displays || [];
-  const remoteDisplays = (sess.hostState && sess.hostState.displays) || [];
-  const activeId = (sess.hostState && sess.hostState.displayID) || null;
-  // One display is not a choice. The picker only appears when there is
-  // actually something to pick, and its list is the live one, so a display
-  // attached mid-session turns up on the next refresh.
-  if (shareDisplays.length > 1) {
-    P.append(displaysCard(shareDisplays, null, async (id) => {
-      await postJSON('/api/session',{action:'host',displayId:id});
-      shareDisplays = []; await refresh(true);
-    }));
-  } else if (hosting && localDisplays.length > 1) {
-    P.append(displaysCard(localDisplays, activeId, (id) => postJSON('/api/display',{id}).then(refresh)));
-  } else if (remoting && remoteDisplays.length > 1) {
-    // Read-only, and from the host's own report: the row follows the host if
-    // it switches, and there is nothing here to press. One display is not a
-    // list, so it is not shown at all.
-    const showing = remoteDisplays.find(d => d.id === activeId) || remoteDisplays[0] || null;
-    if (showing) P.append(viewingRow(showing));
-  }
-
-  if (hosting || remoting) {
-    if (!hosting) {
-      const card = el('div','card live'), identity = el('div','copy'), name = el('div','title');
-      name.append(el('span','name', sess.profileName || 'Connected'));
-      identity.append(name);
-      const machine = sess.hostState && sess.hostState.hostName ? sess.hostState.hostName : '';
-      if (machine) identity.append(el('div','sub', machine));
-      card.append(identity); P.append(card);
-    }
-    for (const [k,v] of statRows(sess)) {
-      const line = el('div','stat'), value = el('div','v', v);
-      value.id = statId(k);
-      line.append(el('div','k', k), value); P.append(line);
-    }
-    if (sess.error) P.append(el('div','hint error', sess.error));
-  }
-
-  // The settings live in the same panel now, where they apply: the session's rows
-  // while remoting, the MCP port while the computer is exposed. Idle is the row.
-  if (remoting || sharing) renderSettings(s, P);
+  P.append(section('Remote', ...remoteKids));
 }
 
 function lossPercent(sess){
+  // Prefer the client's own data-fragment counters: they are measured on the
+  // same connection and exclude parity, unlike the host's cumulative datagram
+  // total. Fall back to the old pair for an older peer.
+  const erased = sess.erased, data = sess.dataReceived;
+  if (erased !== undefined && data !== undefined && (erased + data) > 0) {
+    const loss = (erased / (erased + data)) * 100;
+    return loss.toFixed(loss < 1 ? 2 : 1) + '%';
+  }
   const sent = sess.sent || 0, received = sess.received || 0;
   if (!sent) return '—';
   const loss = Math.max(0, (sent - received) / sent) * 100;
@@ -991,215 +1031,241 @@ const bitrateStop = () => draft.settings.bitrate !== undefined
   ? Number(draft.settings.bitrate)
   : (draft.adaptive ? 0 : draft.cap);
 
-function renderSettings(s, P){
-  const sess = s.session || {role:'idle'};
-  const client = sess.role === 'client';
+function parityText(sess){
+  const parts = [];
+  if (sess.repaired !== undefined) parts.push('repaired ' + (sess.repaired || 0));
+  if (sess.dropped !== undefined) parts.push('dropped ' + (sess.dropped || 0));
+  if (sess.gated !== undefined) parts.push('gated ' + (sess.gated || 0));
+  return parts.length ? parts.join(' · ') : '—';
+}
 
+function streamContext(s){
+  const sess = s.session || {role:'idle'};
   const stream = sess.settings || s.stream || {};
   const hostState = sess.hostState || null;
-  const displays = (hostState && hostState.displays) || s.displays || [];
+  const displays = (hostState && hostState.displays)
+    || (sess.role === 'client' ? [] : (s.displays || []));
   const display = displays.find(d => d.id === (hostState && hostState.displayID)) || displays[0] || null;
   const nativeWidth = display ? display.width : (stream.width || 1920);
   const nativeHeight = display ? display.height : (stream.height || 1080);
-  // A fraction of the host's display, which is the only reading that means the
-  // same thing on two different panels.
   const savedScale = (stream.resolutionScale || 1) * 100;
   const scaleNow = draft.settings.resolutionScale !== undefined
     ? draft.settings.resolutionScale
     : Math.round(savedScale / 5) * 5;
+  const clientRefresh = s.clientRefreshRate || 0;
+  const hostRefresh = display && display.refreshRate ? display.refreshRate : 0;
+  const maxFps = Math.max(30, Math.min(240, clientRefresh || 240, hostRefresh || 240));
+  const fps = stream.frameRate || 60;
+  const audio = stream.audioKbps === 0 ? 0 : (stream.audioKbps || 96);
+  return {sess, stream, hostState, display, nativeWidth, nativeHeight,
+          scaleNow, clientRefresh, hostRefresh, maxFps, fps, audio};
+}
 
-  const atScale = n => Math.round(nativeWidth*n/100/2)*2 + ' × ' + Math.round(nativeHeight*n/100/2)*2;
-  if (client && display) P.append(rangeRow({label:'Resolution', min:10, max:100, step:5,
-    key:'resolutionScale', value:scaleNow, format:atScale}));
+// The host's StreamSettings.scaledSize: floor to whole pixels, then even.
+const scaledSize = (w, h, scale) => {
+  let W = Math.max(16, Math.floor(w * scale / 100));
+  let H = Math.max(16, Math.floor(h * scale / 100));
+  W -= W % 2; H -= H % 2;
+  return [W, H];
+};
 
-  let fps = 0, audio = 0;
-  if (client) {
-    seedBitrate(sess, stream);
-    fps = stream.frameRate || 60;
-    audio = stream.audioKbps === 0 ? 0 : (stream.audioKbps || 96);
-    // The min is 0 because 0 is Adaptive; the cap rides behind the stop so a
-    // user who leaves the slider there still has a number to send.
-    P.append(rangeRow({label:'Bitrate', min:BITRATE.min, max:BITRATE.max, step:BITRATE.step,
+function renderStreamSettings(s){
+  const c = streamContext(s);
+  const nodes = [];
+  if (c.display) {
+    nodes.push(rangeRow({label:'Resolution', min:10, max:100, step:5,
+      key:'resolutionScale', value:c.scaleNow,
+      format:n => { const [w,h] = scaledSize(c.nativeWidth, c.nativeHeight, n); return w + ' × ' + h; }}));
+  }
+  seedBitrate(c.sess, c.stream);
+  nodes.push(rangeRow({label:'Bitrate', min:BITRATE.min, max:BITRATE.max, step:BITRATE.step,
                        key:'bitrate', value:bitrateStop(), typed:200, zero:'Auto',
                        onSet: v => { if (v > 0) draft.cap = v; }}),
-             rangeRow({label:'Frame rate', min:5, max:240, step:1, key:'frameRate', value:fps, typed:240}),
-             rangeRow({label:'Audio rate', min:0, max:512, step:16, key:'audioKbps', value:audio,
+             rangeRow({label:'Frame rate', min:5, max:c.maxFps, step:1, key:'frameRate',
+                       value:c.fps, typed:c.maxFps}),
+             rangeRow({label:'Audio rate', min:0, max:512, step:16, key:'audioKbps', value:c.audio,
                        format:n => n === 0 ? 'off' : n + ' kbps'}));
-    const loss = lossPercent(sess);
-    const fec = el('div','field');
-    const fecValue = sess.effectiveFec !== undefined && sess.effectiveFec !== null
-      ? sess.effectiveFec
-      : (stream.fecOverhead !== undefined && stream.fecOverhead !== null ? stream.fecOverhead : 0.05);
-    const fvalue = el('div','value', 'auto · ' + Math.round(fecValue*100) + '%');
-    const link = 'lost ' + loss
-      + ' · dropped ' + (sess.dropped || 0)
-      + ' · repaired ' + (sess.repaired || 0)
-      + ' · gated ' + (sess.gated || 0)
-      + ' · resets ' + (sess.videoResets || 0);
-    fec.append(el('div','label','Parity'), el('div','sub', link), fvalue);
-    P.append(fec);
-  }
+  const fec = el('div','field');
+  const fecValue = c.sess.effectiveFec !== undefined && c.sess.effectiveFec !== null
+    ? c.sess.effectiveFec
+    : (c.stream.fecOverhead !== undefined && c.stream.fecOverhead !== null ? c.stream.fecOverhead : 0.1);
+  const fvalue = el('div','value', 'auto · ' + Math.round(fecValue*100) + '%');
+  const link = el('div','sub', parityText(c.sess)); link.id = 'parity-link';
+  fec.append(el('div','label','Parity'), link, fvalue);
+  nodes.push(fec);
+  if (streamError) { const note = el('div','hint error', streamError); note.id = 'apply-error'; nodes.push(note); }
+  return nodes;
+}
 
-  // The port is part of the same Apply, and what it did is state: this button is
-  // built from applyNotice, so a repaint cannot throw the outcome away.
+function streamApplyButton(s){
+  const label = streamApplying ? 'Applying' : (streamNotice ? streamNotice.text : 'Apply');
+  const tint = streamNotice && !streamNotice.ok ? ' destructive'
+    : (streamApplying || streamNotice ? '' : ' primary');
+  const apply = button(label, 'small' + tint, () => applyStreamSettings(s));
+  apply.id = 'apply-stream';
+  apply.disabled = streamApplying || !!streamNotice;
+  return apply;
+}
+
+const validPort = v => Number.isInteger(v) && v >= 1024 && v <= 65535;
+
+function renderPortSettings(s){
+  const nodes = [];
   const portRow = el('div','field');
-  const port = el('input'); port.type='number'; port.min='1024'; port.max='65535';
+  const port = el('input'); port.type='number'; port.id='mcp-port'; port.min='1024'; port.max='65535';
   port.value = String(draft.settings.port !== undefined ? draft.settings.port : portInForce(s));
-  const validPort = v => Number.isInteger(v) && v >= 1024 && v <= 65535;
   port.addEventListener('input', ()=>{
     const v = port.valueAsNumber;
     if (validPort(v)) setDraft('port', v);
     else { delete draft.settings.port; clearApplyError(); }
   });
-  // Built from that shared state, not from the node that started it: a repaint in
-  // the middle of the loop rebuilds this row, and the replacement has to say the
-  // same thing and stay inoperable.
-  const applyLabel = applying ? 'Applying' : (applyNotice ? applyNotice.text : 'Apply');
-  const applyTint = applyNotice && !applyNotice.ok ? ' destructive'
-    : (applying || applyNotice ? '' : ' primary');
-  const apply = button(applyLabel, 'small' + applyTint, () => applySettings());
-  apply.id = 'apply-settings'; apply.disabled = applying || !!applyNotice;
-  portRow.append(el('div','label','MCP port'), port, apply); P.append(portRow);
-  if (applyError) { const note = el('div','hint error', applyError); note.id = 'apply-error'; P.append(note); }
+  const label = portApplying ? 'Applying' : (portNotice ? portNotice.text : 'Apply');
+  const tint = portNotice && !portNotice.ok ? ' destructive'
+    : (portApplying || portNotice ? '' : ' primary');
+  const apply = button(label, 'small' + tint, () => applyPortSettings(s));
+  apply.id = 'apply-port';
+  apply.disabled = portApplying || !!portNotice;
+  portRow.append(el('div','label','MCP port'), port, apply);
+  nodes.push(portRow);
+  if (portError) { const note = el('div','hint error', portError); note.id = 'port-error'; nodes.push(note); }
+  return nodes;
+}
 
-  function restoreHostBitrate(){
-    const hostStream = (state && state.session && state.session.settings) || stream || {};
-    const cap = snapToStep(mbps(hostStream.bitrate), BITRATE.step);
-    draft.cap = cap > 0 ? cap : BITRATE.step;
-    draft.adaptive = !!hostStream.adaptive;
-  }
+function restoreHostBitrate(stream){
+  const hostStream = (state && state.session && state.session.settings) || stream || {};
+  const cap = snapToStep(mbps(hostStream.bitrate), BITRATE.step);
+  draft.cap = cap > 0 ? cap : BITRATE.step;
+  draft.adaptive = !!hostStream.adaptive;
+}
 
-  async function applySettings(){
-    // Not `apply.disabled`: that is one node's, and a rebuild has already replaced
-    // it. One Apply at a time is the page's state.
-    if (applying) return;
-    applying = true;
-    clearApplyError();
-    apply.disabled = true;
-    apply.classList.remove('primary');
-    apply.textContent = 'Applying';
-    const stop = new AbortController();
-    const deadline = setTimeout(() => stop.abort(), 12000);
-    let ok = true;
-    let navigated = false;
-    let wantedPort = null;
-    let failure = '';
-
-    try {
-      const portValue = port.valueAsNumber;
-      if (!validPort(portValue)) {
-        failure = 'Port must be a whole number from 1024 to 65535.';
-        throw new Error(failure);
-      }
-      wantedPort = portValue;
-
-      if (client) {
-        // The stop is the mode; the cap is a number either way, so a user sitting
-        // on Auto still sends the ceiling they meant.
-        const rawScale = Number(draft.settings.resolutionScale !== undefined ? draft.settings.resolutionScale : scaleNow);
-        const scale = Math.min(100, Math.max(10, snapToStep(Number.isFinite(rawScale) ? rawScale : scaleNow, 5)));
-        const rawFps = Number(draft.settings.frameRate !== undefined ? draft.settings.frameRate : fps);
-        const frameRate = Math.min(240, Math.max(1, Math.round(Number.isFinite(rawFps) ? rawFps : fps)));
-        const rawAudio = Number(draft.settings.audioKbps !== undefined ? draft.settings.audioKbps : audio);
-        const audioKbps = Math.min(512, Math.max(0,
-          Math.round((Number.isFinite(rawAudio) ? rawAudio : audio) / 16) * 16));
-        const stopValue = bitrateStop();
-        const adaptive = stopValue === 0;
-        const cap = Math.min(200, Math.max(BITRATE.step,
-          snapToStep(adaptive ? draft.cap : stopValue, BITRATE.step)));
-        const patch = {
-          resolutionScale: scale / 100,
-          width: Math.round(nativeWidth * scale / 100 / 2) * 2,
-          height: Math.round(nativeHeight * scale / 100 / 2) * 2,
-          bitrate: Math.round(cap * 1000000),
-          adaptive: adaptive,
-          frameRate: frameRate,
-          audioKbps: audioKbps
-        };
-        const sent = await postJSON('/api/settings', patch, stop.signal);
-        ok = sent.ok;
-        // The host is authoritative, so wait for it to report the change back
-        // rather than assuming the click did anything.
-        if (ok) {
-          let confirmed = false;
-          for (let i = 0; i < 12; i++) {
-            await new Promise(r => setTimeout(r, 200));
-            const res = await fetch('/api/state', {cache:'no-store', headers:uiHeaders(), signal:stop.signal});
-            if (!res.ok) continue;
-            const fresh = await res.json();
-            state = fresh;
-            const now = (fresh.session && fresh.session.settings) || {};
-            if (now.width === patch.width && now.height === patch.height
-                && Math.abs((now.resolutionScale === undefined ? 1 : now.resolutionScale)
-                            - patch.resolutionScale) <= 0.005
-                && now.frameRate === patch.frameRate
-                && !!now.adaptive === adaptive
-                && Math.round((now.bitrate||0)/10000) === Math.round(patch.bitrate/10000)
-                && now.audioKbps === patch.audioKbps) {
-              confirmed = true; break;
-            }
-          }
-          ok = confirmed;
+async function applyStreamSettings(s){
+  if (streamApplying) return;
+  const c = streamContext(s);
+  if (c.sess.role !== 'client') return;
+  streamApplying = true;
+  clearApplyError();
+  const stop = new AbortController();
+  const deadline = setTimeout(() => stop.abort(), 12000);
+  let ok = true;
+  let failure = '';
+  try {
+    const rawScale = Number(draft.settings.resolutionScale !== undefined ? draft.settings.resolutionScale : c.scaleNow);
+    const scale = Math.min(100, Math.max(10, snapToStep(Number.isFinite(rawScale) ? rawScale : c.scaleNow, 5)));
+    const rawFps = Number(draft.settings.frameRate !== undefined ? draft.settings.frameRate : c.fps);
+    const frameRate = Math.min(c.maxFps, Math.max(1, Math.round(Number.isFinite(rawFps) ? rawFps : c.fps)));
+    const rawAudio = Number(draft.settings.audioKbps !== undefined ? draft.settings.audioKbps : c.audio);
+    const audioKbps = Math.min(512, Math.max(0,
+      Math.round((Number.isFinite(rawAudio) ? rawAudio : c.audio) / 16) * 16));
+    const stopValue = bitrateStop();
+    const adaptive = stopValue === 0;
+    const cap = Math.min(200, Math.max(BITRATE.step,
+      snapToStep(adaptive ? draft.cap : stopValue, BITRATE.step)));
+    const [width, height] = scaledSize(c.nativeWidth, c.nativeHeight, scale);
+    const patch = {
+      resolutionScale: scale / 100,
+      width: width,
+      height: height,
+      bitrate: Math.round(cap * 1000000),
+      adaptive: adaptive,
+      frameRate: frameRate,
+      audioKbps: audioKbps
+    };
+    const sent = await postJSON('/api/settings', patch, stop.signal);
+    ok = sent.ok;
+    if (ok) {
+      let confirmed = false;
+      for (let i = 0; i < 12; i++) {
+        await new Promise(r => setTimeout(r, 200));
+        const res = await fetch('/api/state', {cache:'no-store', headers:uiHeaders(), signal:stop.signal});
+        if (!res.ok) continue;
+        const fresh = await res.json();
+        state = fresh;
+        const now = (fresh.session && fresh.session.settings) || {};
+        if (now.width === patch.width && now.height === patch.height
+            && Math.abs((now.resolutionScale === undefined ? 1 : now.resolutionScale)
+                        - patch.resolutionScale) <= 0.005
+            && now.frameRate === patch.frameRate
+            && !!now.adaptive === adaptive
+            && Math.round((now.bitrate||0)/10000) === Math.round(patch.bitrate/10000)
+            && now.audioKbps === patch.audioKbps) {
+          confirmed = true; break;
         }
-        // What the host took is the page's policy from here on. A refusal leaves
-        // it alone, so the control goes back to the number that is in force.
-        if (ok) { draft.adaptive = adaptive; draft.cap = cap; }
       }
-
-      if (ok && wantedPort !== portInForce(s)) {
-        const moved = await postJSON('/api/port',{port:wantedPort}, stop.signal);
-        if (!moved.ok) ok = false;
-        else navigated = true;
-      }
-    } catch (err) {
-      ok = false;
-      if (!failure) failure = (err && err.name === 'AbortError')
-        ? 'The settings were not applied (timed out).'
-        : 'The settings were not applied.';
-    } finally {
-      clearTimeout(deadline);
-      applying = false;
+      ok = confirmed;
     }
-
-    if (navigated) {
-      // A navigation that does not happen must not leave the row saying Applying.
-      const btn = $('apply-settings');
-      if (btn) {
-        btn.textContent = 'Apply'; btn.classList.remove('destructive');
-        btn.classList.add('primary'); btn.disabled = false;
-      }
-      location.replace('http://127.0.0.1:' + wantedPort + '/');
-      return;
-    }
-
-    if (!ok) restoreHostBitrate();
-    // The outcome has to outlive the repaint that reports it - and there may be no
-    // repaint at all: refresh() paints only a changed signature, which a refusal
-    // never produces and a success produces only when something really changed. So
-    // the label is read back from applyNotice whenever this row is built, and the
-    // render below is what a refusal gets instead of a repaint: without it the note
-    // would wait for the next unrelated one. The timer looks the button up by id, so
-    // it resets whichever node is on screen.
-    applyNotice = {ok, text: ok ? 'Applied' : 'Failed'};
-    applyError = ok ? '' : (failure || 'The settings were not applied.');
-    draft.settings = {};
-    await refresh(true);
-    if (inUse() || aboutAnimating) {
-      deferredRender = true;
-    } else if (state) {
-      lastSig = signature(state);
-      render(state);   // a failure repainted nothing: this is what puts the note on screen
-    }
-    setTimeout(() => {
-      applyNotice = null;
-      const btn = $('apply-settings');
-      if (!btn) return;
-      btn.textContent = 'Apply'; btn.classList.remove('destructive');
-      btn.classList.add('primary'); btn.disabled = false;
-    }, ok ? 900 : 1200);
+    if (ok) { draft.adaptive = adaptive; draft.cap = cap; }
+  } catch (err) {
+    ok = false;
+    failure = (err && err.name === 'AbortError')
+      ? 'The settings were not applied (timed out).'
+      : 'The settings were not applied.';
+  } finally {
+    clearTimeout(deadline);
+    streamApplying = false;
   }
+  if (!ok) restoreHostBitrate(c.stream);
+  streamNotice = {ok, text: ok ? 'Applied' : 'Failed'};
+  streamError = ok ? '' : (failure || 'The settings were not applied.');
+  for (const k of SESSION_KEYS) delete draft.settings[k];
+  await refresh(true);
+  if (inUse() || aboutAnimating) {
+    deferredRender = true;
+  } else if (state) {
+    lastSig = signature(state);
+    render(state);
+  }
+  setTimeout(() => {
+    streamNotice = null;
+    const btn = $('apply-stream');
+    if (!btn) return;
+    btn.textContent = 'Apply'; btn.classList.remove('destructive');
+    btn.classList.add('primary'); btn.disabled = false;
+  }, ok ? 900 : 1200);
+}
 
-  requestAnimationFrame(postHeight);
+async function applyPortSettings(s){
+  if (portApplying) return;
+  const input = $('mcp-port');
+  const v = input ? input.valueAsNumber : NaN;
+  clearApplyError();
+  if (!validPort(v)) {
+    portError = 'Port must be a whole number from 1024 to 65535.';
+    if (state) { lastSig = signature(state); render(state); }
+    return;
+  }
+  portApplying = true;
+  let ok = true;
+  let failure = '';
+  try {
+    const moved = await postJSON('/api/port',{port:v});
+    ok = moved.ok;
+    if (!ok) failure = 'The port could not be changed.';
+  } catch (err) {
+    ok = false;
+    failure = 'The port could not be changed.';
+  }
+  portApplying = false;
+  if (ok) {
+    portNotice = {ok:true, text:'Applied'};
+    portError = '';
+    delete draft.settings.port;
+    const btn = $('apply-port');
+    if (btn) { btn.textContent = 'Applied'; btn.disabled = true; }
+    location.replace('http://127.0.0.1:' + v + '/');
+    return;
+  }
+  portNotice = {ok:false, text:'Failed'};
+  portError = failure;
+  delete draft.settings.port;
+  await refresh(true);
+  if (state) { lastSig = signature(state); render(state); }
+  setTimeout(() => {
+    portNotice = null;
+    const btn = $('apply-port');
+    if (!btn) return;
+    btn.textContent = 'Apply'; btn.classList.remove('destructive');
+    btn.classList.add('primary'); btn.disabled = false;
+  }, 1200);
 }
 
 function updateStats(s){
@@ -1210,13 +1276,16 @@ function updateStats(s){
     const n = document.getElementById(statId(k));
     if (n) n.textContent = v;
   }
+  const parity = document.getElementById('parity-link');
+  if (parity) parity.textContent = parityText(sess);
 }
 
 function signature(s){
   return JSON.stringify({
     ax:s.ax, scr:s.scr, port:s.port, appIcon:s.appIcon, version:s.version,
+    clientRefreshRate:s.clientRefreshRate, reconnecting:s.reconnecting,
     hosts:(s.hosts||[]).map(h=>[h.id,h.alias,h.address]),
-    displays:(s.displays||[]).map(d=>[d.id,d.width,d.height,d.name,d.scale,d.main]),
+    displays:(s.displays||[]).map(d=>[d.id,d.width,d.height,d.name,d.scale,d.main,d.refreshRate]),
     remote:s.remote?[s.remote.expose, s.remote.address, s.remote.token]:null,
     session:s.session?{role:s.session.role,hostId:s.session.hostId,profileName:s.session.profileName,
                        settings:s.session.settings,configured:s.session.configured,

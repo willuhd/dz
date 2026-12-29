@@ -375,10 +375,10 @@ final class MCPServer: NSObject {
         return fd
     }
 
-    func start(port: UInt16) {
+    func start(port: UInt16, force: Bool = false) {
         // Bind the new port before retiring the old listener, so a failed port
         // change leaves the working server exactly where it was.
-        if port == self.port && listenFd >= 0 {
+        if !force, port == self.port && listenFd >= 0 {
             UserDefaults.standard.set(Int(port), forKey: "mcpPort")
             return
         }
@@ -926,8 +926,10 @@ final class MCPServer: NSObject {
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 MCPServer.bindAll = expose
-                self.stop()
-                self.start(port: self.port)
+                // Rebind in place: start() binds the new listener before
+                // retiring the old one, so a failed rebind leaves the panel's
+                // own server alive instead of closing it first.
+                self.start(port: self.port, force: true)
             }
             let payload: [String: Any] = ["ok": true, "expose": expose,
                                           "token": MCPServer.remoteToken,
