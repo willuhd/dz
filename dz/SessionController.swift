@@ -52,21 +52,6 @@ final class SessionController: NSObject {
     private var reconnectAttempt = 0
     private var reconnecting = false
     private var isStopping = false
-    private var wakeObservers: [NSObjectProtocol] = []
-
-    override init() {
-        super.init()
-        let center = NSWorkspace.shared.notificationCenter
-        for name in [NSWorkspace.didWakeNotification, NSWorkspace.screensDidWakeNotification] {
-            wakeObservers.append(center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
-                self?.handleWake()
-            })
-        }
-    }
-
-    deinit {
-        for observer in wakeObservers { NSWorkspace.shared.notificationCenter.removeObserver(observer) }
-    }
 
     /// Called when a session starts or stops so the menubar can update.
     var onChange: (() -> Void)?
@@ -355,6 +340,7 @@ final class SessionController: NSObject {
             session.view.onStreamSizeChange = { [weak self] size in
                 self?.applyStreamSize(size) ?? false
             }
+            let keepWindow = reconnecting
             client = session
             role = .client
             reconnecting = false
@@ -374,9 +360,25 @@ final class SessionController: NSObject {
                 let initialSize = Self.initialStreamSize(settings: settings, hostState: initial)
                 DispatchQueue.main.async {
                     guard self.sessionGeneration == generation, self.client === session else { return }
-                    self.showWindow(for: session.view, size: initialSize)
-                    session.start()
-                    self.onChange?()
+                    if keepWindow, let window = self.window {
+                        let oldView = self.streamView
+                        // Retire the old view before the new one installs the
+                        // shared input tap; otherwise the old teardown stops
+                        // the tap the new view just installed.
+                        oldView?.prepareForTeardown()
+                        session.view.frame = NSRect(origin: .zero, size: window.contentLayoutRect.size)
+                        session.view.autoresizingMask = [.width, .height]
+                        window.contentView = session.view
+                        self.streamView = session.view
+                        window.contentAspectRatio = initialSize
+                        window.makeFirstResponder(session.view)
+                        session.start()
+                        self.onChange?()
+                    } else {
+                        self.showWindow(for: session.view, size: initialSize)
+                        session.start()
+                        self.onChange?()
+                    }
                 }
             }
         } catch {
@@ -644,17 +646,24 @@ final class SessionController: NSObject {
         guard let address = activeAddress, let settings = activeSettings else { return }
         let hostID = activeHostID
         let profileName = activeProfileName
-        stop()
+        // Rebuild the session without closing the client window: the old
+        // session's sockets are retired in the background while the new one
+        // connects, and finishConnect swaps the new view into the same window.
+        let oldClient = client
+        client = nil
+        role = nil
+        statsTimer?.cancel()
+        statsTimer = nil
+        hostState = nil
+        if let oldClient {
+            teardownGroup.enter()
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                oldClient.stop()
+                self?.teardownGroup.leave()
+            }
+        }
         connectInternal(to: address, settings: settings, hostID: hostID,
                         profileName: profileName, reconnecting: true)
-    }
-
-    private func handleWake() {
-        if role == .client {
-            clientLostConnection()
-        } else if role == .host {
-            host?.handleWake()
-        }
     }
 
     func stop(wait: Bool = false) {

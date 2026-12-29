@@ -468,6 +468,10 @@ final class HostSession {
                 _ = self.control?.send(hostState: self.state)
                 NSLog("dz: client connected from %@", peer)
             } catch {
+                self.stateLock.lock()
+                self.configurationError = "could not open the video path: " + String(describing: error)
+                self.stateLock.unlock()
+                _ = self.control?.send(hostState: self.state)
                 NSLog("dz: could not open the video path to %@: %@", peer, "\(error)")
             }
         }
@@ -1421,6 +1425,9 @@ final class HostSession {
             }
             self.stateLock.unlock()
             guard still else { source.stop(); return }
+            // The client may have been staring at a stale reference while
+            // capture was down; give it a fresh starting point.
+            self.encoder?.requestKeyframe()
             NSLog("dz: capture restarted on display %u", target)
             _ = self.control?.send(hostState: self.state)
             self.onStateChange?()
@@ -1503,12 +1510,6 @@ final class HostSession {
         if sinceEncode >= heartbeatInterval, let buffer = source?.latestFrame() {
             pipeline(buffer, generation: generation)
         }
-    }
-
-    /// A display wake can leave ScreenCaptureKit and the encoder stale even
-    /// when the sockets survived; rebuild the pipeline if a client is waiting.
-    func handleWake() {
-        acceptConfiguration(nil)
     }
 
     private func pipeline(_ buffer: CVPixelBuffer, generation: UInt64) {
