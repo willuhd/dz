@@ -1519,7 +1519,10 @@ final class HostSession {
         // a round trip, the exact cost the pacer exists to remove. Skipping the
         // capture instead leaves the chain intact and the next picture is the
         // freshest one.
-        if !keyframePending, pacer?.isBusy == true {
+        // Never queue a second keyframe behind a keyframe that is still being
+        // spread. The client can expire the old one and ask again; queueing a
+        // new one only delays the wire and makes every later frame stale.
+        if pacer?.isBusy == true {
             stateLock.lock(); framesSkipped += 1; skippedBusy += 1; stateLock.unlock()
             return
         }
@@ -1766,10 +1769,12 @@ final class ClientSession {
     /// rebuild the session instead of leaving a dead client on screen.
     var onDisconnect: (() -> Void)?
     private var disconnectNotified = false
-    /// When the host last sent anything on the control channel. RTT pings and
-    /// host stats arrive at least once a second while the link is alive.
-    private var lastHostActivity = Date()
     private var lastReconfigureAt = Date.distantPast
+    /// Set once `start()` has sent the initial profile. The host reports
+    /// configured=false while it is rebuilding capture, and that must not be
+    /// mistaken for a lost configuration and answered with another configure.
+    private var configureSent = false
+    private var hostWasConfigured = false
     private let receiveQueue = DispatchQueue(label: "dz.receive", qos: .userInteractive)
     private let display = try? DisplayConverter()
     private let clipboard: ClipboardSync
@@ -1849,6 +1854,9 @@ final class ClientSession {
     private var awaitingKeyframe = true
     /// When the gate closed, for the watchdog that gives up on a keyframe.
     private var awaitingSince: Date?
+    /// When the last keyframe request went out, so recovery waits for the
+    /// answer instead of resetting a keyframe that is still on the wire.
+    private var keyframeRequestedAt: Date?
     private var nextKeyframeRequestAt = Date.distantPast
     /// The receive-side counters, for the panel: what the link actually did.
     /// The assembler is owned by the receive loop, so it copies its counters
@@ -1873,7 +1881,7 @@ final class ClientSession {
         linkSnapshot.malformed = assembler.malformed
         linkSnapshot.erased = assembler.erased
         linkSnapshot.released = assembler.released
-        linkSnapshot.gated = gatedFrames
+        linkSnapshot.gated = gatedFrames + assembler.gated
         linkSnapshot.gaps = assembler.gaps
         stateLock.unlock()
     }
@@ -1957,9 +1965,9 @@ final class ClientSession {
         // offers it, and a paste keeps arriving on the control stream.
         self.clipboardPort = clipboardPort
         self.clipboardStream = try? ClipboardStream.listen(port: clipboardPort)
-        self.audioPlayout = AudioPlayout(maxAgeSeconds: Self.age(for: self.requestedSettings),
+        self.audioPlayout = AudioPlayout(maxAgeSeconds: Self.audioAge(for: self.requestedSettings),
                                          emitConcealmentMarkers: true)
-        self.assembler = FrameAssembler(maxAgeSeconds: Self.age(for: self.requestedSettings))
+        self.assembler = FrameAssembler(maxAgeSeconds: Self.videoAge(for: self.requestedSettings))
         self.control = channel
         self.view = StreamView(frame: NSRect(x: 0, y: 0, width: self.requestedSettings.width,
                                              height: self.requestedSettings.height))
@@ -1976,9 +1984,6 @@ final class ClientSession {
         coalescer.send = { [weak self] event in self?.sendInput(event) }
         control.onMessage = { [weak self] message in
             guard let self else { return }
-            self.stateLock.lock()
-            self.lastHostActivity = Date()
-            self.stateLock.unlock()
             switch message {
             case .stats(let stats):
                 self.stateLock.lock(); self.hostStats = stats; self.stateLock.unlock()
@@ -2022,16 +2027,10 @@ final class ClientSession {
             guard let self else { return }
             self.stateLock.lock()
             let answers = self.hostState?.rtt == true
-            let alive = self.running
-            let silent = Date().timeIntervalSince(self.lastHostActivity)
             self.pingSeq &+= 1
             let probe = RttProbe(seq: self.pingSeq,
                                  clientMicros: DispatchTime.now().uptimeNanoseconds / 1000)
             self.stateLock.unlock()
-            if alive, silent > 5 {
-                self.handleControlDisconnect()
-                return
-            }
             guard answers else { return }
             _ = self.control.send(ping: probe)
         }
@@ -2199,8 +2198,16 @@ final class ClientSession {
         if packed { _ = control.sendPacked(event) } else { _ = control.send(event) }
     }
 
-    private static func age(for settings: StreamSettings) -> Double {
-        max(0.05, Double(settings.jitterFrames) / Double(max(1, settings.frameRate)) * 2)
+    /// Reassembly is not presentation. A frame's fragments can legitimately
+    /// take longer than a few frame intervals to cross a jittery link, and a
+    /// keyframe takes much longer still; expiring on the jitter-buffer
+    /// interval turned normal jitter into packet loss and a keyframe loop.
+    private static func videoAge(for settings: StreamSettings) -> Double {
+        max(1.5, Double(settings.jitterFrames) / Double(max(1, settings.frameRate)) * 2)
+    }
+
+    private static func audioAge(for settings: StreamSettings) -> Double {
+        max(0.5, Double(settings.jitterFrames) / Double(max(1, settings.frameRate)) * 2)
     }
 
     /// The session's one clock for the frame path: this Mac's uptime in
@@ -2240,6 +2247,8 @@ final class ClientSession {
         let target = (width: state.settings.width, height: state.settings.height)
         let changedSize = effectiveSettings?.width != target.width
             || effectiveSettings?.height != target.height
+        let changedTiming = effectiveSettings?.frameRate != state.settings.frameRate
+            || effectiveSettings?.jitterFrames != state.settings.jitterFrames
         hostState = state
         effectiveSettings = state.settings
         if expectedVideoSize?.width != target.width || expectedVideoSize?.height != target.height {
@@ -2249,11 +2258,15 @@ final class ClientSession {
             // stream and must not paint over the switch.
             pendingDisplay = nil
         }
-        if changedSize {
+        if changedSize || changedTiming {
             // The receive loop owns the assembler and never returns, so a block
             // queued behind it would never run. It asks for the rebuild instead.
-            pendingAssemblerAge = Self.age(for: state.settings)
+            pendingAssemblerAge = Self.videoAge(for: state.settings)
         }
+        if state.configured { hostWasConfigured = true }
+        let shouldReconfigure = configureSent && hostWasConfigured && !state.configured
+            && state.error != nil && Date().timeIntervalSince(lastReconfigureAt) > 15
+        if shouldReconfigure { lastReconfigureAt = Date() }
         // At the renderer boundary too: until a picture of the announced shape
         // arrives, drop every other shape. The renderer gate updates under its
         // own lock rather than on main: a new-shape frame decoded immediately
@@ -2266,12 +2279,11 @@ final class ClientSession {
             hostStateReady.signal()
         }
         stateLock.unlock()
-        // A host that lost capture or was rebuilt reports configured=false.
-        // Re-send the profile so it can rebuild without waiting for the user
-        // to stop and reconnect; throttle so a permanently failing capture
-        // does not turn into a configure storm.
-        if !state.configured, Date().timeIntervalSince(lastReconfigureAt) > 2 {
-            lastReconfigureAt = Date()
+        // A host rebuilding capture also reports configured=false; that is not
+        // a lost profile and must not be answered with another configure. Only
+        // a previously configured host that reports an actual capture error
+        // gets a throttled retry.
+        if shouldReconfigure {
             _ = control.send(configure: requestedSettings)
         }
         if let error = state.error {
@@ -2309,7 +2321,9 @@ final class ClientSession {
             let clean = try settings.validated()
             stateLock.lock()
             requestedSettings = clean
-            pendingAssemblerAge = Self.age(for: clean)
+            pendingAssemblerAge = Self.videoAge(for: clean)
+            configureSent = true
+            lastReconfigureAt = Date()
             stateLock.unlock()
             _ = control.send(configure: clean)
         } catch {
@@ -2349,7 +2363,6 @@ final class ClientSession {
         running = true
         loopRunning = true
         disconnectNotified = false
-        lastHostActivity = Date()
         stateLock.unlock()
         control.enableKeepalive()
         // What this client can read, before anything is asked of the host. The
@@ -2380,6 +2393,10 @@ final class ClientSession {
                 }
             }
         }
+        stateLock.lock()
+        configureSent = true
+        lastReconfigureAt = Date()
+        stateLock.unlock()
         _ = control.send(configure: requestedSettings)
         _ = control.send(pointerCapture: view.pointerCapture == .locked)
         startRoundTripProbe()
@@ -2561,46 +2578,58 @@ final class ClientSession {
     /// encoding before a request is made.
     private func considerRecovery() {
         let now = Date()
-        // A keyframe at 4K/5K can take several seconds to cross a paced link.
-        // Resetting while its fragments are still arriving throws it away and
-        // asks for another one, which is the "Reconnecting video…" loop.
-        let assembling = assembler.pendingFrames > 0
+        // A keyframe can take seconds to cross a paced link, and fragments
+        // may still be arriving. Resetting while any frame is buffered throws
+        // away the very keyframe the client asked for.
+        let assembling = assembler.hasBufferedFrames
         stateLock.lock()
         let idle = now.timeIntervalSince(lastFrameAt)
         let due = now >= nextRecoveryAt
-        // The host sends at least one frame a second, so silence this long
-        // cannot mean "nothing changed". The allowance grows with the measured
-        // round trip, since a slow link legitimately takes longer.
         let rttNow = rtt.currentMs
         let patience = Self.patience(rttMs: rttNow)
-        // A gate that never opens is a dead stream with a polite mask: it is
-        // still worth one real reset if the keyframe never comes.
-        let gatedFor = awaitingSince.map { now.timeIntervalSince($0) } ?? 0
-        let silent = (idle > patience || gatedFor > 2) && !assembling
+        let waitingForKeyframe = awaitingKeyframe
+        let awaitingFor = awaitingSince.map { now.timeIntervalSince($0) } ?? 0
+        let requestAge = keyframeRequestedAt.map { now.timeIntervalSince($0) }
+        // A keyframe request gets a much longer grace period than an ordinary
+        // stall: resetting it only restarts the same wait and asks for another
+        // keyframe. While it is in flight, re-ask periodically without
+        // discarding the assembler or decoder.
+        let keyframePatience = max(8.0, patience + 5.0)
+        let silent = !assembling && (waitingForKeyframe
+            ? awaitingFor > keyframePatience
+            : idle > patience)
         let hostFps = hostStats?.fps ?? 0
         let producing = hostFps > 0.5
-        if silent, due, producing {
+        let requestAgain = waitingForKeyframe && !assembling && producing
+            && (requestAge == nil || requestAge! > 2.0)
+        let reset = silent && due && producing
+        if reset {
             nextRecoveryAt = now.addingTimeInterval(recoveryBackoff)
             recoveryBackoff = min(recoveryBackoff * 2, 4)
             videoResets += 1
         }
         stateLock.unlock()
-        guard silent, due, producing else { return }
+        if requestAgain { requestFreshFrame() }
+        guard reset else { return }
         // A blank slate, not another patch on a broken sequence: forget the
         // frames that never arrived and take the next one as the start.
         DispatchQueue.main.async { [weak self] in
             self?.view.setStatus("Reconnecting video…")
         }
         stateLock.lock(); pendingReset = true; stateLock.unlock()
-        _ = control.sendRequestKeyframe()
+        requestFreshFrame(force: true)
     }
 
-    /// Asks the host for a keyframe, at most four times a second.
-    private func requestFreshFrame() {
+    /// Asks the host for a keyframe, throttled so repeated recovery checks do
+    /// not build a queue of keyframes on the host.
+    private func requestFreshFrame(force: Bool = false) {
         let now = Date()
         stateLock.lock()
-        let due = now >= nextKeyframeRequestAt
-        if due { nextKeyframeRequestAt = now.addingTimeInterval(0.25) }
+        let due = force || now >= nextKeyframeRequestAt
+        if due {
+            nextKeyframeRequestAt = now.addingTimeInterval(1.0)
+            keyframeRequestedAt = now
+        }
         stateLock.unlock()
         guard due else { return }
         _ = control.sendRequestKeyframe()
@@ -2620,6 +2649,7 @@ final class ClientSession {
             seenGaps = 0
             awaitingKeyframe = true
             awaitingSince = Date()
+            requestFreshFrame()
         } else if reset {
             assembler.reset()
             decoder.reset()
@@ -2636,13 +2666,11 @@ final class ClientSession {
     private func syncAssemblerGap() {
         guard assembler.waitingForKeyframe else { return }
         stateLock.lock()
-        let already = awaitingKeyframe
-        if !already {
-            awaitingKeyframe = true
-            awaitingSince = Date()
-        }
+        let hadGate = awaitingKeyframe && awaitingSince != nil
+        awaitingKeyframe = true
+        if awaitingSince == nil { awaitingSince = Date() }
         stateLock.unlock()
-        if !already { requestFreshFrame() }
+        if !hadGate { requestFreshFrame() }
     }
 
     /// One frame, in the order the assembler released it.

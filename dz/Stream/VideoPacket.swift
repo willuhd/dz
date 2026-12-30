@@ -237,6 +237,10 @@ final class FrameAssembler {
     private(set) var dataReceived = 0
     private(set) var duplicates = 0
     private(set) var dropped = 0
+    /// Frames intentionally dropped because their reference chain was already
+    /// broken (or superseded by a keyframe). They are client-side gating, not
+    /// link loss, so the congestion controller must not charge them to the link.
+    private(set) var gated = 0
     private(set) var stale = 0
     private(set) var recovered = 0
     private(set) var malformed = 0
@@ -258,6 +262,20 @@ final class FrameAssembler {
     /// frames at most; 128 leaves reorder headroom while stopping an attacker
     /// from accumulating completed frames for ever (they used to be unbounded).
     private let maxReadyFrames = 128
+    /// Whether `nextExpected` has been anchored to a real frame yet. Before
+    /// that, a host may start at any frame index (including near UInt32.max)
+    /// and the wrap-aware comparisons have no meaningful origin.
+    private var hasEstablishedSequence = false
+
+    /// Whether a frame is behind another in the modular frame-index space.
+    private static func isBefore(_ a: UInt32, _ b: UInt32) -> Bool {
+        let distance = b &- a
+        return distance > 0 && distance < 0x8000_0000
+    }
+
+    private static func isAfter(_ a: UInt32, _ b: UInt32) -> Bool {
+        isBefore(b, a)
+    }
 
     func ingest(_ packet: VideoPacket, now: UInt64 = DispatchTime.now().uptimeNanoseconds) -> Data? {
         received += 1
@@ -270,7 +288,10 @@ final class FrameAssembler {
             return nil
         }
         if recentlyCompleted.contains(packet.frameIndex) { stale += 1; return nil }
-        if packet.frameIndex < nextExpected { stale += 1; return nil }
+        if hasEstablishedSequence, Self.isBefore(packet.frameIndex, nextExpected) {
+            stale += 1
+            return nil
+        }
         // Joining a stream that is already running. The threshold matters: a
         // frame that is merely a little ahead is ordinary reordering and must
         // wait, only a jump this far means the sequence started long ago.
@@ -289,7 +310,8 @@ final class FrameAssembler {
                 gapSince = nil
             }
         }
-        if needsKeyframe, packet.isKeyframe, packet.frameIndex > nextExpected {
+        if needsKeyframe, packet.isKeyframe,
+           !hasEstablishedSequence || Self.isAfter(packet.frameIndex, nextExpected) {
             skip(to: packet.frameIndex)
         }
 
@@ -382,12 +404,14 @@ final class FrameAssembler {
         // arrived, and start there.
         if keyframe {
             needsKeyframe = false
-            if index > nextExpected { skip(to: index) }
+            if !hasEstablishedSequence || Self.isAfter(index, nextExpected) {
+                skip(to: index)
+            }
         }
         // A frame waiting behind a missing one starts the gap timer now, so the
         // wait is measured from when it became ready rather than from the first
         // time something happened to ask.
-        if gapSince == nil, index > nextExpected { gapSince = now }
+        if gapSince == nil, index != nextExpected { gapSince = now }
     }
 
     /// Moves the release point forward to `index`, dropping buffered frames
@@ -397,21 +421,24 @@ final class FrameAssembler {
     /// and kept lowestSeen below nextExpected.
     private func skip(to index: UInt32) {
         nextExpected = index
+        hasEstablishedSequence = true
         // The gap timer belonged to the frame just skipped past.
         gapSince = nil
-        for stale in ready.keys.filter({ $0 < index }) {
+        for stale in ready.keys.filter({ Self.isBefore($0, index) }) {
             if let gone = ready.removeValue(forKey: stale) {
                 bufferedBytes -= gone.count
                 dropped += 1
+                gated += 1
             }
             readySince.removeValue(forKey: stale)
             readyKeyframe.removeValue(forKey: stale)
         }
-        for stale in pending.keys.filter({ $0 < index }) {
+        for stale in pending.keys.filter({ Self.isBefore($0, index) }) {
             if let gone = pending.removeValue(forKey: stale) {
                 bufferedBytes -= gone.byteCount
                 erased += Int(gone.count) - gone.data.count
                 dropped += 1
+                gated += 1
             }
         }
     }
@@ -432,13 +459,16 @@ final class FrameAssembler {
             // valid frame, and keep advancing until a keyframe or nothing.
             if needsKeyframe, !keyframe {
                 dropped += 1
+                gated += 1
                 nextExpected &+= 1
+                hasEstablishedSequence = true
                 gapSince = nil
                 continue
             }
             lastReleasedKeyframe = keyframe
             if keyframe { needsKeyframe = false }
             nextExpected &+= 1
+            hasEstablishedSequence = true
             released += 1
             // The gap timer measured the wait for the frame just released.
             gapSince = nil
@@ -569,6 +599,7 @@ final class FrameAssembler {
         recentlyCompleted.removeAll()
         completionOrder.removeAll()
         nextExpected = 0
+        hasEstablishedSequence = false
         bufferedBytes = 0
         recoveryWorkWindow = 0
         recoveryWorkUsed = 0
@@ -603,6 +634,7 @@ final class FrameAssembler {
             // and the stream stops even though frames are arriving.
             if index == nextExpected {
                 nextExpected &+= 1
+                hasEstablishedSequence = true
                 needsKeyframe = true
                 gaps += 1
                 gapSince = nil
@@ -617,13 +649,14 @@ final class FrameAssembler {
             gaps += 1
             needsKeyframe = true
             nextExpected &+= 1
+            hasEstablishedSequence = true
             gapSince = nil
         }
         // The frame being waited for may simply never arrive: nothing is pending
         // for it, so nothing above expires. A gap timer ends that wait once it
         // has lasted as long as a frame is allowed to.
         if pending[nextExpected] == nil, ready[nextExpected] == nil,
-           let lowest = lowestSeen, lowest > nextExpected {
+           let lowest = lowestSeen, lowest != nextExpected {
             if let since = gapSince {
                 if now &- since > maxAgeNanos {
                     // A frame given up on breaks the chain just as surely as
@@ -632,6 +665,7 @@ final class FrameAssembler {
                     let skipped = Int(min(lowest &- nextExpected, 1_024))
                     if skipped > 0 { dropped += skipped }
                     nextExpected = lowest
+                    hasEstablishedSequence = true
                     gapSince = nil
                     needsKeyframe = true
                     gaps += 1
@@ -647,9 +681,25 @@ final class FrameAssembler {
 
     /// Lowest frame index currently buffered, used to resynchronise after a gap.
     private var lowestSeen: UInt32? {
-        let candidates = Array(pending.keys) + Array(ready.keys)
-        return candidates.min()
+        var best: UInt32?
+        var bestDistance = UInt32.max
+        for candidate in pending.keys {
+            let distance = candidate &- nextExpected
+            if distance < 0x8000_0000, distance < bestDistance {
+                best = candidate
+                bestDistance = distance
+            }
+        }
+        for candidate in ready.keys {
+            let distance = candidate &- nextExpected
+            if distance < 0x8000_0000, distance < bestDistance {
+                best = candidate
+                bestDistance = distance
+            }
+        }
+        return best
     }
 
     var pendingFrames: Int { pending.count }
+    var hasBufferedFrames: Bool { !pending.isEmpty || !ready.isEmpty }
 }

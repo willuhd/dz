@@ -83,11 +83,15 @@ final class AV1Decoder {
     }
 
     /// Pushes one packet and returns a decoded frame if one came out.
+    ///
+    /// dav1d's contract is a send/get loop: a send can be refused with EAGAIN
+    /// while earlier input is still in flight, and a picture can become ready
+    /// only after more than one packet has been offered. A held packet is
+    /// retried here instead of being parked behind the queue until overflow.
     func decode(_ packet: Data) throws -> CVPixelBuffer? {
         guard let context else { return nil }
 
-        // Take anything already finished, and retry a held packet while there
-        // is room for it, before deciding the queue is full.
+        // Take anything already finished before deciding the queue is full.
         if let frame = try drain(context) {
             guard pending.count < Self.maxPending else { throw DecodeError.queueOverflow }
             pending.append(packet)
@@ -95,60 +99,60 @@ final class AV1Decoder {
         }
         guard pending.count < Self.maxPending else { throw DecodeError.queueOverflow }
         pending.append(packet)
-        if carry != nil { return nil }
-        guard !pending.isEmpty else { return nil }
-        let next = pending.removeFirst()
 
-        var data = Dav1dData()
-        guard let raw = dav1d_data_create(&data, next.count) else {
-            throw DecodeError.send(-1)
-        }
-        next.withUnsafeBytes { source in
-            if let base = source.baseAddress {
-                UnsafeMutableRawPointer(raw).copyMemory(from: base, byteCount: next.count)
+        while true {
+            if let frame = try drain(context) { return frame }
+            if carry != nil {
+                var held = carry!
+                let retried = dav1d_send_data(context, &held)
+                if retried == Self.again {
+                    // EAGAIN leaves the reference untouched; keep it for the
+                    // next call rather than unreffing a packet dav1d still owns.
+                    carry = held
+                    return nil
+                }
+                if retried < 0 {
+                    dav1d_data_unref(&held)
+                    carry = nil
+                    throw DecodeError.send(retried)
+                }
+                // On success dav1d consumed the reference and cleared it.
+                carry = nil
+                continue
             }
-        }
+            guard !pending.isEmpty else { return nil }
+            let next = pending.removeFirst()
 
-        let sent = dav1d_send_data(context, &data)
-        if sent == Self.again {
-            carry = data
-            return nil
+            var data = Dav1dData()
+            guard let raw = dav1d_data_create(&data, next.count) else {
+                throw DecodeError.send(-1)
+            }
+            next.withUnsafeBytes { source in
+                if let base = source.baseAddress {
+                    UnsafeMutableRawPointer(raw).copyMemory(from: base, byteCount: next.count)
+                }
+            }
+
+            let sent = dav1d_send_data(context, &data)
+            if sent == Self.again {
+                carry = data
+                return nil
+            }
+            if sent < 0 {
+                dav1d_data_unref(&data)
+                throw DecodeError.send(sent)
+            }
+            // On success ownership passed to dav1d; do not unref it again.
         }
-        if sent < 0 {
-            dav1d_data_unref(&data)
-            throw DecodeError.send(sent)
-        }
-        dav1d_data_unref(&data)
-        return try drain(context)
     }
 
-    /// One picture if there is one, offering a held packet again when there is
-    /// room for it.
+    /// One picture if there is one.
     private func drain(_ context: OpaquePointer) throws -> CVPixelBuffer? {
         var picture = Dav1dPicture()
         let got = dav1d_get_picture(context, &picture)
         if got == 0 {
             defer { dav1d_picture_unref(&picture) }
-            let frame = try copyOut(picture)
-            if carry != nil {
-                var held = carry!
-                let retried = dav1d_send_data(context, &held)
-                if retried == Self.again {
-                    // dav1d did not consume the packet: EAGAIN leaves `in`
-                    // untouched. Keep the same reference in carry; unreffing
-                    // `held` here would leave carry dangling and double-free
-                    // it on the next retry or in reset()/deinit.
-                    carry = held
-                } else if retried < 0 {
-                    dav1d_data_unref(&held)
-                    carry = nil
-                    throw DecodeError.send(retried)
-                } else {
-                    dav1d_data_unref(&held)
-                    carry = nil
-                }
-            }
-            return frame
+            return try copyOut(picture)
         }
         if got != Self.again { throw DecodeError.picture(got) }
         return nil
