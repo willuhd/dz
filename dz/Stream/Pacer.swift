@@ -319,12 +319,15 @@ final class Pacer {
         for fragment in fragments {
             let size = VideoPacket.headerSize + fragment.payload.count
             if spread {
-                // The frame's k-th datagram is due k datagrams' worth of wire
-                // time after the frame started: an absolute deadline, so one late
-                // wakeup does not push everything after it as well.
-                owed += Double(size) / bytesPerSecond
+                // The first datagram leaves as soon as the wire is free; each
+                // later one is due the preceding datagrams' wire time after
+                // that. Absolute deadlines mean one late wakeup does not push
+                // everything after it as well. Charging the first datagram
+                // before sending it idled the wire for a full packet on low
+                // bitrate links, which is tens to hundreds of milliseconds.
                 let due = start &+ UInt64(max(0, owed) * 1_000_000_000)
                 guard waitUntil(due, generation: generation) else { break }
+                owed += Double(size) / bytesPerSecond
             }
             guard isCurrent(generation) else { break }
             if sender.send(fragment) {
