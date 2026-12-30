@@ -35,6 +35,15 @@ struct SessionStats: Codable, Equatable {
     /// profile's number when the link has pulled it down.
     var targetBitrate: Int?
     var timestampMicros: UInt64
+    /// Per-stage host latency in milliseconds for the last stats window.
+    /// Optional so peers from before this instrumentation still decode stats;
+    /// nil means the host did not measure (or sent no frames in that window).
+    var captureToEncodeMs: Double? = nil
+    var convertMs: Double? = nil
+    var encodeMs: Double? = nil
+    var pacerWaitMs: Double? = nil
+    var sendMs: Double? = nil
+    var hostLatencyMs: Double? = nil
 }
 
 /// A display the host can share. Width and height are the display's pixel

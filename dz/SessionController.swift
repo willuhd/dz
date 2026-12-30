@@ -95,6 +95,7 @@ final class SessionController: NSObject {
             out["effectiveFec"] = host?.currentFEC ?? 0
             out["received"] = c.packets
             out["skippedCadence"] = host?.skippedCadenceCount ?? 0
+            out["latency"] = c.latency.json
         case .client:
             // What was decoded, and what the display actually showed. The panel
             // paints "Received" from receivedFps, so the presented pair travels
@@ -115,6 +116,7 @@ final class SessionController: NSObject {
             out["rttSamples"] = client?.rttSamples ?? 0
             out["videoResets"] = c.videoResets
             out["receivedFps"] = c.receivedFps
+            out["latency"] = c.latency.json
             if let counters = client?.linkCounters {
                 // dropped is the assembler total, including frames gated while
                 // waiting for a keyframe. The panel shows true drops beside

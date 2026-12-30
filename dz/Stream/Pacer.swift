@@ -93,6 +93,11 @@ final class Pacer {
     /// Called with (datagrams, bytes) as they actually leave, so the readout
     /// keeps counting what left rather than what was queued.
     var onSent: ((Int, Int) -> Void)?
+    /// Called once per handed-over frame with (tag, queuedAt, firstSentAt,
+    /// finishedAt, datagrams, bytes), all times in uptime nanoseconds. The host
+    /// uses it to separate pacer wait from wire time and to compute the frame's
+    /// total path without guessing from the readout's cumulative counters.
+    var onFrameSent: ((UInt64, UInt64, UInt64, UInt64, Int, Int) -> Void)?
 
     init(bytesPerSecond: Double, capacity: Double, frameRate: Double = 60, parity: Double = 0) {
         self.rate = max(1, bytesPerSecond)
@@ -254,7 +259,7 @@ final class Pacer {
     /// The caller is the encode queue. What is decided here is only whether the
     /// frame goes as one burst or is spread; the sending happens on the wire
     /// thread either way, so this call never waits.
-    func send(_ fragments: [VideoPacket], through sender: VideoSender) {
+    func send(_ fragments: [VideoPacket], through sender: VideoSender, tag: UInt64 = 0) {
         guard !fragments.isEmpty else { return }
         var wireBytes = 0
         for fragment in fragments { wireBytes += VideoPacket.headerSize + fragment.payload.count }
@@ -265,6 +270,7 @@ final class Pacer {
         // disable the pacer for the next stream.
         let generation = self.generation
         let now = DispatchTime.now().uptimeNanoseconds
+        let queuedAt = now
         refillLocked()
         let covered = tokens >= Double(wireBytes)
         // Charged either way. A burst spends the allowance now; a spread frame
@@ -290,13 +296,15 @@ final class Pacer {
         wire.async { [weak self] in
             self?.drain(fragments, sender: sender, spread: !covered,
                         start: start, bytesPerSecond: bytesPerSecond,
-                        generation: generation, keyframe: keyframe)
+                        generation: generation, keyframe: keyframe,
+                        tag: tag, queuedAt: queuedAt)
         }
     }
 
     private func drain(_ fragments: [VideoPacket], sender: VideoSender,
                        spread: Bool, start: UInt64, bytesPerSecond: Double,
-                       generation: UInt64, keyframe: Bool) {
+                       generation: UInt64, keyframe: Bool,
+                       tag: UInt64, queuedAt: UInt64) {
         defer {
             lock.lock()
             pendingFrames -= 1
@@ -306,6 +314,7 @@ final class Pacer {
         var owed: TimeInterval = 0
         var sentPackets = 0
         var sentBytes = 0
+        var firstSentAt: UInt64 = 0
 
         for fragment in fragments {
             let size = VideoPacket.headerSize + fragment.payload.count
@@ -319,11 +328,16 @@ final class Pacer {
             }
             guard isCurrent(generation) else { break }
             if sender.send(fragment) {
+                if firstSentAt == 0 { firstSentAt = DispatchTime.now().uptimeNanoseconds }
                 sentPackets += 1
                 sentBytes += size
             }
         }
-        if sentPackets > 0 { onSent?(sentPackets, sentBytes) }
+        if sentPackets > 0 {
+            let finishedAt = DispatchTime.now().uptimeNanoseconds
+            onSent?(sentPackets, sentBytes)
+            onFrameSent?(tag, queuedAt, firstSentAt, finishedAt, sentPackets, sentBytes)
+        }
     }
 
     /// Sleeps until the deadline, in slices, so a cancelled session is noticed

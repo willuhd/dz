@@ -21,6 +21,87 @@ import Darwin
 
 // MARK: - Host
 
+/// Rolling per-stage host latency, in milliseconds, for the last window.
+struct HostLatency {
+    var captureToEncodeMs: Double = 0
+    var convertMs: Double = 0
+    var encodeMs: Double = 0
+    var pacerWaitMs: Double = 0
+    var sendMs: Double = 0
+    var totalMs: Double = 0
+    var json: [String: Any] {
+        ["captureToEncodeMs": captureToEncodeMs, "convertMs": convertMs,
+         "encodeMs": encodeMs, "pacerWaitMs": pacerWaitMs,
+         "sendMs": sendMs, "totalMs": totalMs]
+    }
+}
+
+/// Rolling per-stage client latency, in milliseconds, over recently presented
+/// frames. Every field is measured on this Mac's uptime clock.
+struct ClientLatency {
+    var assemblerMs: Double = 0
+    var decodeMs: Double = 0
+    var dispatchMs: Double = 0
+    var drawMs: Double = 0
+    var presentMs: Double = 0
+    var glassMs: Double = 0
+    var json: [String: Any] {
+        ["assemblerMs": assemblerMs, "decodeMs": decodeMs,
+         "dispatchMs": dispatchMs, "drawMs": drawMs,
+         "presentMs": presentMs, "glassMs": glassMs]
+    }
+}
+
+/// One frame's host-side stages, keyed by the tag handed to the pacer.
+private struct HostFrameTiming {
+    let captureAt: UInt64
+    let captureToEncodeMs: Double
+    let convertMs: Double
+    let encodeMs: Double
+    let queuedAt: UInt64
+}
+
+/// Accumulates host stage averages for one stats window.
+private struct HostLatencyWindow {
+    private var count = 0
+    private var captureToEncode = 0.0
+    private var convert = 0.0
+    private var encode = 0.0
+    private var pacerWait = 0.0
+    private var send = 0.0
+    private var total = 0.0
+
+    mutating func add(_ timing: HostFrameTiming, firstSentAt: UInt64, finishedAt: UInt64) {
+        let pacerWaitMs = firstSentAt > timing.queuedAt
+            ? Double(firstSentAt &- timing.queuedAt) / 1000 : 0
+        let sendMs = finishedAt > firstSentAt
+            ? Double(finishedAt &- firstSentAt) / 1000 : 0
+        let totalMs = finishedAt > timing.captureAt
+            ? Double(finishedAt &- timing.captureAt) / 1000 : 0
+        captureToEncode += timing.captureToEncodeMs
+        convert += timing.convertMs
+        encode += timing.encodeMs
+        pacerWait += pacerWaitMs
+        send += sendMs
+        total += totalMs
+        count += 1
+    }
+
+    mutating func take() -> HostLatency? {
+        guard count > 0 else { return nil }
+        let divisor = Double(count)
+        let result = HostLatency(captureToEncodeMs: captureToEncode / divisor,
+                                 convertMs: convert / divisor,
+                                 encodeMs: encode / divisor,
+                                 pacerWaitMs: pacerWait / divisor,
+                                 sendMs: send / divisor,
+                                 totalMs: total / divisor)
+        count = 0; captureToEncode = 0; convert = 0; encode = 0
+        pacerWait = 0; send = 0; total = 0
+        return result
+    }
+}
+
 /// A consistent read of the host's counters for the panel.
 struct HostCounters {
     var frames = 0
@@ -29,6 +110,7 @@ struct HostCounters {
     var skipped = 0
     var fps: Double = 0
     var mbps: Double = 0
+    var latency = HostLatency()
 }
 
 /// A consistent read of the client's counters for the panel.
@@ -42,6 +124,7 @@ struct ClientCounters {
     var presentedFps: Double = 0
     var coalescedFps: Double = 0
     var videoResets = 0
+    var latency = ClientLatency()
     var hostStats: SessionStats? = nil
     var hostState: HostSessionState? = nil
 }
@@ -199,14 +282,23 @@ final class HostSession {
     /// Visible luma comparison against the last frame encoded. Compares only
     /// each row's visible width, not alignment padding.
     private var lumaDetector = LumaChangeDetector()
+    /// Per-stage host latency, measured on the encode and wire threads and
+    /// read once a second by the stats timer. All fields sit behind stateLock.
+    private var latencyWindow = HostLatencyWindow()
+    private var lastLatency = HostLatency()
+    private var frameTimings: [UInt64: HostFrameTiming] = [:]
+    private var latencyTag: UInt64 = 0
+    private var latencyLogTick = 0
     /// The newest captured frame waiting for the encoder, and whether the
     /// worker is already running.
     private var pendingFrame: CVPixelBuffer?
     private var pendingGeneration: UInt64 = 0
+    private var pendingCaptureAt: UInt64 = 0
     private var draining = false
     /// At least this often a frame is encoded even if nothing changed.
     private let heartbeatInterval: TimeInterval = 1.0
     private var lastEncodeAt = Date.distantPast
+    private var lastStatsAt = Date()
     private var statsTimer: DispatchSourceTimer?
     private var heartbeatTimer: DispatchSourceTimer?
     /// When the connected client last sent anything on the control channel.
@@ -321,7 +413,8 @@ final class HostSession {
     var counters: HostCounters {
         stateLock.lock(); defer { stateLock.unlock() }
         return HostCounters(frames: framesSent, packets: packetsSent, bytes: bytesSent,
-                            skipped: framesSkipped, fps: measuredFps, mbps: measuredMbps)
+                            skipped: framesSkipped, fps: measuredFps, mbps: measuredMbps,
+                            latency: lastLatency)
     }
 
     var state: HostSessionState { stateSnapshot() }
@@ -501,15 +594,25 @@ final class HostSession {
         let timer = DispatchSource.makeTimerSource(queue: statsQueue)
         timer.schedule(deadline: .now() + 1, repeating: 1)
         timer.setEventHandler { [weak self] in
-            guard let self, let channel = self.control else { return }
+            guard let self else { return }
+            // Measure the real window instead of assuming the timer fired at
+            // exactly one second: a late tick under load used to overstate
+            // both rates by however late it was. Update the clock even when
+            // no client is connected, so the first tick after a reconnect
+            // does not divide a second of frames by minutes of idle time.
+            let now = Date()
+            let elapsed = max(0.05, now.timeIntervalSince(self.lastStatsAt))
+            self.lastStatsAt = now
+            guard let channel = self.control else { return }
+            var sampledLatency: HostLatency? = nil
             self.stateLock.lock()
-            let fps = Double(self.windowFrames)
+            let fps = Double(self.windowFrames) / elapsed
             self.windowFrames = 0
             self.measuredFps = fps
-            // Throughput over the same one second window the timer runs on.
+            // Throughput over the same measured window.
             let byteDelta = max(0, self.bytesSent - self.lastBytesSent)
             self.lastBytesSent = self.bytesSent
-            let mbps = Double(byteDelta) * 8 / 1_000_000
+            let mbps = Double(byteDelta) * 8 / 1_000_000 / elapsed
             self.measuredMbps = mbps
             let targetFps = self.congestion.targetFrameRate(
                 configured: self.settings.frameRate, adaptive: self.settings.adaptive)
@@ -525,8 +628,28 @@ final class HostSession {
             let parity = self.congestion.overhead(keyframe: false)
             stats.fecOverhead = parity
             stats.targetBitrate = self.appliedBitrate
+            if let latency = self.latencyWindow.take() {
+                self.lastLatency = latency
+                sampledLatency = latency
+                stats.captureToEncodeMs = latency.captureToEncodeMs
+                stats.convertMs = latency.convertMs
+                stats.encodeMs = latency.encodeMs
+                stats.pacerWaitMs = latency.pacerWaitMs
+                stats.sendMs = latency.sendMs
+                stats.hostLatencyMs = latency.totalMs
+            } else {
+                self.lastLatency = HostLatency()
+            }
             self.stateLock.unlock()
             _ = channel.send(stats: stats)
+            if let latency = sampledLatency {
+                self.latencyLogTick += 1
+                if self.latencyLogTick % 5 == 0 {
+                    NSLog("dz: host latency capture→encode %.1f ms, convert %.1f ms, encode %.1f ms, pacer wait %.1f ms, send %.1f ms, total %.1f ms",
+                          latency.captureToEncodeMs, latency.convertMs, latency.encodeMs,
+                          latency.pacerWaitMs, latency.sendMs, latency.totalMs)
+                }
+            }
             // The same tick, the same second: whether the audio path the panel
             // was told about is real. Nothing else looks, and nothing else can.
             self.judgeAudioPath()
@@ -601,6 +724,7 @@ final class HostSession {
             // Nothing to send to, so a frame still being paced stops here
             // rather than trickling out to a peer that has gone.
             pacer?.cancel()
+            stateLock.lock(); frameTimings.removeAll(); stateLock.unlock()
             // Tell the encoder the stream is over before releasing it, or it
             // deinits with a picture outstanding and complains.
             if let encoder { for packet in (try? encoder.finish()) ?? [] { _ = packet } }
@@ -1180,11 +1304,14 @@ final class HostSession {
     private func applyPacing(_ settings: StreamSettings) {
         if let pacer { pacer.retune(settings: settings); return }
         guard let created = Pacer(settings: settings) else { return }
-        created.onSent = { [weak self] packets, bytes in
+        created.onFrameSent = { [weak self] tag, _, firstSentAt, finishedAt, packets, bytes in
             guard let self else { return }
             self.stateLock.lock()
             self.packetsSent += packets
             self.bytesSent += bytes
+            if let timing = self.frameTimings.removeValue(forKey: tag) {
+                self.latencyWindow.add(timing, firstSentAt: firstSentAt, finishedAt: finishedAt)
+            }
             self.stateLock.unlock()
         }
         pacer = created
@@ -1214,6 +1341,7 @@ final class HostSession {
         // delay the new keyframe or arrive after it. The next send clears the
         // cancellation, so the pacer itself stays in place for the new stream.
         pacer?.cancel()
+        stateLock.lock(); frameTimings.removeAll(); stateLock.unlock()
         source?.stop()
         source = nil
         if let current = encoder { for packet in (try? current.finish()) ?? [] { _ = packet } }
@@ -1432,9 +1560,11 @@ final class HostSession {
     /// used to sit idle until the next vsync, which quantised the frame rate to
     /// 60 divided by the encode time and wasted roughly half the wall clock.
     private func enqueueFrame(_ buffer: CVPixelBuffer, generation: UInt64) {
+        let captureAt = DispatchTime.now().uptimeNanoseconds
         stateLock.lock()
         pendingFrame = buffer
         pendingGeneration = generation
+        pendingCaptureAt = captureAt
         let start = !draining
         if start { draining = true }
         stateLock.unlock()
@@ -1452,8 +1582,10 @@ final class HostSession {
             }
             pendingFrame = nil
             let generation = pendingGeneration
+            let captureAt = pendingCaptureAt
+            pendingCaptureAt = 0
             stateLock.unlock()
-            pipeline(next, generation: generation)
+            pipeline(next, generation: generation, captureAt: captureAt)
         }
     }
 
@@ -1468,11 +1600,11 @@ final class HostSession {
         stateLock.unlock()
         guard active, currentSender() != nil else { return }
         if sinceEncode >= heartbeatInterval, let buffer = source?.latestFrame() {
-            pipeline(buffer, generation: generation)
+            pipeline(buffer, generation: generation, captureAt: DispatchTime.now().uptimeNanoseconds)
         }
     }
 
-    private func pipeline(_ buffer: CVPixelBuffer, generation: UInt64) {
+    private func pipeline(_ buffer: CVPixelBuffer, generation: UInt64, captureAt: UInt64) {
         stateLock.lock()
         let active = configured && captureGeneration == generation
         let currentSettings = settings
@@ -1530,11 +1662,17 @@ final class HostSession {
 
         lastEncodeMicros = nowMicros
         do {
+            let convertStart = DispatchTime.now().uptimeNanoseconds
+            let captureToEncodeMs = captureAt > 0 && convertStart > captureAt
+                ? Double(convertStart &- captureAt) / 1000 : 0
             let converted = try converter.convert(buffer)
+            let convertEnd = DispatchTime.now().uptimeNanoseconds
             guard let frame = I420Frame(converted) else { return }
             defer { frame.unlock() }
 
+            let encodeStart = DispatchTime.now().uptimeNanoseconds
             let packets = try currentEncoder.encode(frame: frame)
+            let encodeEnd = DispatchTime.now().uptimeNanoseconds
             // What the encoder produced, not what a counter predicts: the two
             // disagree as soon as a frame is dropped, and then the doubled
             // parity lands on delta frames while the real keyframe gets none.
@@ -1542,6 +1680,20 @@ final class HostSession {
             let stamp = DispatchTime.now().uptimeNanoseconds / 1000
             let sender = currentSender()
             guard !packets.isEmpty else { return }
+            let queuedAt = DispatchTime.now().uptimeNanoseconds
+            let timing = HostFrameTiming(captureAt: captureAt,
+                                         captureToEncodeMs: captureToEncodeMs,
+                                         convertMs: Double(convertEnd &- convertStart) / 1000,
+                                         encodeMs: Double(encodeEnd &- encodeStart) / 1000,
+                                         queuedAt: queuedAt)
+            var tag: UInt64 = 0
+            stateLock.lock()
+            if pacer != nil, sender != nil {
+                latencyTag &+= 1
+                tag = latencyTag
+                frameTimings[tag] = timing
+            }
+            stateLock.unlock()
             for packet in packets {
                 // What the link measured, per frame. The keyframe's extra is
                 // carried by the controller rather than by a doubling here,
@@ -1571,15 +1723,17 @@ final class HostSession {
                 // its own wire time by the pacer's thread, and the encode queue
                 // is not held while that runs.
                 if let pacer, let sender {
-                    pacer.send(fragments, through: sender)
+                    pacer.send(fragments, through: sender, tag: tag)
                 } else if let sender {
                     // No profile to pace against: the frame goes as it is, and
                     // the readout is counted here because there is no pacer to
                     // count it.
                     let sent = sender.send(fragments)
+                    let sentAt = DispatchTime.now().uptimeNanoseconds
                     stateLock.lock()
                     packetsSent += sent.packets
                     bytesSent += sent.bytes
+                    latencyWindow.add(timing, firstSentAt: sentAt, finishedAt: sentAt)
                     stateLock.unlock()
                 }
                 // Otherwise packetsSent and bytesSent are counted by the pacer
@@ -1626,6 +1780,7 @@ final class HostSession {
             source = nil
             pointerLocked = false
             pacer?.cancel()
+            stateLock.lock(); frameTimings.removeAll(); stateLock.unlock()
             // Tell the encoder the stream is over before releasing it, or it
             // deinits with a picture outstanding and complains.
             if let encoder { for packet in (try? encoder.finish()) ?? [] { _ = packet } }
@@ -1815,6 +1970,8 @@ final class ClientSession {
     /// Frames decoded in the last second: what arrived, not what was drawn.
     private(set) var receivedFps: Double = 0
     private var framesAtLastSecond = 0
+    private var lastSecondAt = Date()
+    private var latencyLogTick = 0
     /// Frames the display actually showed in the last second: the one the eye
     /// sees, as distinct from the decoded rate beside it.
     private(set) var presentedFps: Double = 0
@@ -2500,17 +2657,63 @@ final class ClientSession {
     /// and what the display showed. The readout used to report the first as if
     /// it were the second.
     func noteSecond() {
+        let now = Date()
         stateLock.lock()
+        let elapsed = max(0.05, now.timeIntervalSince(lastSecondAt))
+        lastSecondAt = now
         let decoded = framesDecoded
-        receivedFps = Double(max(0, decoded - framesAtLastSecond))
+        receivedFps = Double(max(0, decoded - framesAtLastSecond)) / elapsed
         framesAtLastSecond = decoded
         let presented = framesPresented
-        presentedFps = Double(max(0, presented - presentedAtLastSecond))
+        presentedFps = Double(max(0, presented - presentedAtLastSecond)) / elapsed
         presentedAtLastSecond = presented
         let coalesced = framesCoalesced
-        coalescedFps = Double(max(0, coalesced - coalescedAtLastSecond))
+        coalescedFps = Double(max(0, coalesced - coalescedAtLastSecond)) / elapsed
         coalescedAtLastSecond = coalesced
+        let latency = latencyLocked()
+        latencyLogTick += 1
+        let logNow = latencyLogTick % 5 == 0 && presentedFps > 0
         stateLock.unlock()
+        if logNow {
+            NSLog("dz: client latency assembler %.1f ms, decode %.1f ms, dispatch %.1f ms, draw %.1f ms, present %.1f ms, glass %.1f ms",
+                  latency.assemblerMs, latency.decodeMs, latency.dispatchMs,
+                  latency.drawMs, latency.presentMs, latency.glassMs)
+        }
+    }
+
+    /// Averages each client-side stage over the presented frames still in the
+    /// trace ring. Called with stateLock held.
+    private func latencyLocked() -> ClientLatency {
+        var count = 0
+        var assembler = 0.0, decode = 0.0, dispatch = 0.0, draw = 0.0, present = 0.0, glass = 0.0
+        for trace in traceRing where trace.seq != 0 && trace.presented > 0
+            && trace.handed > 0 && trace.arrival > 0 {
+            let assemblerMs = Double(trace.assemblerWait) / 1000
+            assembler += assemblerMs
+            if trace.decodeEnd > trace.arrival {
+                decode += Double(trace.decodeEnd - trace.arrival) / 1000
+            }
+            if trace.dispatch > 0, trace.mainRan > trace.dispatch {
+                dispatch += Double(trace.mainRan - trace.dispatch) / 1000
+            }
+            if trace.mainRan > 0, trace.handed > trace.mainRan {
+                draw += Double(trace.handed - trace.mainRan) / 1000
+            }
+            if trace.presented > trace.handed {
+                present += Double(trace.presented - trace.handed) / 1000
+            }
+            if trace.presented > trace.arrival {
+                glass += assemblerMs + Double(trace.presented - trace.arrival) / 1000
+            } else {
+                glass += assemblerMs
+            }
+            count += 1
+        }
+        guard count > 0 else { return ClientLatency() }
+        let divisor = Double(count)
+        return ClientLatency(assemblerMs: assembler / divisor, decodeMs: decode / divisor,
+                             dispatchMs: dispatch / divisor, drawMs: draw / divisor,
+                             presentMs: present / divisor, glassMs: glass / divisor)
     }
 
     /// The four counters as one reading, so a reader on another thread cannot
@@ -2528,8 +2731,8 @@ final class ClientSession {
                               coalesced: framesCoalesced, dropped: framesDropped,
                               packets: packetsReceived, receivedFps: receivedFps,
                               presentedFps: presentedFps, coalescedFps: coalescedFps,
-                              videoResets: videoResets, hostStats: hostStats,
-                              hostState: hostState)
+                              videoResets: videoResets, latency: latencyLocked(),
+                              hostStats: hostStats, hostState: hostState)
     }
 
     /// The clock for the frames still in the ring, oldest first. Read by the
@@ -2720,6 +2923,7 @@ final class ClientSession {
             awaitingSince = nil
         }
         let arrival = Self.clockMicros()
+        let assemblerWait = assembler.lastReleasedWaitMicros
         do {
             guard let frame = try decoder.decode(whole) else { return }
             let converted = try display?.convert(frame)
@@ -2757,6 +2961,7 @@ final class ClientSession {
                 var trace = FrameTrace()
                 trace.seq = traceSeq
                 trace.arrival = arrival
+                trace.assemblerWait = assemblerWait
                 trace.decodeEnd = decodeEnd
                 // The frame in the slot is being replaced: it was decoded and
                 // it will never be drawn. This is the count the readout used to
@@ -2766,11 +2971,11 @@ final class ClientSession {
                     updateTrace(waiting.seq) { $0.coalesced = true }
                 }
                 let needsDispatch = !displayDispatchPending
-                if needsDispatch {
-                    displayDispatchPending = true
-                    // Queued for the main thread, stamped here on this one.
-                    trace.dispatch = Self.clockMicros()
-                }
+                if needsDispatch { displayDispatchPending = true }
+                // Stamped on the receive thread for every frame, including one
+                // that replaces the pending slot while a dispatch is already
+                // queued: its wait for the main thread still starts here.
+                trace.dispatch = Self.clockMicros()
                 let index = Int(trace.seq % UInt64(traceRing.count))
                 traceRing[index] = trace
                 pendingDisplay = PendingDisplay(buffer: bgra, seq: trace.seq)

@@ -790,7 +790,7 @@ function renderMain(s){
     thisMac.push(displaysCard(localDisplays, activeId, (id) => postJSON('/api/display',{id}).then(refresh)));
   }
   if (hosting) {
-    thisMac.push(statsGrid(sess, ['Dropped','Sent']));
+    thisMac.push(statsGrid(sess, ['Dropped','Sent','Latency']));
     if (sess.error) thisMac.push(el('div','hint error', sess.error));
   }
   if (thisMac.length) P.append(section(...thisMac));
@@ -835,7 +835,7 @@ function renderMain(s){
       if (showing) remoteKids.push(viewingRow(showing));
     }
     remoteKids.push(...renderStreamSettings(s));
-    remoteKids.push(statsGrid(sess));
+    remoteKids.push(statsGrid(sess, ['Latency']));
     if (sess.error) remoteKids.push(el('div','hint error', sess.error));
   } else {
     const list = s.hosts || [];
@@ -878,11 +878,21 @@ function lossPercent(sess){
 const mbpsText = n => (n || 0).toFixed(1) + ' Mbps', fpsText = n => Math.round(n || 0) + ' fps',
       mbText = n => ((n || 0) / 1048576).toFixed(1) + ' MB';
 const dropsText = s => (s.skippedIdentical||0) + ' same, ' + (s.skippedBusy||0) + ' busy, ' + (s.skippedCadence||0) + ' cadence';
+const msText = n => (n >= 10 ? (n||0).toFixed(0) : (n||0).toFixed(1)) + ' ms';
+function latencyText(sess){
+  const l = sess.latency || {};
+  if (sess.role === 'host') return 'capture→encode ' + msText(l.captureToEncodeMs)
+    + ' · convert ' + msText(l.convertMs) + ' · encode ' + msText(l.encodeMs)
+    + ' · pacer ' + msText(l.pacerWaitMs) + ' · send ' + msText(l.sendMs);
+  return 'assembler ' + msText(l.assemblerMs) + ' · decode ' + msText(l.decodeMs)
+    + ' · dispatch ' + msText(l.dispatchMs) + ' · draw ' + msText(l.drawMs)
+    + ' · present ' + msText(l.presentMs);
+}
 function statRows(sess){
   if (sess.role === 'host') return [['Bitrate', mbpsText(sess.mbps)], ['Encode rate', fpsText(sess.fps)],
-    ['Dropped', dropsText(sess)], ['Sent', mbText(sess.bytes)]];
+    ['Dropped', dropsText(sess)], ['Sent', mbText(sess.bytes)], ['Latency', latencyText(sess)]];
   if (sess.role === 'client') return [['Bitrate', mbpsText(sess.mbps)], ['Received', fpsText(sess.receivedFps)],
-    ['Packet loss', lossPercent(sess)], ['Video resets', String(sess.videoResets||0)]];
+    ['Packet loss', lossPercent(sess)], ['Video resets', String(sess.videoResets||0)], ['Latency', latencyText(sess)]];
   return [];
 }
 const statId = k => 'stat-' + k.toLowerCase().replace(/[^a-z]/g,'');

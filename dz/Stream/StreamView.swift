@@ -33,6 +33,10 @@ struct FrameTrace {
     /// The whole frame was released to the decoder: the datagram that
     /// completed it had just arrived.
     var arrival: UInt64 = 0
+    /// How long the frame waited from its first fragment's arrival until the
+    /// assembler released it, in microseconds. Includes reassembly and any
+    /// reorder hold behind a gap.
+    var assemblerWait: UInt64 = 0
     /// Decode and the BGRA convert had both finished.
     var decodeEnd: UInt64 = 0
     /// Queued for the main thread. Stamped on the receive thread, so the

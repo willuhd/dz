@@ -212,6 +212,9 @@ final class FrameAssembler {
     private var ready: [UInt32: Data] = [:]
     private var readySince: [UInt32: UInt64] = [:]
     private var readyKeyframe: [UInt32: Bool] = [:]
+    /// When the first fragment of each completed frame arrived, so the release
+    /// path can report how long the frame waited for reassembly and reordering.
+    private var readyFirst: [UInt32: UInt64] = [:]
     /// When the frame currently being waited for was first noticed missing.
     private var gapSince: UInt64?
     /// True until a self-contained frame has been released.
@@ -231,6 +234,10 @@ final class FrameAssembler {
     private(set) var gaps = 0
     /// Whether the frame returned by the last call can start a decode.
     private(set) var lastReleasedKeyframe = false
+    /// How long the frame returned by the last call waited from its first
+    /// fragment's arrival until release. Includes reassembly and any reorder
+    /// hold behind a gap; zero before the first frame is released.
+    private(set) var lastReleasedWaitMicros: UInt64 = 0
 
     /// Fragments the link lost, counted once each: the ones parity had to
     /// rebuild and the ones it could not. Deltas of this are the loss rate the
@@ -396,13 +403,13 @@ final class FrameAssembler {
 
         if entry.data.count == Int(entry.count) {
             if let frame = complete(packet.frameIndex, entry) {
-                hold(packet.frameIndex, frame, keyframe: entry.keyframe, now: now)
+                hold(packet.frameIndex, frame, keyframe: entry.keyframe, first: entry.first, now: now)
             }
         } else {
             let missing = Int(entry.count) - entry.data.count
             if missing > 0, entry.parity.count >= missing,
                let frame = recover(packet.frameIndex, entry, missing: missing) {
-                hold(packet.frameIndex, frame, keyframe: entry.keyframe, now: now)
+                hold(packet.frameIndex, frame, keyframe: entry.keyframe, first: entry.first, now: now)
             }
         }
         return take()
@@ -411,7 +418,7 @@ final class FrameAssembler {
     /// The next frame that is allowed out, if one is waiting.
     func pull() -> Data? { take() }
 
-    private func hold(_ index: UInt32, _ frame: Data, keyframe: Bool, now: UInt64) {
+    private func hold(_ index: UInt32, _ frame: Data, keyframe: Bool, first: UInt64, now: UInt64) {
         guard ready[index] == nil else { return }
         guard ready.count < maxReadyFrames, bufferedBytes + frame.count <= maxBufferedBytes else {
             // Bound the queue, not the connection. The sender will be asked
@@ -425,6 +432,7 @@ final class FrameAssembler {
         bufferedBytes += frame.count
         readySince[index] = now
         readyKeyframe[index] = keyframe
+        readyFirst[index] = first
         // A keyframe is the only frame a decoder can start from. Skip the deltas
         // ahead of it, which are complete but belong to a reference that never
         // arrived, and start there.
@@ -458,6 +466,7 @@ final class FrameAssembler {
             }
             readySince.removeValue(forKey: stale)
             readyKeyframe.removeValue(forKey: stale)
+            readyFirst.removeValue(forKey: stale)
         }
         for stale in pending.keys.filter({ Self.isBefore($0, index) }) {
             if let gone = pending.removeValue(forKey: stale) {
@@ -481,6 +490,7 @@ final class FrameAssembler {
             ready.removeValue(forKey: nextExpected)
             readySince.removeValue(forKey: nextExpected)
             readyKeyframe.removeValue(forKey: nextExpected)
+            let first = readyFirst.removeValue(forKey: nextExpected)
             // A delta frame cannot be decoded after a gap: the reference it
             // needs was never delivered. Drop it without releasing it as a
             // valid frame, and keep advancing until a keyframe or nothing.
@@ -494,6 +504,12 @@ final class FrameAssembler {
             }
             lastReleasedKeyframe = keyframe
             if keyframe { needsKeyframe = false }
+            let now = DispatchTime.now().uptimeNanoseconds
+            if let first, now > first {
+                lastReleasedWaitMicros = (now &- first) / 1000
+            } else {
+                lastReleasedWaitMicros = 0
+            }
             nextExpected &+= 1
             hasEstablishedSequence = true
             released += 1
@@ -622,6 +638,7 @@ final class FrameAssembler {
         ready.removeAll()
         readySince.removeAll()
         readyKeyframe.removeAll()
+        readyFirst.removeAll()
         recentlyCompleted.removeAll()
         completionOrder.removeAll()
         nextExpected = 0
@@ -670,6 +687,7 @@ final class FrameAssembler {
             if let gone = ready.removeValue(forKey: nextExpected) { bufferedBytes -= gone.count }
             readySince.removeValue(forKey: nextExpected)
             readyKeyframe.removeValue(forKey: nextExpected)
+            readyFirst.removeValue(forKey: nextExpected)
             expired.append(nextExpected)
             dropped += 1
             gaps += 1
