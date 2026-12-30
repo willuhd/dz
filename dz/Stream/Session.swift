@@ -1769,12 +1769,8 @@ final class ClientSession {
     /// rebuild the session instead of leaving a dead client on screen.
     var onDisconnect: (() -> Void)?
     private var disconnectNotified = false
-    private var lastReconfigureAt = Date.distantPast
-    /// Set once `start()` has sent the initial profile. The host reports
-    /// configured=false while it is rebuilding capture, and that must not be
-    /// mistaken for a lost configuration and answered with another configure.
-    private var configureSent = false
-    private var hostWasConfigured = false
+    /// A control EOF that arrives before `start()` marks the session live.
+    private var disconnectPending = false
     private let receiveQueue = DispatchQueue(label: "dz.receive", qos: .userInteractive)
     private let display = try? DisplayConverter()
     private let clipboard: ClipboardSync
@@ -1877,7 +1873,7 @@ final class ClientSession {
         linkSnapshot.received = assembler.received
         linkSnapshot.dataReceived = assembler.dataReceived
         linkSnapshot.recovered = assembler.recovered
-        linkSnapshot.dropped = assembler.dropped
+        linkSnapshot.dropped = assembler.dropped + gatedFrames
         linkSnapshot.malformed = assembler.malformed
         linkSnapshot.erased = assembler.erased
         linkSnapshot.released = assembler.released
@@ -1965,7 +1961,7 @@ final class ClientSession {
         // offers it, and a paste keeps arriving on the control stream.
         self.clipboardPort = clipboardPort
         self.clipboardStream = try? ClipboardStream.listen(port: clipboardPort)
-        self.audioPlayout = AudioPlayout(maxAgeSeconds: Self.audioAge(for: self.requestedSettings),
+        self.audioPlayout = AudioPlayout(maxAgeSeconds: Self.audioAge(),
                                          emitConcealmentMarkers: true)
         self.assembler = FrameAssembler(maxAgeSeconds: Self.videoAge(for: self.requestedSettings))
         self.control = channel
@@ -2008,7 +2004,6 @@ final class ClientSession {
         clipboardStream?.onPayload = { [weak self] payload in self?.clipboard.apply(payload) }
         clipboard.onCopy = { [weak self] payload in self?.sendClipboard(payload) }
         clipboard.start()
-        beginReading()
         startLinkReport()
     }
 
@@ -2203,11 +2198,15 @@ final class ClientSession {
     /// keyframe takes much longer still; expiring on the jitter-buffer
     /// interval turned normal jitter into packet loss and a keyframe loop.
     private static func videoAge(for settings: StreamSettings) -> Double {
-        max(1.5, Double(settings.jitterFrames) / Double(max(1, settings.frameRate)) * 2)
+        min(5.0, max(1.5, Double(settings.jitterFrames) / Double(max(1, settings.frameRate)) * 2))
     }
 
-    private static func audioAge(for settings: StreamSettings) -> Double {
-        max(0.5, Double(settings.jitterFrames) / Double(max(1, settings.frameRate)) * 2)
+    /// Audio is its own 40 ms block stream; tying its playout lifetime to the
+    /// video frame-rate/jitter setting made a low video rate hold audio for
+    /// seconds. 250 ms is enough for a reordered block without adding stale
+    /// sound to the queue.
+    private static func audioAge() -> Double {
+        0.25
     }
 
     /// The session's one clock for the frame path: this Mac's uptime in
@@ -2228,7 +2227,15 @@ final class ClientSession {
     /// tears the session down and reconnects with the saved address/settings.
     private func handleControlDisconnect() {
         stateLock.lock()
-        guard running, !disconnectNotified else { stateLock.unlock(); return }
+        guard running else {
+            // The control reader starts before start() so the host's initial
+            // state can size the window; an EOF in that window must still
+            // reach onDisconnect once the session is live.
+            disconnectPending = true
+            stateLock.unlock()
+            return
+        }
+        guard !disconnectNotified else { stateLock.unlock(); return }
         disconnectNotified = true
         stateLock.unlock()
         DispatchQueue.main.async { [weak self] in
@@ -2263,10 +2270,6 @@ final class ClientSession {
             // queued behind it would never run. It asks for the rebuild instead.
             pendingAssemblerAge = Self.videoAge(for: state.settings)
         }
-        if state.configured { hostWasConfigured = true }
-        let shouldReconfigure = configureSent && hostWasConfigured && !state.configured
-            && state.error != nil && Date().timeIntervalSince(lastReconfigureAt) > 15
-        if shouldReconfigure { lastReconfigureAt = Date() }
         // At the renderer boundary too: until a picture of the announced shape
         // arrives, drop every other shape. The renderer gate updates under its
         // own lock rather than on main: a new-shape frame decoded immediately
@@ -2279,13 +2282,6 @@ final class ClientSession {
             hostStateReady.signal()
         }
         stateLock.unlock()
-        // A host rebuilding capture also reports configured=false; that is not
-        // a lost profile and must not be answered with another configure. Only
-        // a previously configured host that reports an actual capture error
-        // gets a throttled retry.
-        if shouldReconfigure {
-            _ = control.send(configure: requestedSettings)
-        }
         if let error = state.error {
             DispatchQueue.main.async { [weak view] in view?.setStatus(error) }
         }
@@ -2322,8 +2318,6 @@ final class ClientSession {
             stateLock.lock()
             requestedSettings = clean
             pendingAssemblerAge = Self.videoAge(for: clean)
-            configureSent = true
-            lastReconfigureAt = Date()
             stateLock.unlock()
             _ = control.send(configure: clean)
         } catch {
@@ -2363,7 +2357,10 @@ final class ClientSession {
         running = true
         loopRunning = true
         disconnectNotified = false
+        let pendingDisconnect = disconnectPending
+        disconnectPending = false
         stateLock.unlock()
+        beginReading()
         control.enableKeepalive()
         // What this client can read, before anything is asked of the host. The
         // audio socket and the clipboard port are offered only when they
@@ -2393,13 +2390,10 @@ final class ClientSession {
                 }
             }
         }
-        stateLock.lock()
-        configureSent = true
-        lastReconfigureAt = Date()
-        stateLock.unlock()
         _ = control.send(configure: requestedSettings)
         _ = control.send(pointerCapture: view.pointerCapture == .locked)
         startRoundTripProbe()
+        if pendingDisconnect { handleControlDisconnect() }
         if audioReceiver != nil {
             stateLock.lock(); audioLoopRunning = true; stateLock.unlock()
             DispatchQueue(label: "dz.audio.receive", qos: .userInteractive).async { [weak self] in
@@ -2829,6 +2823,7 @@ final class ClientSession {
         stateLock.lock()
         running = false
         disconnectNotified = true
+        disconnectPending = false
         let wasRunning = loopRunning
         loopRunning = false
         let wasAudio = audioLoopRunning

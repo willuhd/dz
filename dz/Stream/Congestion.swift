@@ -126,7 +126,11 @@ final class Congestion {
         // rate for the next several seconds.
         let gated = Double(report.gated ?? 0)
         let linkDropped = max(0, dropped - gated)
-        guard received > 0 || linkDropped > 0 || shown > 0 else { return }
+        // A window with no released frame and no link-dropped frame carries no
+        // link verdict: it is still assembling, or every frame was gated by a
+        // broken reference chain. Accepting it as clean would relax parity and
+        // rate during a keyframe wait.
+        guard shown > 0 || linkDropped > 0 else { return }
         hasMeasurement = true
 
         // `received` counts every parsed datagram, including parity. Dividing

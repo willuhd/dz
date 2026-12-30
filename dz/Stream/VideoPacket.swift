@@ -169,6 +169,12 @@ enum VideoFragmenter {
 /// all. A frame that cannot be completed is dropped rather than shown torn.
 final class FrameAssembler {
     private let maxAgeNanos: UInt64
+    /// A missing frame blocks every later one, so waiting the full keyframe
+    /// reassembly window to give up on it stalls the whole picture. Gap/ready
+    /// expiry and incomplete delta frames use a shorter bound; a keyframe's
+    /// own fragments still get the full window because they arrive paced.
+    private let gapTimeoutNanos: UInt64
+    private let deltaTimeoutNanos: UInt64
     private let maxBufferedBytes: Int
     private struct Entry {
         var data: [UInt16: VideoPacket]
@@ -251,12 +257,14 @@ final class FrameAssembler {
         // or broken value cannot trap here.
         let seconds = maxAgeSeconds.isFinite ? min(max(maxAgeSeconds, 0), 60) : 1.0
         maxAgeNanos = UInt64(seconds * 1_000_000_000)
+        gapTimeoutNanos = min(maxAgeNanos, 750_000_000)
+        deltaTimeoutNanos = min(maxAgeNanos, 750_000_000)
         self.maxBufferedBytes = max(1, maxBufferedBytes)
     }
 
     /// Frames that can be waiting at once, and fragments per frame. Both come
     /// from the network, so both are bounded.
-    private let maxPendingFrames = 24
+    private let maxPendingFrames = 64
     private let maxFragments = Int(UInt16.max)
     /// Completed frames waiting behind a gap. A lossy second at 75 fps is 75
     /// frames at most; 128 leaves reorder headroom while stopping an attacker
@@ -436,7 +444,8 @@ final class FrameAssembler {
         for stale in pending.keys.filter({ Self.isBefore($0, index) }) {
             if let gone = pending.removeValue(forKey: stale) {
                 bufferedBytes -= gone.byteCount
-                erased += Int(gone.count) - gone.data.count
+                // These fragments belonged to a superseded reference chain;
+                // charging them to the link inflates parity and rate cuts.
                 dropped += 1
                 gated += 1
             }
@@ -589,9 +598,8 @@ final class FrameAssembler {
     /// This is the video equivalent of reconnecting: used when the picture has
     /// gone quiet in a way that cannot be explained by a still screen.
     func reset() {
-        for entry in pending.values {
-            erased += Int(entry.count) - entry.data.count
-        }
+        // Pending fragments are discarded with the broken chain; they are not
+        // evidence of current link loss, so do not inflate `erased`.
         pending.removeAll()
         ready.removeAll()
         readySince.removeAll()
@@ -620,9 +628,9 @@ final class FrameAssembler {
         // its fragments keep arriving; measuring from `first` dropped the
         // frame at 0.25 s and rejected the rest as stale.
         let stalePending = pending
-            .filter { now &- $0.value.last > maxAgeNanos }
+            .filter { now &- $0.value.last > ($0.value.keyframe ? maxAgeNanos : deltaTimeoutNanos) }
             .map { $0.key }
-            .sorted()
+            .sorted { ($0 &- nextExpected) < ($1 &- nextExpected) }
         for index in stalePending {
             guard let entry = pending.removeValue(forKey: index) else { continue }
             bufferedBytes -= entry.byteCount
@@ -640,7 +648,7 @@ final class FrameAssembler {
                 gapSince = nil
             }
         }
-        if let since = readySince[nextExpected], now &- since > maxAgeNanos {
+        if let since = readySince[nextExpected], now &- since > gapTimeoutNanos {
             if let gone = ready.removeValue(forKey: nextExpected) { bufferedBytes -= gone.count }
             readySince.removeValue(forKey: nextExpected)
             readyKeyframe.removeValue(forKey: nextExpected)
@@ -658,7 +666,7 @@ final class FrameAssembler {
         if pending[nextExpected] == nil, ready[nextExpected] == nil,
            let lowest = lowestSeen, lowest != nextExpected {
             if let since = gapSince {
-                if now &- since > maxAgeNanos {
+                if now &- since > gapTimeoutNanos {
                     // A frame given up on breaks the chain just as surely as
                     // one that expired part-way through: the next decodable
                     // picture has to be a keyframe.
