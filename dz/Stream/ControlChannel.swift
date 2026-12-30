@@ -61,6 +61,7 @@ final class ControlChannel {
     /// socket needed one built on the client's counters, because nothing in the
     /// kernel notices a datagram that never arrives.
     var keepalive = false
+    private var writeTimeout: TimeInterval = 10
 
     /// Applies keepalive to an already-connected outgoing socket. The
     /// ClipboardStream sets keepalive after init already ran setNoDelay, so
@@ -68,6 +69,16 @@ final class ControlChannel {
     func enableKeepalive() {
         lock.lock(); defer { lock.unlock() }
         if connFd >= 0 { setKeepalive(connFd) }
+    }
+
+    /// Changes the send timeout for this channel and any future connection it
+    /// accepts. A bulk clipboard payload needs a longer deadline than a small
+    /// control message; timing out mid-paste used to tear down the connection.
+    func setWriteTimeout(_ seconds: TimeInterval) {
+        let timeout = max(0.1, seconds)
+        lock.lock(); defer { lock.unlock() }
+        writeTimeout = timeout
+        if connFd >= 0 { applySendTimeout(connFd, timeout) }
     }
 
     init(host: String, port: UInt16, timeout: TimeInterval = 4) throws {
@@ -155,25 +166,29 @@ final class ControlChannel {
     private func setNoDelay(_ fd: Int32) {
         var nodelay: Int32 = 1
         setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, socklen_t(MemoryLayout<Int32>.size))
-        // A peer that stops reading must not hold the serial write queue for
-        // seconds. Half a second is generous for one control frame; a timeout
-        // retires the connection and queued writes then fail fast.
-        var tv = timeval(tv_sec: 0, tv_usec: 500_000)
-        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+        applySendTimeout(fd, writeTimeout)
         var rtv = timeval(tv_sec: 0, tv_usec: 250_000)
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &rtv, socklen_t(MemoryLayout<timeval>.size))
         if keepalive { setKeepalive(fd) }
     }
 
-    /// Two seconds of quiet, then a probe every second, three unanswered and the
-    /// connection is closed. The defaults are two hours, which on a clipboard
-    /// connection is the same as never.
+    private func applySendTimeout(_ fd: Int32, _ seconds: TimeInterval) {
+        let whole = Int(seconds)
+        var tv = timeval(tv_sec: whole,
+                         tv_usec: Int32(max(0, (seconds - Double(whole)) * 1_000_000)))
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+    }
+
+    /// Ten seconds of quiet, then a probe every three seconds, three unanswered
+    /// and the connection is closed. The defaults are two hours, which on a
+    /// clipboard connection is the same as never; the old two-second idle and
+    /// one-second probes killed a live session on ordinary link jitter.
     private func setKeepalive(_ fd: Int32) {
         var one: Int32 = 1
         setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &one, socklen_t(MemoryLayout<Int32>.size))
-        var idle: Int32 = 2
+        var idle: Int32 = 10
         setsockopt(fd, IPPROTO_TCP, TCP_KEEPALIVE, &idle, socklen_t(MemoryLayout<Int32>.size))
-        var interval: Int32 = 1
+        var interval: Int32 = 3
         setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &interval, socklen_t(MemoryLayout<Int32>.size))
         var probes: Int32 = 3
         setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &probes, socklen_t(MemoryLayout<Int32>.size))
@@ -535,6 +550,9 @@ final class ClipboardStream {
         // connection on this app that needs a probe: nothing else would ever
         // notice a peer that went away without closing.
         channel.keepalive = true
+        // Bulk clipboard payloads can legitimately take longer than a small
+        // control frame to drain on a slow link.
+        channel.setWriteTimeout(30)
         channel.enableKeepalive()
         channel.onMessage = { [weak self] message in
             guard case .clipboard(let payload) = message else { return }

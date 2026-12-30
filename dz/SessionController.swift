@@ -291,12 +291,15 @@ final class SessionController: NSObject {
     private static func connectChannel(host: String, port: UInt16) throws -> ControlChannel {
         let retryable: Set<Int32> = [ECONNREFUSED, EHOSTUNREACH, ENETUNREACH, ETIMEDOUT]
         var last: Error?
-        for attempt in 0..<4 {
+        for attempt in 0..<3 {
             do {
-                return try ControlChannel(host: host, port: port, timeout: 1.5)
+                // A tailnet/DERP handshake can take a second or more under
+                // jitter. 1.5 s failed healthy connects and then showed a modal
+                // error after the retries; four seconds still bounds a dead host.
+                return try ControlChannel(host: host, port: port, timeout: 4)
             } catch let error as ControlError {
                 last = error
-                if case .connect(let code) = error, retryable.contains(code), attempt < 3 {
+                if case .connect(let code) = error, retryable.contains(code), attempt < 2 {
                     Thread.sleep(forTimeInterval: 0.25)
                     continue
                 }

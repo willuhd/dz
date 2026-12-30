@@ -533,14 +533,14 @@ final class HostSession {
             // was told about is real. Nothing else looks, and nothing else can.
             self.judgeAudioPath()
             // A client that slept or vanished without a FIN keeps the host
-            // capturing and encoding for nobody. Link reports and pings arrive
-            // every second while it is alive; silence for this long is a dead
-            // connection, not a quiet one.
+            // capturing and encoding for nobody. TCP keepalive is the primary
+            // detector; this is only a long fallback so a jittery control
+            // channel is not torn down while the client is still alive.
             self.stateLock.lock()
             let clientAge = Date().timeIntervalSince(self.lastClientActivity)
             let linkReports = self.clientReportsLink
             self.stateLock.unlock()
-            let limit: TimeInterval = linkReports ? 8 : 30
+            let limit: TimeInterval = linkReports ? 30 : 60
             if self.currentSender() != nil, clientAge > limit {
                 NSLog("dz: client silent for %.1fs; closing control connection", clientAge)
                 channel.closeConnection()
