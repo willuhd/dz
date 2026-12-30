@@ -1520,9 +1520,9 @@ final class HostSession {
         // capture instead leaves the chain intact and the next picture is the
         // freshest one.
         // Never queue a second keyframe behind a keyframe that is still being
-        // spread. The client can expire the old one and ask again; queueing a
-        // new one only delays the wire and makes every later frame stale.
-        if pacer?.isBusy == true {
+        // spread. A small delta spread should not delay a recovery keyframe,
+        // though: the keyframe can queue behind that delta's remaining wire time.
+        if let pacer, pacer.isBusy, !keyframePending || pacer.hasPendingKeyframe {
             stateLock.lock(); framesSkipped += 1; skippedBusy += 1; stateLock.unlock()
             return
         }

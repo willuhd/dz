@@ -126,23 +126,28 @@ final class Congestion {
         // rate for the next several seconds.
         let gated = Double(report.gated ?? 0)
         let linkDropped = max(0, dropped - gated)
-        // A window with no released frame and no link-dropped frame carries no
-        // link verdict: it is still assembling, or every frame was gated by a
-        // broken reference chain. Accepting it as clean would relax parity and
-        // rate during a keyframe wait.
-        guard shown > 0 || linkDropped > 0 else { return }
-        hasMeasurement = true
-
         // `received` counts every parsed datagram, including parity. Dividing
         // lost data by that under-reads loss as redundancy rises. New peers
         // send the unique data-fragment count; old peers keep the old field.
         let lost = Double(erased)
-        let observedFragmentLoss = (received + lost) > 0 ? lost / (received + lost) : 0
-        // About a two window half life: long enough that one burst does not
-        // define the link, short enough to follow a link that changes.
-        fragmentLoss = fragmentLoss * (1 - Self.alpha) + observedFragmentLoss * Self.alpha
+        let hasFragmentData = received + lost > 0
+        let hasFrameVerdict = shown > 0 || linkDropped > 0
+        guard hasFragmentData || hasFrameVerdict else { return }
+        hasMeasurement = true
 
-        let observedFrameLoss = (linkDropped + shown) > 0 ? linkDropped / (linkDropped + shown) : 0
+        if hasFragmentData {
+            let observedFragmentLoss = lost / (received + lost)
+            // About a two window half life: long enough that one burst does not
+            // define the link, short enough to follow a link that changes.
+            fragmentLoss = fragmentLoss * (1 - Self.alpha) + observedFragmentLoss * Self.alpha
+        }
+        // A window with no released frame and no link-dropped frame carries no
+        // frame-loss verdict: it is still assembling, or every frame was gated
+        // by a broken reference chain. Keep the fragment measurement, but do
+        // not treat the missing frame outcome as a clean window.
+        guard hasFrameVerdict else { return }
+
+        let observedFrameLoss = linkDropped / (linkDropped + shown)
         frameLoss = frameLoss * (1 - Self.alpha) + observedFrameLoss * Self.alpha
 
         // The search. The comparison is against a rate, not against a single

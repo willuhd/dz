@@ -417,15 +417,17 @@ final class ControlChannel {
         guard fd >= 0 else { then?(false); return }
         defer { Darwin.close(fd) }
         var sent = 0
-        let deadline = Date().addingTimeInterval(timeout)
+        let deadline = DispatchTime.now().uptimeNanoseconds
+            &+ UInt64(max(0, timeout) * 1_000_000_000)
         while sent < bytes.count {
-            if Date() >= deadline { break }
+            if DispatchTime.now().uptimeNanoseconds >= deadline { break }
             let n = bytes.withUnsafeBufferPointer { ptr in
                 Darwin.send(fd, ptr.baseAddress! + sent, bytes.count - sent, 0)
             }
             if n > 0 { sent += n; continue }
             if n < 0 && errno == EINTR { continue }
-            if n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK), Date() < deadline {
+            if n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK),
+               DispatchTime.now().uptimeNanoseconds < deadline {
                 continue
             }
             // A total timeout or fatal socket error means the peer is not

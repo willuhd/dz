@@ -68,6 +68,9 @@ final class Pacer {
     /// Frames handed over and not finished. Anything above zero means the wire
     /// is still carrying a frame.
     private var pendingFrames = 0
+    /// Keyframes handed over and not finished. The host may start a recovery
+    /// keyframe behind a delta spread, but never behind another keyframe.
+    private var pendingKeyframes = 0
     /// Incremented by cancel(). Each send captures the generation it belongs
     /// to; drains and their waits stop as soon as it no longer matches. A
     /// shared bool here was undone by the next send(), which let an old
@@ -228,6 +231,11 @@ final class Pacer {
         return freeNanos > now &+ UInt64(max(0, frameNanos))
     }
 
+    var hasPendingKeyframe: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return pendingKeyframes > 0
+    }
+
     /// Hands one frame to the wire, and returns.
     ///
     /// The caller is the encode queue. What is decided here is only whether the
@@ -264,20 +272,25 @@ final class Pacer {
             freeNanos = start
         }
         pendingFrames += 1
+        let keyframe = fragments.contains(where: { $0.isKeyframe })
+        if keyframe { pendingKeyframes += 1 }
         lock.unlock()
 
         wire.async { [weak self] in
             self?.drain(fragments, sender: sender, spread: !covered,
                         start: start, bytesPerSecond: bytesPerSecond,
-                        generation: generation)
+                        generation: generation, keyframe: keyframe)
         }
     }
 
     private func drain(_ fragments: [VideoPacket], sender: VideoSender,
                        spread: Bool, start: UInt64, bytesPerSecond: Double,
-                       generation: UInt64) {
+                       generation: UInt64, keyframe: Bool) {
         defer {
-            lock.lock(); pendingFrames -= 1; lock.unlock()
+            lock.lock()
+            pendingFrames -= 1
+            if keyframe { pendingKeyframes = max(0, pendingKeyframes - 1) }
+            lock.unlock()
         }
         var owed: TimeInterval = 0
         var sentPackets = 0
