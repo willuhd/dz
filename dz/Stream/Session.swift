@@ -1829,6 +1829,11 @@ final class ClientSession {
     /// Work the receive loop must do itself, since it owns the assembler.
     private var pendingAssemblerAge: Double?
     private var pendingReset = false
+    /// When the adaptive gap/delta bounds were last recomputed. The receive
+    /// loop owns both the clock and the assembler; RTT samples arrive twice a
+    /// second, so four updates a second is enough and avoids taking stateLock
+    /// on every datagram.
+    private var lastTimeoutUpdateMicros: UInt64 = 0
     private var nextRecoveryAt = Date.distantPast
     private var recoveryBackoff: TimeInterval = 0.4
     private(set) var videoResets = 0
@@ -2201,6 +2206,48 @@ final class ClientSession {
         min(5.0, max(1.5, Double(settings.jitterFrames) / Double(max(1, settings.frameRate)) * 2))
     }
 
+    /// How long a missing frame may still be in flight on this link.
+    ///
+    /// The old 750 ms constant was wrong at both ends: on a 7 ms local link it
+    /// held every later frame for half a second after one loss, and on a
+    /// high-jitter path it could still give up too early. A stable high round
+    /// trip is not reordering, so the window follows measured jitter with only
+    /// a small bounded RTT allowance; recovery separately waits the full RTT
+    /// for the keyframe it asks for. One and a half frame intervals is the
+    /// floor so ordinary frame pacing is never mistaken for loss. Incomplete
+    /// deltas get a little more than a gap, and the whole bound is capped by
+    /// the keyframe age so recovery can still make progress.
+    private func adaptiveTimeouts() -> (gap: Double, delta: Double) {
+        stateLock.lock()
+        let settings = effectiveSettings ?? requestedSettings
+        let hasSample = rtt.hasSample
+        let rttMs = rtt.currentMs
+        let jitterMs = rtt.jitterMs
+        stateLock.unlock()
+        let frameInterval = 1.0 / Double(max(1, settings.frameRate))
+        // Reordering is a variation in delay, so jitter carries the window; a
+        // small, bounded RTT term covers asymmetric paths without letting a
+        // stable 500 ms link hold every later frame for half a second. The
+        // full RTT is still what recovery waits for when it asks for a new
+        // keyframe.
+        let measured = hasSample
+            ? (jitterMs * 2 + min(rttMs, 200) * 0.1) / 1000.0 : 0
+        let gap = min(1.25, max(frameInterval * 1.5, measured))
+        let delta = min(1.5, max(frameInterval * 2.0, gap * 1.5))
+        return (gap, delta)
+    }
+
+    /// Recomputes the assembler's link-derived timeouts, at most four times a
+    /// second. Runs on the receive queue, which owns the assembler.
+    private func applyAdaptiveTimeouts() {
+        let now = DispatchTime.now().uptimeNanoseconds / 1000
+        guard lastTimeoutUpdateMicros == 0
+            || now &- lastTimeoutUpdateMicros > 250_000 else { return }
+        lastTimeoutUpdateMicros = now
+        let timeouts = adaptiveTimeouts()
+        assembler.updateTimeouts(gapSeconds: timeouts.gap, deltaSeconds: timeouts.delta)
+    }
+
     /// Audio is its own 40 ms block stream; tying its playout lifetime to the
     /// video frame-rate/jitter setting made a low video rate hold audio for
     /// seconds. 250 ms is enough for a reordered block without adding stale
@@ -2427,6 +2474,7 @@ final class ClientSession {
             stateLock.lock(); let alive = running; stateLock.unlock()
             guard alive else { break }
             applyPendingAssemblerWork()
+            applyAdaptiveTimeouts()
             guard let packet = receiver.receive(timeout: 0.2) else {
                 assembler.expireStale()
                 while let ready = assembler.pull() { decodeInOrder(ready) }
@@ -2639,6 +2687,7 @@ final class ClientSession {
         stateLock.unlock()
         if let newAge {
             assembler = FrameAssembler(maxAgeSeconds: newAge)
+            lastTimeoutUpdateMicros = 0
             decoder.reset()
             seenGaps = 0
             awaitingKeyframe = true

@@ -160,6 +160,19 @@ struct RttEstimator: Equatable {
         guard !recent.isEmpty else { return 0 }
         return recent.sorted()[recent.count / 2]
     }
+    /// Average change between consecutive samples: a stable high-latency link
+    /// has a large round trip and near-zero jitter, while a jittery path varies
+    /// sample to sample. This is what the reassembler needs to decide how long
+    /// a missing frame may still be in flight, without treating a stable slow
+    /// link as lossy or a fast jittery one as local.
+    var jitterMs: Double {
+        guard recent.count > 1 else { return 0 }
+        var total = 0.0
+        for index in 1..<recent.count {
+            total += abs(recent[index] - recent[index - 1])
+        }
+        return total / Double(recent.count - 1)
+    }
 }
 
 extension HostSessionState {

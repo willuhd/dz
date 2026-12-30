@@ -171,10 +171,13 @@ final class FrameAssembler {
     private let maxAgeNanos: UInt64
     /// A missing frame blocks every later one, so waiting the full keyframe
     /// reassembly window to give up on it stalls the whole picture. Gap/ready
-    /// expiry and incomplete delta frames use a shorter bound; a keyframe's
+    /// expiry and incomplete delta frames use a link-derived bound; a keyframe's
     /// own fragments still get the full window because they arrive paced.
-    private let gapTimeoutNanos: UInt64
-    private let deltaTimeoutNanos: UInt64
+    /// These are updated from the measured round trip and jitter, so a fast
+    /// local link does not hold every frame behind a 750 ms reorder window and
+    /// a high-jitter path gets the time it actually needs.
+    private var gapTimeoutNanos: UInt64
+    private var deltaTimeoutNanos: UInt64
     private let maxBufferedBytes: Int
     private struct Entry {
         var data: [UInt16: VideoPacket]
@@ -257,14 +260,29 @@ final class FrameAssembler {
         // or broken value cannot trap here.
         let seconds = maxAgeSeconds.isFinite ? min(max(maxAgeSeconds, 0), 60) : 1.0
         maxAgeNanos = UInt64(seconds * 1_000_000_000)
-        gapTimeoutNanos = min(maxAgeNanos, 750_000_000)
-        deltaTimeoutNanos = min(maxAgeNanos, 750_000_000)
+        // Until the client has a link measurement, use the full age window.
+        // The receive loop replaces both bounds from measured RTT and jitter
+        // as soon as it has a sample; tests and short-lived assemblers keep
+        // the old maxAge-derived bound.
+        gapTimeoutNanos = maxAgeNanos
+        deltaTimeoutNanos = maxAgeNanos
         self.maxBufferedBytes = max(1, maxBufferedBytes)
+    }
+
+    /// Sets the reorder/gap and incomplete-delta windows from the client's
+    /// current link estimate. Called on the receive queue, which owns the
+    /// assembler, so the update is not raced by ingest or expiry.
+    func updateTimeouts(gapSeconds: Double, deltaSeconds: Double) {
+        let ceiling = Double(maxAgeNanos) / 1_000_000_000
+        let gap = gapSeconds.isFinite ? min(max(gapSeconds, 0), ceiling) : ceiling
+        let delta = deltaSeconds.isFinite ? min(max(deltaSeconds, 0), ceiling) : ceiling
+        gapTimeoutNanos = UInt64(gap * 1_000_000_000)
+        deltaTimeoutNanos = UInt64(delta * 1_000_000_000)
     }
 
     /// Frames that can be waiting at once, and fragments per frame. Both come
     /// from the network, so both are bounded.
-    private let maxPendingFrames = 64
+    private let maxPendingFrames = 128
     private let maxFragments = Int(UInt16.max)
     /// Completed frames waiting behind a gap. A lossy second at 75 fps is 75
     /// frames at most; 128 leaves reorder headroom while stopping an attacker
