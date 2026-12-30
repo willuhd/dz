@@ -196,11 +196,9 @@ final class HostSession {
     private var clientBinaryAudio = false
     private var windowFrames = 0
     private var lastBytesSent = 0
-    /// Last luma plane seen by the encoder, for a full-frame change check.
-    /// The old 97-byte sample missed a caret or a single typed glyph, so those
-    /// frames were skipped until something larger changed.
-    private var lastLuma: [UInt8] = []
-    private var lastLumaSize = 0
+    /// Visible luma comparison against the last frame encoded. Compares only
+    /// each row's visible width, not alignment padding.
+    private var lumaDetector = LumaChangeDetector()
     /// The newest captured frame waiting for the encoder, and whether the
     /// worker is already running.
     private var pendingFrame: CVPixelBuffer?
@@ -607,8 +605,7 @@ final class HostSession {
             // deinits with a picture outstanding and complains.
             if let encoder { for packet in (try? encoder.finish()) ?? [] { _ = packet } }
             encoder = nil
-            lastLuma.removeAll()
-            lastLumaSize = 0
+            lumaDetector.reset()
         }
         // The reset goes on the audio queue: an audio callback may be inside
         // push() right now, and the encoder's own lock would serialise the two
@@ -736,8 +733,7 @@ final class HostSession {
             // pictures still go out and it does not deinit with one outstanding.
             _ = try? self.encoder?.finish()
             self.encoder = replacement
-            self.lastLuma.removeAll()
-            self.lastLumaSize = 0
+            self.lumaDetector.reset()
             self.lastEncodeAt = .distantPast
             self.lastEncodeMicros = 0
             self.applyPacing(next)
@@ -1294,8 +1290,7 @@ final class HostSession {
         encoder = nextEncoder
         source = nextSource
         lastEncodeMicros = 0
-        lastLuma.removeAll()
-        lastLumaSize = 0
+        lumaDetector.reset()
         lastEncodeAt = .distantPast
         applyPacing(encoderSettings)
         nextSource.onFrame = { [weak self] buffer in
@@ -1428,26 +1423,6 @@ final class HostSession {
         }
     }
 
-    /// Whether the luma plane differs from the last one encoded. A full
-    /// comparison catches a caret or a single typed glyph; the old 97-byte
-    /// sample missed them and skipped the frame until something larger moved.
-    private func frameChanged(_ buffer: CVPixelBuffer) -> Bool {
-        guard CVPixelBufferLockBaseAddress(buffer, .readOnly) == kCVReturnSuccess else { return true }
-        defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
-        guard let base = CVPixelBufferGetBaseAddressOfPlane(buffer, 0) else { return true }
-        let bytes = CVPixelBufferGetBytesPerRowOfPlane(buffer, 0) * CVPixelBufferGetHeightOfPlane(buffer, 0)
-        guard bytes > 0 else { return true }
-        let pointer = base.assumingMemoryBound(to: UInt8.self)
-        if bytes == lastLumaSize, !lastLuma.isEmpty,
-           lastLuma.withUnsafeBytes({ memcmp($0.baseAddress!, pointer, bytes) == 0 }) {
-            return false
-        }
-        if lastLuma.count != bytes { lastLuma = [UInt8](repeating: 0, count: bytes) }
-        lastLuma.withUnsafeMutableBytes { memcpy($0.baseAddress!, pointer, bytes) }
-        lastLumaSize = bytes
-        return true
-    }
-
     /// Hands the newest captured frame to the encoder worker.
     ///
     /// One slot, not a queue: an arriving frame replaces whatever was waiting,
@@ -1545,7 +1520,7 @@ final class HostSession {
         // able to tell "nothing has changed" from "the video path is dead", and
         // the only way it can is if the host keeps sending at a known floor. One
         // frame a second is the floor.
-        let changed = frameChanged(buffer)
+        let changed = lumaDetector.differs(buffer: buffer)
         let sinceLast = Date().timeIntervalSince(lastEncodeAt)
         if !keyframePending, !changed, sinceLast < heartbeatInterval {
             stateLock.lock(); framesSkipped += 1; skippedIdentical += 1; stateLock.unlock()
