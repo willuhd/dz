@@ -685,8 +685,11 @@ final class StreamView: NSView {
             trace.handed = DispatchTime.now().uptimeNanoseconds / 1000
             drawable.addPresentedHandler { [weak self] drawable in
                 guard let self else { return }
+                // presentedTime is zero when the drawable was not actually
+                // presented; counting that as shown made the presented rate lie.
+                guard drawable.presentedTime > 0 else { return }
                 var done = trace
-                done.presented = UInt64(max(0, drawable.presentedTime) * 1_000_000)
+                done.presented = UInt64(drawable.presentedTime * 1_000_000)
                 self.stateLock.lock()
                 self.presentedFrames += 1
                 self.stateLock.unlock()
@@ -856,8 +859,9 @@ final class StreamView: NSView {
         let viewPoint = NSPoint(x: rect.midX, y: rect.midY)
         let windowPoint = convert(viewPoint, to: nil)
         let screenPoint = window.convertToScreen(NSRect(origin: windowPoint, size: .zero)).origin
-        let mainHeight = CGDisplayBounds(CGMainDisplayID()).height
-        CGWarpMouseCursorPosition(CGPoint(x: screenPoint.x, y: mainHeight - screenPoint.y))
+        let main = CGDisplayBounds(CGMainDisplayID())
+        CGWarpMouseCursorPosition(CGPoint(x: main.minX + screenPoint.x,
+                                          y: main.minY + main.height - screenPoint.y))
     }
 
     private func releaseHeldButtons() {

@@ -39,7 +39,7 @@ final class AudioSource: NSObject, SCStreamOutput, SCStreamDelegate {
 
     func start() async throws {
         stateLock.lock()
-        if stopped { stateLock.unlock(); return }
+        stopped = false
         generation &+= 1
         let mine = generation
         stateLock.unlock()

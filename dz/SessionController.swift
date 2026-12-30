@@ -116,7 +116,10 @@ final class SessionController: NSObject {
             out["videoResets"] = c.videoResets
             out["receivedFps"] = c.receivedFps
             if let counters = client?.linkCounters {
-                out["dropped"] = counters.dropped
+                // dropped is the assembler total, including frames gated while
+                // waiting for a keyframe. The panel shows true drops beside
+                // gated so the two numbers do not describe the same frames.
+                out["dropped"] = max(0, counters.dropped - counters.gated)
                 out["repaired"] = counters.recovered
                 out["gated"] = counters.gated
                 out["gaps"] = counters.gaps
