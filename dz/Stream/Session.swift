@@ -2355,8 +2355,13 @@ final class ClientSession {
         let hasSample = rtt.hasSample
         let rttMs = rtt.currentMs
         let jitterMs = rtt.jitterMs
+        let reportedFps = hostStats?.targetFps ?? 0
         stateLock.unlock()
-        let frameInterval = 1.0 / Double(max(1, settings.frameRate))
+        // The host may have lowered its adaptive frame rate below the
+        // configured ceiling; size the floor against what it is actually
+        // sending, never above the configured rate.
+        let frameRate = reportedFps > 0 ? min(settings.frameRate, reportedFps) : settings.frameRate
+        let frameInterval = 1.0 / Double(max(1, frameRate))
         // Reordering is a variation in delay, so jitter carries the window; a
         // small, bounded RTT term covers asymmetric paths without letting a
         // stable 500 ms link hold every later frame for half a second. The

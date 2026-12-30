@@ -173,14 +173,17 @@ struct RttEstimator: Equatable {
     /// has a large round trip and near-zero jitter, while a jittery path varies
     /// sample to sample. This is what the reassembler needs to decide how long
     /// a missing frame may still be in flight, without treating a stable slow
-    /// link as lossy or a fast jittery one as local.
+    /// link as lossy or a fast jittery one as local. Only the most recent
+    /// samples are used so a path change is reflected within a few seconds
+    /// instead of waiting for the full min/median/max history to turn over.
     var jitterMs: Double {
-        guard recent.count > 1 else { return 0 }
+        let values = Array(recent.suffix(8))
+        guard values.count > 1 else { return 0 }
         var total = 0.0
-        for index in 1..<recent.count {
-            total += abs(recent[index] - recent[index - 1])
+        for index in 1..<values.count {
+            total += abs(values[index] - values[index - 1])
         }
-        return total / Double(recent.count - 1)
+        return total / Double(values.count - 1)
     }
 }
 
