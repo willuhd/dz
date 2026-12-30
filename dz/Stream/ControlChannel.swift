@@ -61,7 +61,7 @@ final class ControlChannel {
     /// socket needed one built on the client's counters, because nothing in the
     /// kernel notices a datagram that never arrives.
     var keepalive = false
-    private var writeTimeout: TimeInterval = 10
+    private var writeTimeout: TimeInterval = 30
 
     /// Applies keepalive to an already-connected outgoing socket. The
     /// ClipboardStream sets keepalive after init already ran setNoDelay, so
@@ -173,9 +173,12 @@ final class ControlChannel {
     }
 
     private func applySendTimeout(_ fd: Int32, _ seconds: TimeInterval) {
-        let whole = Int(seconds)
+        // Wake periodically so the write loop can enforce one total deadline
+        // for the whole frame instead of giving every partial send a fresh one.
+        let slice = min(1.0, max(0.1, seconds))
+        let whole = Int(slice)
         var tv = timeval(tv_sec: whole,
-                         tv_usec: Int32(max(0, (seconds - Double(whole)) * 1_000_000)))
+                         tv_usec: Int32(max(0, (slice - Double(whole)) * 1_000_000)))
         setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
     }
 
@@ -404,6 +407,7 @@ final class ControlChannel {
         lock.lock()
         let original = connFd
         let generation = connectionGeneration
+        let timeout = writeTimeout
         guard original >= 0 else { lock.unlock(); then?(false); return }
         // dup while the lock excludes closeLocked/install: snapshotting then
         // unlocking before dup left a window where the descriptor number could
@@ -413,17 +417,24 @@ final class ControlChannel {
         guard fd >= 0 else { then?(false); return }
         defer { Darwin.close(fd) }
         var sent = 0
+        let deadline = Date().addingTimeInterval(timeout)
         while sent < bytes.count {
+            if Date() >= deadline { break }
             let n = bytes.withUnsafeBufferPointer { ptr in
                 Darwin.send(fd, ptr.baseAddress! + sent, bytes.count - sent, 0)
             }
             if n > 0 { sent += n; continue }
             if n < 0 && errno == EINTR { continue }
-            // A timeout or full socket means the peer is not reading. Retrying
-            // in place just multiplies the stall, so close the connection.
-            // Stopping mid frame would make the peer read the next message as
-            // the tail of this one and drop the session as corrupt, so the
-            // connection ends here instead.
+            if n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK), Date() < deadline {
+                continue
+            }
+            // A total timeout or fatal socket error means the peer is not
+            // reading. Stopping mid frame would make the peer read the next
+            // message as the tail of this one and drop the session as corrupt,
+            // so the connection ends here instead.
+            break
+        }
+        if sent < bytes.count {
             NSLog("dz: control write stopped after %d of %d bytes", sent, bytes.count)
             lock.lock()
             let closed = connFd == original && connectionGeneration == generation
@@ -552,7 +563,7 @@ final class ClipboardStream {
         channel.keepalive = true
         // Bulk clipboard payloads can legitimately take longer than a small
         // control frame to drain on a slow link.
-        channel.setWriteTimeout(30)
+        channel.setWriteTimeout(60)
         channel.enableKeepalive()
         channel.onMessage = { [weak self] message in
             guard case .clipboard(let payload) = message else { return }

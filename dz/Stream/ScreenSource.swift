@@ -162,7 +162,7 @@ final class ScreenSource: NSObject, SCStreamOutput, SCStreamDelegate {
     func start() async throws {
         guard CGPreflightScreenCaptureAccess() else { throw CaptureError.notAuthorized }
         streamLock.lock()
-        stopped = false
+        if stopped { streamLock.unlock(); return }
         generation &+= 1
         let mine = generation
         streamLock.unlock()
