@@ -7,10 +7,11 @@
 //  Two questions are answered here, and they are not the same question.
 //
 //  How much may leave at once. A frame that fits the allowance is handed to the
-//  socket in one go. The allowance is deliberately generous - several frames'
-//  worth - so an ordinary frame never waits and latency stays flat. This is a
-//  ceiling on bursts, not a clock, and it may not become one: pacing holds a
-//  frame's spread, never its throughput.
+//  socket in one go. The allowance is one frame interval of wire time, capped
+//  at 100 ms and floored at one datagram: enough for an ordinary frame on a
+//  link that keeps up, never the several frames' worth that turned a 10 fps
+//  stream into an 800 ms burst. This is a ceiling on bursts, not a clock, and
+//  it may not become one: pacing holds a frame's spread, never its throughput.
 //
 //  What happens to a frame that does not fit. A keyframe is several hundred
 //  datagrams at once, and it is both the frame a bottleneck discards the tail
@@ -18,6 +19,12 @@
 //  second keyframe and a round trip. Such a frame is spread across the wire
 //  time its own bytes are worth, one datagram at a time, against an absolute
 //  deadline per datagram so one late wakeup does not push everything after it.
+//
+//  Every frame, burst or spread, is charged its wire serialization time against
+//  freeNanos. A burst handed to the kernel still has to cross the link, so the
+//  encode gate sees the real backlog and skips the next capture before encoding
+//  it rather than queueing a frame the display will have replaced by the time
+//  it arrives.
 //
 //  The spreading runs on its own thread and that is the whole reason this
 //  object is shaped the way it is. The encode queue is the only thread that can
@@ -110,21 +117,23 @@ final class Pacer {
                   parity: max(0, settings.fecOverhead))
     }
 
-    /// The burst ceiling for a profile: eight frames of the wire rate, and never
-    /// less than 64 KB.
+    /// The burst ceiling for a profile: one frame interval of wire time, capped
+    /// at 100 ms and floored at one datagram.
     ///
-    /// Eight and not six: the ceiling has to hold more than the pictures it
-    /// carries, and measured on the 720p60 stream the mean frame is 20.0 KB, so
-    /// six - 84 KB on that profile - is four pictures and eight leaves an
-    /// ordinary frame free after a run of large ones. Not the full second of
-    /// link this used to be: 750 KB is 890 ms of the same link, which is a
-    /// budget rather than a burst, and it is the burst 3f90c7b removed. The line
-    /// above it is the keyframe - a 210-300 ms intra is 177-337 KB - which no
-    /// allowance this side of that budget covers, and which is spread rather
-    /// than covered on purpose.
+    /// A ceiling measured in time, not frames: at 10 fps a frame is 100 ms of
+    /// wire time, so allowing eight frames' worth let a single delta leave as
+    /// an 800 ms burst while the next frames queued behind it. At 60 fps the
+    /// same eight frames are 133 ms; the old fixed floor of 64 KB made a low
+    /// bitrate link even worse, since 64 KB is seconds of wire time at dial-up
+    /// rates. One frame interval keeps an ordinary frame immediate on a link
+    /// that keeps up and spreads a keyframe or a burst over the time its bytes
+    /// actually take. The 100 ms cap keeps a low-fps profile from banking a
+    /// second of wire time; the one-datagram floor lets a single packet leave
+    /// even when the computed allowance is smaller than one MTU.
     static func capacity(settings: StreamSettings, wireRate: Double) -> Double {
-        let frameBytes = wireRate / Double(max(1, settings.frameRate))
-        return max(64 * 1024, frameBytes * 8)
+        let frameInterval = 1.0 / Double(max(1, settings.frameRate))
+        let queueSeconds = min(0.1, max(0.001, frameInterval))
+        return max(Double(max(1, settings.packetSize)), wireRate * queueSeconds)
     }
 
     /// Bytes per second a profile actually puts on the wire.
@@ -187,19 +196,19 @@ final class Pacer {
     }
 
     /// Retunes the rate to the parity the fragments are actually being built
-    /// with, keeping the ceiling the same number of frames wide.
+    /// with, keeping the ceiling's wire-time budget unchanged.
     ///
-    /// The ceiling is sized in frames, so it moves with the rate - by the same
-    /// frames, not by the parity: a link that needs more redundancy is not a link
+    /// The ceiling is a time allowance, so it moves with the rate by the same
+    /// time, not by the parity: a link that needs more redundancy is not a link
     /// that may be handed a bigger burst of pictures. A keyframe carries half as
     /// much parity again and is not priced separately: the stream is delta frames
     /// almost all of the time, and a keyframe's extra is the burst the spreading
     /// is for.
     func retune(parity: Double) {
         lock.lock()
-        let frames = capacity / max(1, rate)
+        let queueSeconds = capacity / max(1, rate)
         rate = max(1, base * (1 + max(0, parity)))
-        capacity = max(1, rate * frames)
+        capacity = max(1, rate * queueSeconds)
         tokens = min(tokens, capacity)
         lock.unlock()
     }
@@ -228,7 +237,11 @@ final class Pacer {
         lock.lock(); defer { lock.unlock() }
         guard pendingFrames > 0 else { return false }
         let now = DispatchTime.now().uptimeNanoseconds
-        return freeNanos > now &+ UInt64(max(0, frameNanos))
+        // At exactly one frame interval of backlog a picture captured now
+        // cannot finish crossing the wire before the next capture replaces it.
+        // Normal cadence has freeNanos at now, not now + frameNanos, so this
+        // does not skip healthy frames; it skips only real backlog.
+        return freeNanos >= now &+ UInt64(max(0, frameNanos))
     }
 
     var hasPendingKeyframe: Bool {
@@ -263,14 +276,12 @@ final class Pacer {
         tokens = max(0, tokens - Double(wireBytes))
         let bytesPerSecond = rate
         let start = freeNanos > now ? freeNanos : now
-        // A frame that goes in one burst is off this thread at once; a spread
-        // frame occupies the wire for its own bytes' worth of time, and the next
-        // one handed over waits behind it.
-        if !covered {
-            freeNanos = start &+ UInt64(Double(wireBytes) / bytesPerSecond * 1_000_000_000)
-        } else if start > freeNanos {
-            freeNanos = start
-        }
+        // A burst handed to the socket and a spread frame occupy the wire for
+        // the same bytes' worth of time. Charging both keeps freeNanos honest:
+        // without it a run of covered frames left the gate believing the wire
+        // was idle while the kernel held hundreds of milliseconds of data.
+        let wireNanos = UInt64(Double(wireBytes) / bytesPerSecond * 1_000_000_000)
+        freeNanos = start &+ wireNanos
         pendingFrames += 1
         let keyframe = fragments.contains(where: { $0.isKeyframe })
         if keyframe { pendingKeyframes += 1 }
